@@ -1,0 +1,1375 @@
+//! DSH Desktop cross-platform Dioxus 0.7 client application library.
+
+pub mod app;
+pub mod attachments;
+pub mod clipboard;
+pub mod composer;
+pub mod desktop;
+pub mod download;
+pub mod hosts;
+pub mod i18n;
+pub mod ios_scene;
+pub mod markdown;
+pub mod state;
+pub mod syntax;
+pub mod transcript;
+pub mod views;
+pub mod vt_screen;
+pub mod web_push;
+
+pub use app::App;
+
+#[cfg(test)]
+mod tests {
+  use dioxus::prelude::*;
+  use dsh_client_rs::{
+    ApprovalRequestPayload, AskUserQuestionItem, AskUserQuestionOption,
+    AskUserQuestionRequestPayload,
+  };
+
+  use crate::App;
+  use crate::markdown::MarkdownView;
+  use crate::state::{AppState, NavSection, PendingApproval, PendingQuestions};
+  use crate::views::chat::ChatView;
+  use crate::views::command_palette::CommandPalette;
+  use crate::views::extensions::ExtensionsView;
+  use crate::views::files::FilesView;
+  use crate::views::modals::InteractionModals;
+  use crate::views::runtime::RuntimeView;
+  use crate::views::settings::SettingsView;
+
+  #[test]
+  fn ssr_renders_dsh_desktop_shell_and_hosts_view() {
+    let mut dom = VirtualDom::new(App);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+
+    assert!(html.contains("DSH Desktop"), "missing app title in shell");
+    assert!(html.contains("服务器与连接"), "missing hosts view heading");
+    assert!(html.contains("远端云主机"), "missing default remote host entry");
+    assert!(html.contains("新建服务器"), "missing add host CTA");
+  }
+
+  #[test]
+  fn ssr_renders_chat_files_and_interaction_modals() {
+    fn chat_and_approval_app() -> Element {
+      let mut state = AppState::init();
+      state.nav.set(NavSection::Chat);
+      state.snapshot.write().pending_approvals.push(PendingApproval {
+        client_id: "c1".into(),
+        event_id: "e1".into(),
+        agent_id: "s1".into(),
+        payload: ApprovalRequestPayload {
+          tool_name: "shell_exec".into(),
+          call_id: Some("call-1".into()),
+          reason: Some("Run cargo test".into()),
+          display_reason: None,
+        },
+      });
+      use_context_provider(|| state);
+      rsx! {
+        ChatView {}
+        FilesView {}
+        InteractionModals {}
+      }
+    }
+
+    let mut dom = VirtualDom::new(chat_and_approval_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("工具执行审批"), "missing approval modal");
+    assert!(html.contains("shell_exec"), "missing approval tool name");
+    assert!(html.contains("允许本次"), "missing allow once CTA");
+
+    fn questions_app() -> Element {
+      let mut state = AppState::init();
+      state.snapshot.write().pending_questions.push(PendingQuestions {
+        client_id: "c1".into(),
+        event_id: "e2".into(),
+        agent_id: "s1".into(),
+        payload: AskUserQuestionRequestPayload {
+          questions: vec![AskUserQuestionItem {
+            id: "q1".into(),
+            question: "选择部署方式".into(),
+            detail: None,
+            header: Some("部署".into()),
+            options: Some(vec![AskUserQuestionOption {
+              label: "Docker".into(),
+              description: Some("推荐".into()),
+            }]),
+            multi_select: Some(false),
+            intent: None,
+          }],
+          wait: None,
+        },
+      });
+      use_context_provider(|| state);
+      rsx! { InteractionModals {} }
+    }
+
+    let mut dom2 = VirtualDom::new(questions_app);
+    dom2.rebuild_in_place();
+    let html2 = dioxus_ssr::render(&dom2);
+    assert!(html2.contains("Agent 需要你的输入"), "missing questions modal");
+    assert!(html2.contains("选择部署方式"), "missing question prompt");
+    assert!(html2.contains("Docker"), "missing option label");
+  }
+
+  #[test]
+  fn ssr_renders_extensions_hub() {
+    fn ext_app() -> Element {
+      let mut state = AppState::init();
+      state.nav.set(NavSection::Extensions);
+      use_context_provider(|| state);
+      rsx! { ExtensionsView {} }
+    }
+    let mut dom = VirtualDom::new(ext_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("未连接到服务器"), "expected disconnected empty state");
+  }
+
+  #[test]
+  fn ssr_renders_markdown_runtime_and_settings_views() {
+    fn md_and_workbench_app() -> Element {
+      let state = AppState::init();
+      use_context_provider(|| state);
+      rsx! {
+        MarkdownView {
+          content: "## 方案\n\n- [x] **Markdown**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```rs\nlet x = 1;\n```".to_string(),
+        }
+        RuntimeView {}
+        SettingsView {}
+      }
+    }
+    let mut dom = VirtualDom::new(md_and_workbench_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("<h2"), "expected rendered h2 heading");
+    assert!(html.contains("<table"), "expected rendered GFM table");
+    assert!(
+      html.contains("text-purple-600") && html.contains(">let</span>") && html.contains(">1</span>"),
+      "expected syntax-highlighted fenced Rust code block"
+    );
+    assert!(html.contains("复制"), "expected code block copy button");
+    assert!(html.contains("尚未连接到 DSH Server"), "expected disconnected workbench state");
+  }
+
+  #[test]
+  fn ssr_renders_command_palette_with_actions_and_hosts() {
+    fn palette_app() -> Element {
+      let state = AppState::init();
+      use_context_provider(|| state);
+      let open = use_signal(|| true);
+      rsx! {
+        CommandPalette {
+          open,
+          on_action: move |_| {},
+        }
+      }
+    }
+    let mut dom = VirtualDom::new(palette_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("新建会话"), "missing new-session command");
+    assert!(html.contains("切换主题"), "missing theme command");
+    assert!(html.contains("远端云主机"), "missing host switcher entry");
+  }
+
+  #[test]
+  fn ssr_renders_queue_dock_panel_with_controls() {
+    use crate::transcript::QueuedMessageView;
+    use crate::views::chat::QueueDockPanel;
+
+    fn queue_app() -> Element {
+      let state = AppState::init();
+      use_context_provider(|| state);
+      rsx! {
+        QueueDockPanel {
+          session_id: "sess-1".to_string(),
+          running: true,
+          next_turn: vec![QueuedMessageView {
+            id: "q1".to_string(),
+            text: "请先跑完单测再总结".to_string(),
+            attachments: vec![],
+            editable: true,
+          }],
+          next_step: vec![QueuedMessageView {
+            id: "q2".to_string(),
+            text: "顺便检查 clippy".to_string(),
+            attachments: vec![],
+            editable: true,
+          }],
+        }
+      }
+    }
+    let mut dom = VirtualDom::new(queue_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("待发送队列 (2)"), "missing queue count");
+    assert!(html.contains("请先跑完单测再总结"), "missing next-turn item");
+    assert!(html.contains("立即插队"), "missing steer action");
+    assert!(html.contains("编辑"), "missing edit action");
+    assert!(html.contains("取消"), "missing cancel action");
+  }
+
+  #[test]
+  fn ssr_renders_masked_user_message_bubble() {
+    use crate::views::chat::UserMessageBubble;
+
+    fn secret_bubble_app() -> Element {
+      rsx! {
+        UserMessageBubble {
+          text: "token sk-proj-1234567890abcdefABCDEF9999".to_string(),
+          attachments: vec![],
+          can_rewind: true,
+          on_rewind: Some(EventHandler::new(|()| {})),
+        }
+      }
+    }
+    let mut dom = VirtualDom::new(secret_bubble_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("已遮挡 1 处敏感凭证"), "missing secret mask notice");
+    assert!(!html.contains("ABCDEF9999"), "secret suffix must be masked by default");
+    assert!(html.contains("sk-proj-****"), "expected visible prefix with masks");
+    assert!(html.contains("从此回退"), "expected rewind action button when can_rewind is true");
+  }
+
+  #[test]
+  fn ssr_renders_deliverables_and_unified_diff_hunks() {
+    use dsh_client_rs::{PresentedFile, WorkspaceDiffHunk, WorkspaceFileDiff};
+
+    use crate::views::chat::{DeliverablesCard, DiffHunksView};
+
+    fn diff_and_deliv_app() -> Element {
+      rsx! {
+        DeliverablesCard {
+          turn: 2,
+          files: vec![PresentedFile {
+            path: "docs/report.md".to_string(),
+            description: Some("Summary artifact".to_string()),
+          }],
+          on_open_file: move |_| {},
+        }
+        DiffHunksView {
+          diff: WorkspaceFileDiff::Text {
+            path: "src/app.rs".to_string(),
+            display: "src/app.rs".to_string(),
+            before: true,
+            after: true,
+            hunks: vec![WorkspaceDiffHunk {
+              old_start: 10,
+              old_lines: 2,
+              new_start: 10,
+              new_lines: 2,
+              lines: vec![
+                " let a = 1;".to_string(),
+                "-let b = 2;".to_string(),
+                "+let b = 3;".to_string(),
+              ],
+            }],
+            coarse: false,
+          },
+        }
+      }
+    }
+
+    let mut dom = VirtualDom::new(diff_and_deliv_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("交付物 (1)"), "missing deliverables header");
+    assert!(html.contains("docs/report.md"), "missing deliverable file");
+    assert!(html.contains("@@ -10,2 +10,2 @@"), "missing hunk header");
+    assert!(html.contains("+let b = 3;"), "missing added diff line");
+    assert!(html.contains("-let b = 2;"), "missing deleted diff line");
+  }
+
+  #[test]
+  fn ssr_renders_plan_mode_banner_and_goal_status_bar() {
+    use dsh_client_rs::{GoalProjection, GoalSnapshot, PlanModeProjection};
+
+    use crate::views::chat::{GoalStatusBar, PlanModeBanner};
+
+    fn plan_and_goal_app() -> Element {
+      let state = AppState::init();
+      use_context_provider(|| state);
+      rsx! {
+        PlanModeBanner {
+          session_id: "sess-1".to_string(),
+          plan: PlanModeProjection {
+            active: true,
+            pending: false,
+          },
+        }
+        GoalStatusBar {
+          session_id: "sess-1".to_string(),
+          goal: GoalProjection {
+            goal: GoalSnapshot {
+              id: "g-1".to_string(),
+              revision: 2,
+              objective: "完成全端功能迁移并通过回归".to_string(),
+              phase: "paused".to_string(),
+              blocked_reason: None,
+              max_goal_rounds: 20,
+            },
+            rounds_started: 3,
+            created_at: 100,
+            updated_at: 200,
+          },
+          on_request_edit: move |_| {},
+        }
+      }
+    }
+    let mut dom = VirtualDom::new(plan_and_goal_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("Plan Mode 已启用"), "missing plan mode banner");
+    assert!(html.contains("/plan off"), "missing exit plan mode button");
+    assert!(html.contains("目标已暂停"), "missing goal phase badge");
+    assert!(html.contains("轮次 3/20"), "missing goal round progress");
+    assert!(html.contains("完成全端功能迁移并通过回归"), "missing goal objective");
+    assert!(html.contains("恢复"), "missing goal resume button");
+  }
+
+  #[test]
+  fn ssr_renders_right_multi_tab_workbench() {
+    use crate::views::workbench::{RightWorkbenchPanel, WorkbenchState};
+
+    fn wb_app() -> Element {
+      let state = AppState::init();
+      use_context_provider(|| state);
+      let workbench = use_signal(|| {
+        let mut wb = WorkbenchState::default();
+        wb.open_browser();
+        wb.open_file("src/main.rs".to_string());
+        wb.open_diff(9, 0, "Cargo.toml".to_string());
+        wb
+      });
+      rsx! {
+        RightWorkbenchPanel {
+          session_id: "sess-1".to_string(),
+          workbench,
+          show_width_toggle: true,
+        }
+      }
+    }
+    let mut dom = VirtualDom::new(wb_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("文件树"), "missing files browser tab");
+    assert!(html.contains("main.rs"), "missing file preview tab");
+    assert!(html.contains("Diff · Cargo.toml"), "missing diff tab");
+    assert!(html.contains("宽:中"), "missing width toggle button");
+  }
+
+  #[test]
+  fn ssr_renders_schedule_center_view() {
+    use crate::views::schedule::ScheduleView;
+
+    fn sched_app() -> Element {
+      let mut state = AppState::init();
+      state.nav.set(NavSection::Schedule);
+      use_context_provider(|| state);
+      rsx! { ScheduleView {} }
+    }
+    let mut dom = VirtualDom::new(sched_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(
+      html.contains("尚未连接到 DSH Server"),
+      "expected disconnected schedule center empty state"
+    );
+    assert!(
+      html.contains("自动化任务"),
+      "expected schedule center description"
+    );
+  }
+
+  #[test]
+  fn ssr_renders_subagent_tree_agent_team_and_workflow_run_card() {
+    use dsh_client_rs::{SubagentCatalogEntry, TeamProjection, TeamTaskView};
+
+    use crate::transcript::{WorkflowRunMemberView, WorkflowRunView};
+    use crate::views::subagents::{AgentTeamPanel, SubagentTreeBar, WorkflowRunCard};
+
+    fn multi_agent_app() -> Element {
+      let state = AppState::init();
+      use_context_provider(|| state);
+      rsx! {
+        SubagentTreeBar {
+          parent_session_id: "root-1".to_string(),
+          entries: vec![SubagentCatalogEntry {
+            id: "child-1".to_string(),
+            created_at: 100,
+            mode: "continuable".to_string(),
+            label: Some("Explorer".to_string()),
+            name: Some("explorer".to_string()),
+          }],
+          on_open: move |_| {},
+        }
+        AgentTeamPanel {
+          team: TeamProjection {
+            enabled: true,
+            tasks: vec![TeamTaskView {
+              id: "task-1".to_string(),
+              revision: 1,
+              subject: "核对子代理线协议".to_string(),
+              description: "确认 RPC 与投影字段".to_string(),
+              status: "in_progress".to_string(),
+              blocked_by: vec![],
+              write_scopes: vec!["src/types.rs".to_string()],
+              owner_id: Some("child-1".to_string()),
+              owner_name: Some("explorer".to_string()),
+              ready: false,
+              write_scope_warnings: vec![],
+            }],
+            failure: None,
+          },
+        }
+        WorkflowRunCard {
+          run: WorkflowRunView {
+            run_id: "wf-1".to_string(),
+            name: "release-check".to_string(),
+            status: "running".to_string(),
+            members: vec![WorkflowRunMemberView {
+              seq: 1,
+              label: "Rust Clippy".to_string(),
+              phase: Some("Lint".to_string()),
+              child_id: "child-1".to_string(),
+              status: "completed".to_string(),
+            }],
+          },
+          on_open_child: move |_| {},
+        }
+      }
+    }
+    let mut dom = VirtualDom::new(multi_agent_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("子代理 (1)"), "missing subagent tree header");
+    assert!(html.contains("explorer"), "missing subagent entry");
+    assert!(html.contains("智能体团队协作"), "missing agent team panel");
+    assert!(html.contains("核对子代理线协议"), "missing team task");
+    assert!(html.contains("工作流 · release-check"), "missing workflow run card");
+    assert!(html.contains("Rust Clippy"), "missing workflow member");
+  }
+
+  #[test]
+  fn ssr_renders_shortcuts_cheatsheet_dialog() {
+    use crate::views::shortcuts::ShortcutsDialog;
+
+    fn shortcuts_app() -> Element {
+      let open = use_signal(|| true);
+      rsx! { ShortcutsDialog { open } }
+    }
+    let mut dom = VirtualDom::new(shortcuts_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("键盘快捷键速查"), "missing shortcuts title");
+    assert!(html.contains("快速命令面板"), "missing palette shortcut");
+    assert!(html.contains("交互式 ANSI 终端"), "missing terminal shortcuts section");
+  }
+
+  #[test]
+  fn ssr_renders_attachment_dock_with_thumbnail_progress_and_retry() {
+    use crate::attachments::{AttachmentItem, AttachmentKind, AttachmentStatus};
+    use crate::views::chat::AttachmentDock;
+
+    fn dock_app() -> Element {
+      rsx! {
+        AttachmentDock {
+          items: vec![
+            AttachmentItem {
+              local_id: "att-1".to_string(),
+              name: "shot.png".to_string(),
+              size_bytes: 2048,
+              kind: AttachmentKind::Image { mime: "image/png" },
+              preview_data_uri: Some("data:image/png;base64,iVBORw==".to_string()),
+              bytes: None,
+              status: AttachmentStatus::Uploaded {
+                receipt_id: "r-1".to_string(),
+              },
+            },
+            AttachmentItem {
+              local_id: "att-2".to_string(),
+              name: "spec.md".to_string(),
+              size_bytes: 512,
+              kind: AttachmentKind::File,
+              preview_data_uri: None,
+              bytes: Some(b"hello".to_vec()),
+              status: AttachmentStatus::Failed {
+                error: "network reset".to_string(),
+              },
+            },
+          ],
+          on_remove: move |_| {},
+          on_retry: move |_| {},
+        }
+      }
+    }
+    let mut dom = VirtualDom::new(dock_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("shot.png"), "missing uploaded image name");
+    assert!(html.contains("data:image/png;base64,"), "missing thumbnail preview");
+    assert!(html.contains("已就绪"), "missing uploaded badge");
+    assert!(html.contains("spec.md"), "missing failed file name");
+    assert!(html.contains("network reset"), "missing error detail");
+    assert!(html.contains("重试"), "missing retry button");
+  }
+
+  #[test]
+  fn ssr_renders_syntax_highlighting_and_structured_document_previews() {
+    use crate::markdown::HighlightedCodeView;
+    use crate::syntax::SyntaxLang;
+    use crate::views::workbench::{CsvTablePreview, JsonTreePreview};
+
+    fn preview_app() -> Element {
+      let json_val = serde_json::json!({
+        "service": "dsh-server",
+        "ready": true,
+        "ports": [23080, 443]
+      });
+      rsx! {
+        HighlightedCodeView {
+          lang: SyntaxLang::Rust,
+          code: "pub fn run() -> bool { true } // ok".to_string(),
+          show_line_numbers: true,
+        }
+        CsvTablePreview {
+          content: "host,port,status\ncu,23080,healthy\n".to_string(),
+          delimiter: ',',
+          kind_label: "CSV".to_string(),
+        }
+        JsonTreePreview { value: json_val }
+      }
+    }
+    let mut dom = VirtualDom::new(preview_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("text-purple-600"), "missing rust keyword highlight class");
+    assert!(html.contains("dsh-server"), "missing json string value");
+    assert!(html.contains("23080"), "missing json/csv port");
+    assert!(html.contains("healthy"), "missing csv cell");
+    assert!(html.contains("<table"), "missing csv table element");
+  }
+
+  #[test]
+  fn ssr_renders_session_outline_and_stats_panel() {
+    use dsh_client_rs::{SessionStatsProjection, TurnOutlineEntry};
+    use crate::views::chat::SessionOutlineStatsPanel;
+
+    fn outline_app() -> Element {
+      rsx! {
+        SessionOutlineStatsPanel {
+          stats: Some(SessionStatsProjection {
+            turns: 2,
+            steps: 5,
+            llm_ms: 3500,
+            tool_ms: 800,
+            ttft_ms: 900,
+            ttft_steps: 2,
+            decode_ms: 2000,
+            decode_tokens: 100,
+          }),
+          outline: vec![TurnOutlineEntry {
+            turn: 1,
+            seq: 4,
+            prompt: "分析服务端架构".to_string(),
+            response: "已给出分层结构".to_string(),
+          }],
+          loaded_tokens: (1200, 450, 300),
+          highlighted_seq: Some(4),
+          jumping: false,
+          on_close: move |_| {},
+          on_jump_seq: move |_| {},
+        }
+      }
+    }
+    let mut dom = VirtualDom::new(outline_app);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("回合大纲与会话统计"), "missing outline panel title");
+    assert!(html.contains("2 轮 · 5 步"), "missing turns/steps count");
+    assert!(html.contains("50.0 tok/s"), "missing decode tps");
+    assert!(html.contains("分析服务端架构"), "missing outline prompt");
+    assert!(html.contains("seq 4"), "missing turn seq badge");
+  }
+
+  #[test]
+  fn ssr_renders_shell_and_dialogs_in_both_zh_cn_and_en_us() {
+    use crate::i18n::Locale;
+    use crate::views::hosts::HostsView;
+    use crate::views::shortcuts::ShortcutsDialog;
+
+    fn render_for(target_locale: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |loc: Locale| {
+          let mut state = AppState::init();
+          state.locale.set(loc);
+          state.snapshot.write().pending_approvals.push(PendingApproval {
+            client_id: "c1".into(),
+            event_id: "e-loc".into(),
+            agent_id: "s1".into(),
+            payload: ApprovalRequestPayload {
+              tool_name: "bash".into(),
+              call_id: None,
+              reason: None,
+              display_reason: Some(std::collections::BTreeMap::from([
+                ("zh-CN".to_string(), "中文审批原因".to_string()),
+                ("en".to_string(), "English approval reason".to_string()),
+              ])),
+            },
+          });
+          use_context_provider(|| state);
+          let palette_open = use_signal(|| true);
+          let shortcuts_open = use_signal(|| true);
+          rsx! {
+            HostsView {}
+            SettingsView {}
+            CommandPalette {
+              open: palette_open,
+              on_action: move |_| {},
+            }
+            ShortcutsDialog { open: shortcuts_open }
+            InteractionModals {}
+          }
+        },
+        target_locale,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let en_html = render_for(Locale::EnUs);
+    assert!(
+      en_html.contains("Servers &#38; Connections")
+        || en_html.contains("Servers &amp; Connections")
+        || en_html.contains("Servers & Connections"),
+      "missing en-US hosts heading"
+    );
+    assert!(en_html.contains("+ Add Server"), "missing en-US add server CTA");
+    assert!(en_html.contains("Quick Command Palette"), "missing en-US palette title");
+    assert!(en_html.contains("Switch Language (English / 简体中文)"), "missing en-US toggle locale action");
+    assert!(en_html.contains("Keyboard Shortcuts"), "missing en-US shortcuts title");
+    assert!(en_html.contains("Tool Execution Approval"), "missing en-US approval title");
+    assert!(en_html.contains("English approval reason"), "expected en-US approval reason preference");
+    assert!(en_html.contains("Display Language"), "missing language switcher card in SettingsView");
+
+    let zh_html = render_for(Locale::ZhCn);
+    assert!(zh_html.contains("服务器与连接"), "missing zh-CN hosts heading");
+    assert!(zh_html.contains("快速命令面板"), "missing zh-CN palette title");
+    assert!(zh_html.contains("键盘快捷键速查"), "missing zh-CN shortcuts title");
+    assert!(zh_html.contains("工具执行审批"), "missing zh-CN approval title");
+    assert!(zh_html.contains("中文审批原因"), "expected zh-CN approval reason preference");
+  }
+
+  #[test]
+  fn ssr_renders_secondary_views_and_workbench_in_en_us() {
+    use crate::i18n::Locale;
+    use crate::views::chat::UserMessageBubble;
+    use crate::views::extensions::ExtensionsView;
+    use crate::views::runtime::RuntimeView;
+    use crate::views::schedule::ScheduleView;
+    use crate::views::subagents::AgentTeamPanel;
+    use crate::views::workbench::{RightWorkbenchPanel, WorkbenchState};
+    use dsh_client_rs::TeamProjection;
+
+    let mut dom = VirtualDom::new(|| {
+      let mut state = AppState::init();
+      state.locale.set(Locale::EnUs);
+      use_context_provider(|| state);
+      let wb = use_signal(WorkbenchState::default);
+      rsx! {
+        ExtensionsView {}
+        RuntimeView {}
+        ScheduleView {}
+        AgentTeamPanel {
+          team: TeamProjection {
+            enabled: true,
+            tasks: vec![],
+            failure: None,
+          },
+        }
+        RightWorkbenchPanel {
+          session_id: "sess-i18n".to_string(),
+          workbench: wb,
+          show_width_toggle: false,
+        }
+        UserMessageBubble {
+          text: "hello".to_string(),
+          attachments: vec![],
+          can_rewind: true,
+          on_rewind: Some(EventHandler::new(|()| {})),
+        }
+      }
+    });
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("Not connected to server"), "missing en-US not connected copy");
+    assert!(html.contains("Open Servers"), "missing en-US open servers CTA");
+    assert!(html.contains("Agent Team Tasks"), "missing en-US team board title");
+    assert!(html.contains("+ Sidechat"), "missing en-US workbench sidechat button");
+    assert!(html.contains("Collapse"), "missing en-US workbench collapse button");
+    assert!(html.contains("Rewind Here"), "missing en-US rewind button");
+  }
+
+  #[test]
+  fn ssr_renders_latex_math_mermaid_and_segmented_window_bounds() {
+    use crate::markdown::MarkdownView;
+    use crate::views::chat::compute_visible_window_start;
+
+    assert_eq!(compute_visible_window_start(20, 80), 0);
+    assert_eq!(compute_visible_window_start(200, 80), 120);
+    assert_eq!(compute_visible_window_start(5, 0), 4);
+
+    let sample = "\
+公式：$E = mc^2$
+
+$$\\frac{\\alpha + \\beta}{\\sqrt{2}}$$
+
+```mermaid
+flowchart LR
+  A[\"Client\"] -->|HTTPS| B[\"Server\"]
+```
+";
+    let mut dom = VirtualDom::new_with_props(
+      |md: String| rsx! { MarkdownView { content: md } },
+      sample.to_string(),
+    );
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("role=\"math\""), "missing safe math role element");
+    assert!(html.contains("α"), "missing greek alpha symbol");
+    assert!(html.contains("√"), "missing sqrt symbol");
+    assert!(html.contains("flowchart"), "missing mermaid diagram kind badge");
+    assert!(html.contains("Client"), "missing mermaid parsed node label");
+    assert!(html.contains("HTTPS"), "missing mermaid edge label");
+    assert!(html.contains("查看源码"), "missing mermaid source toggle button");
+  }
+
+  #[test]
+  fn ssr_renders_readonly_ops_status_card_body() {
+    use crate::i18n::Locale;
+    use crate::views::hosts::OpsStatusCardBody;
+    use dsh_client_rs::{
+      OpsAuditItem, OpsAuditStatus, OpsBackupStatus, OpsBackupSummary, OpsDiskStats,
+      OpsServerRuntime, OpsStatusResponse, OpsTokenItem, OpsTokensStatus,
+    };
+
+    let sample = OpsStatusResponse {
+      generated_at: "2026-12-14T06:00:00Z".into(),
+      read_only: true,
+      server: OpsServerRuntime {
+        uptime_seconds: 7320,
+        node_version: "v24.14.0".into(),
+        platform: "linux".into(),
+        arch: "x64".into(),
+        memory_rss_bytes: 256 * 1024 * 1024,
+      },
+      data_disk: Some(OpsDiskStats {
+        path: "/var/lib/dsh".into(),
+        total_bytes: 100 * 1024 * 1024 * 1024,
+        free_bytes: 60 * 1024 * 1024 * 1024,
+        available_bytes: 58 * 1024 * 1024 * 1024,
+        used_bytes: 40 * 1024 * 1024 * 1024,
+      }),
+      workspaces_disk: Some(OpsDiskStats {
+        path: "/workspaces".into(),
+        total_bytes: 100 * 1024 * 1024 * 1024,
+        free_bytes: 60 * 1024 * 1024 * 1024,
+        available_bytes: 58 * 1024 * 1024 * 1024,
+        used_bytes: 40 * 1024 * 1024 * 1024,
+      }),
+      backups: OpsBackupStatus {
+        count: 3,
+        latest: Some(OpsBackupSummary {
+          filename: "dsh-backup-20261214-041601.tar.gz".into(),
+          size_bytes: 1_200_000,
+          mtime_ms: 1_765_685_761_000,
+          has_sha256: true,
+        }),
+      },
+      tokens: OpsTokensStatus {
+        total: 2,
+        active: 1,
+        revoked: 1,
+        items: vec![
+          OpsTokenItem {
+            id: "primary".into(),
+            label: "DSH_API_TOKEN (env)".into(),
+            status: "active".into(),
+            built_in: true,
+            created_at: None,
+            revoked_at: None,
+          },
+          OpsTokenItem {
+            id: "iphone-old".into(),
+            label: "Old iPhone".into(),
+            status: "revoked".into(),
+            built_in: false,
+            created_at: Some("2026-12-01T00:00:00Z".into()),
+            revoked_at: Some("2026-12-10T00:00:00Z".into()),
+          },
+        ],
+      },
+      audit: OpsAuditStatus {
+        recent_count: 1,
+        recent: vec![OpsAuditItem {
+          ts: "2026-12-14T05:59:59Z".into(),
+          event: "auth.bearer".into(),
+          outcome: "allow".into(),
+          token_id: Some("primary".into()),
+          method: Some("GET".into()),
+          path: Some("/api/ops/status".into()),
+        }],
+      },
+      capabilities: Some(dsh_client_rs::OpsCapabilitiesStatus {
+        lsp: dsh_client_rs::OpsLspCapabilities {
+          enabled: true,
+          rust_analyzer: true,
+          typescript: true,
+          pyright: true,
+        },
+        browser_use: dsh_client_rs::OpsBrowserCapabilities {
+          enabled: false,
+          chromium_available: true,
+        },
+        im_connector: dsh_client_rs::OpsImCapabilities {
+          overlay_enabled: false,
+          telegram_configured: false,
+          qq_enabled: false,
+        },
+        toolchains: dsh_client_rs::OpsToolchainCapabilities {
+          rustc: true,
+          cargo: true,
+          python3: true,
+          ruff: true,
+          typescript: true,
+        },
+      }),
+    };
+
+    let mut dom = VirtualDom::new_with_props(
+      |payload: OpsStatusResponse| {
+        rsx! { OpsStatusCardBody { status: payload, locale: Locale::ZhCn } }
+      },
+      sample,
+    );
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("dsh-backup-20261214-041601.tar.gz"), "missing latest backup name");
+    assert!(html.contains("SHA-256 ✓"), "missing backup sha256 badge");
+    assert!(html.contains("primary"), "missing primary token id");
+    assert!(html.contains("manage-tokens.sh"), "missing SSH-only write notice");
+    assert!(html.contains("auth.bearer"), "missing recent audit event");
+  }
+
+  #[test]
+  fn ssr_renders_worktree_isolation_badge_states() {
+    use crate::transcript::WorktreeBadgeInfo;
+    use crate::views::chat::WorktreeStatusBadge;
+
+    let mut dom = VirtualDom::new(|| {
+      rsx! {
+        WorktreeStatusBadge {
+          badge: WorktreeBadgeInfo {
+            branch: "dsh-fix-login".into(),
+            path: "/workspaces/repo/.agents/worktrees/dsh-fix-login".into(),
+            repository_root: "/workspaces/repo".into(),
+            active_inside: true,
+            owned: true,
+          },
+        }
+        WorktreeStatusBadge {
+          badge: WorktreeBadgeInfo {
+            branch: "dsh-old-branch".into(),
+            path: "/workspaces/repo/.agents/worktrees/dsh-old-branch".into(),
+            repository_root: "/workspaces/repo".into(),
+            active_inside: false,
+            owned: false,
+          },
+        }
+      }
+    });
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(
+      html.contains("dsh-fix-login") && html.contains("Worktree 隔离中"),
+      "missing active worktree isolation badge"
+    );
+    assert!(
+      html.contains("dsh-old-branch") && html.contains("已返回主仓"),
+      "missing exited worktree badge"
+    );
+  }
+
+  #[test]
+  fn ssr_sidebar_uses_collapsible_width_and_nav_icons() {
+    let mut dom = VirtualDom::new(App);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(!html.contains("w-68"), "fixed w-68 must not override Sidebar collapsed width");
+    assert!(html.contains("w-64"), "expected expanded sidebar width w-64");
+    assert!(html.contains("<svg"), "expected inline SVG nav icons in sidebar");
+    assert!(html.contains("dsh-app-root"), "expected root layout guard class");
+    assert!(
+      !html.contains("w-screen"),
+      "root shell must use w-full instead of w-screen to prevent right-edge clipping"
+    );
+    assert!(
+      html.contains("grid-cols-2"),
+      "expected symmetric 2-column sidebar footer utility grid"
+    );
+  }
+
+  #[test]
+  fn ssr_en_us_full_surface_contains_zero_leaked_cjk() {
+    use crate::attachments::{AttachmentItem, AttachmentKind, AttachmentStatus};
+    use crate::hosts::{HostProfile, HostsStore};
+    use crate::i18n::Locale;
+    use crate::markdown::MarkdownView;
+    use crate::transcript::{
+      QueuedMessageView, WorkflowRunMemberView, WorkflowRunView, WorktreeBadgeInfo,
+    };
+    use crate::views::chat::{
+      AttachmentDock, DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner,
+      QueueDockPanel, SessionOutlineStatsPanel, UserMessageBubble, WorktreeStatusBadge,
+    };
+    use crate::views::extensions::ExtensionsView;
+    use crate::views::hosts::{HostsView, OpsStatusCardBody};
+    use crate::views::runtime::RuntimeView;
+    use crate::views::schedule::ScheduleView;
+    use crate::views::shortcuts::ShortcutsDialog;
+    use crate::views::subagents::{AgentTeamPanel, WorkflowRunCard};
+    use crate::views::workbench::{RightWorkbenchPanel, WorkbenchState};
+    use dsh_client_rs::{
+      AskUserQuestionItem, AskUserQuestionOption, AskUserQuestionRequestPayload, GoalProjection,
+      GoalSnapshot, OpsAuditStatus, OpsBackupStatus, OpsServerRuntime, OpsStatusResponse,
+      OpsTokensStatus, PlanModeProjection, PresentedFile, SessionStatsProjection, TeamProjection,
+      TurnOutlineEntry, WorkspaceDiffHunk, WorkspaceFileDiff,
+    };
+
+    let mut dom = VirtualDom::new(|| {
+      let mut state = AppState::init();
+      state.locale.set(Locale::EnUs);
+      let test_host = HostProfile {
+        id: "test-en".into(),
+        name: "Test Server".into(),
+        base_url: "https://dsh.example.dev".into(),
+        bearer_token: String::new(),
+        bypass_proxy: false,
+        auto_connect: false,
+        notes: "Primary test node".into(),
+      };
+      state.hosts.set(HostsStore {
+        version: 1,
+        active_host_id: Some(test_host.id.clone()),
+        hosts: vec![test_host],
+        theme: "system".into(),
+        locale: "en-US".into(),
+        use_macos_keychain: false,
+        desktop_notifications: true,
+        minimize_to_tray: false,
+        sidebar_collapsed: false,
+        session_rail_pct: Some(22),
+        workbench_pct: Some(32),
+        composer_send_mode: "cmd-enter".into(),
+        window_geometry: None,
+      });
+      state.snapshot.write().pending_approvals.push(PendingApproval {
+        client_id: "c1".into(),
+        event_id: "ev-ap".into(),
+        agent_id: "sess-1".into(),
+        payload: ApprovalRequestPayload {
+          tool_name: "bash".into(),
+          call_id: Some("call-1".into()),
+          reason: Some("Run unit tests".into()),
+          display_reason: None,
+        },
+      });
+      state.snapshot.write().pending_questions.push(PendingQuestions {
+        client_id: "c1".into(),
+        event_id: "ev-q".into(),
+        agent_id: "sess-1".into(),
+        payload: AskUserQuestionRequestPayload {
+          wait: None,
+          questions: vec![AskUserQuestionItem {
+            id: "q1".into(),
+            header: Some("Mode".into()),
+            question: "Which target?".into(),
+            detail: None,
+            intent: None,
+            multi_select: Some(true),
+            options: Some(vec![AskUserQuestionOption {
+              label: "Desktop".into(),
+              description: Some("macOS app".into()),
+            }]),
+          }],
+        },
+      });
+      use_context_provider(|| state);
+      let palette_open = use_signal(|| true);
+      let shortcuts_open = use_signal(|| true);
+      let wb = use_signal(WorkbenchState::default);
+      let ops = OpsStatusResponse {
+        generated_at: "2026-12-14T06:00:00Z".into(),
+        read_only: true,
+        server: OpsServerRuntime {
+          uptime_seconds: 3660,
+          node_version: "v24.14.0".into(),
+          platform: "linux".into(),
+          arch: "x64".into(),
+          memory_rss_bytes: 128 * 1024 * 1024,
+        },
+        data_disk: None,
+        workspaces_disk: None,
+        backups: OpsBackupStatus {
+          count: 2,
+          latest: None,
+        },
+        tokens: OpsTokensStatus {
+          total: 1,
+          active: 1,
+          revoked: 0,
+          items: vec![],
+        },
+        audit: OpsAuditStatus {
+          recent_count: 0,
+          recent: vec![],
+        },
+        capabilities: Some(dsh_client_rs::OpsCapabilitiesStatus {
+          lsp: dsh_client_rs::OpsLspCapabilities {
+            enabled: true,
+            rust_analyzer: true,
+            typescript: true,
+            pyright: true,
+          },
+          browser_use: dsh_client_rs::OpsBrowserCapabilities {
+            enabled: false,
+            chromium_available: true,
+          },
+          im_connector: dsh_client_rs::OpsImCapabilities {
+            overlay_enabled: false,
+            telegram_configured: false,
+            qq_enabled: false,
+          },
+          toolchains: dsh_client_rs::OpsToolchainCapabilities {
+            rustc: true,
+            cargo: true,
+            python3: true,
+            ruff: true,
+            typescript: true,
+          },
+        }),
+      };
+      rsx! {
+        HostsView {}
+        ChatView {}
+        FilesView {}
+        RuntimeView {}
+        ScheduleView {}
+        ExtensionsView {}
+        SettingsView {}
+        CommandPalette { open: palette_open, on_action: move |_| {} }
+        ShortcutsDialog { open: shortcuts_open }
+        InteractionModals {}
+        OpsStatusCardBody { status: ops, locale: Locale::EnUs }
+        RightWorkbenchPanel { session_id: "sess-1".to_string(), workbench: wb, show_width_toggle: true }
+        QueueDockPanel {
+          session_id: "sess-1".to_string(),
+          running: true,
+          next_turn: vec![QueuedMessageView {
+            id: "q1".into(),
+            text: "follow up".into(),
+            attachments: vec!["notes.md".into()],
+            editable: true,
+          }],
+          next_step: vec![],
+        }
+        AttachmentDock {
+          items: vec![AttachmentItem {
+            local_id: "a1".into(),
+            name: "shot.png".into(),
+            size_bytes: 2048,
+            kind: AttachmentKind::Image { mime: "image/png" },
+            preview_data_uri: None,
+            bytes: None,
+            status: AttachmentStatus::Uploaded { receipt_id: "r1".into() },
+          }],
+          on_remove: move |_| {},
+          on_retry: move |_| {},
+        }
+        SessionOutlineStatsPanel {
+          stats: Some(SessionStatsProjection {
+            turns: 2,
+            steps: 5,
+            llm_ms: 3500,
+            tool_ms: 800,
+            ttft_ms: 900,
+            ttft_steps: 2,
+            decode_ms: 2000,
+            decode_tokens: 100,
+          }),
+          outline: vec![TurnOutlineEntry {
+            turn: 1,
+            seq: 4,
+            prompt: "Inspect layout".into(),
+            response: "Layout verified".into(),
+          }],
+          loaded_tokens: (1200, 450, 300),
+          highlighted_seq: Some(4),
+          jumping: false,
+          on_close: move |_| {},
+          on_jump_seq: move |_| {},
+        }
+        DeliverablesCard {
+          turn: 1,
+          files: vec![PresentedFile {
+            path: "README.md".into(),
+            description: Some("Updated".into()),
+          }],
+          on_open_file: move |_| {},
+        }
+        DiffHunksView {
+          diff: WorkspaceFileDiff::Text {
+            path: "src/main.rs".into(),
+            display: "src/main.rs".into(),
+            before: true,
+            after: true,
+            hunks: vec![WorkspaceDiffHunk {
+              old_start: 1,
+              old_lines: 1,
+              new_start: 1,
+              new_lines: 2,
+              lines: vec!["-old".into(), "+new".into()],
+            }],
+            coarse: false,
+          },
+        }
+        PlanModeBanner {
+          session_id: "sess-1".to_string(),
+          plan: PlanModeProjection { active: true, pending: false },
+        }
+        GoalStatusBar {
+          session_id: "sess-1".to_string(),
+          goal: GoalProjection {
+            goal: GoalSnapshot {
+              id: "g1".into(),
+              revision: 1,
+              objective: "Ship bilingual UI".into(),
+              phase: "active".into(),
+              blocked_reason: None,
+              max_goal_rounds: 8,
+            },
+            rounds_started: 1,
+            created_at: 100,
+            updated_at: 200,
+          },
+          on_request_edit: move |_| {},
+        }
+        UserMessageBubble {
+          text: "hello".to_string(),
+          attachments: vec![],
+          can_rewind: true,
+          on_rewind: Some(EventHandler::new(|()| {})),
+        }
+        WorktreeStatusBadge {
+          badge: WorktreeBadgeInfo {
+            branch: "feat/ui".into(),
+            path: "/workspaces/app/.agents/worktrees/feat-ui".into(),
+            repository_root: "/workspaces/app".into(),
+            active_inside: true,
+            owned: true,
+          },
+        }
+        AgentTeamPanel {
+          team: TeamProjection { enabled: true, tasks: vec![], failure: None },
+        }
+        WorkflowRunCard {
+          run: WorkflowRunView {
+            run_id: "wf-1".into(),
+            name: "audit".into(),
+            status: "running".into(),
+            members: vec![WorkflowRunMemberView {
+              seq: 1,
+              label: "worker".into(),
+              phase: Some("Lint".into()),
+              child_id: "child-1".into(),
+              status: "running".into(),
+            }],
+          },
+          on_open_child: move |_| {},
+        }
+        MarkdownView {
+          content: "```rust\nfn main() {}\n```\n\n$$x^2$$\n\n```mermaid\nflowchart LR\n  A --> B\n```".to_string(),
+        }
+        crate::views::notifications::NotificationsTab {
+          initial_data: Some(dsh_client_rs::NotificationsStateResponse {
+            config: dsh_client_rs::NotificationConfigView {
+              version: 1,
+              enabled: true,
+              min_turn_seconds: 8,
+              events: crate::views::notifications::default_events_config(),
+              webhooks: vec![dsh_client_rs::WebhookChannelView {
+                id: "wh-1".to_string(),
+                name: "Feishu Ops".to_string(),
+                kind: "feishu".to_string(),
+                enabled: true,
+                url: "https://open.feishu.cn/open-apis/bot/v2/hook/abc".to_string(),
+                chat_id: String::new(),
+                secret_set: true,
+              }],
+            },
+            web_push: dsh_client_rs::WebPushStateView {
+              public_key: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U".to_string(),
+              subject: "mailto:ops@dsh.local".to_string(),
+              subscriptions: vec![dsh_client_rs::WebPushSubscriptionSummary {
+                id: "sub-1".to_string(),
+                label: "iPhone Safari PWA".to_string(),
+                endpoint_host: "web.push.apple.com".to_string(),
+                created_at: None,
+                last_success_at: None,
+                last_error: None,
+              }],
+            },
+          }),
+        }
+      }
+    });
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+
+    // Strip the ONLY intentional Chinese language-selector labels before asserting 0 leaked CJK.
+    let scrubbed = html
+      .replace("简体中文", "")
+      .replace("EN / 中", "")
+      .replace("中 / EN", "");
+
+    let leaked: Vec<String> = scrubbed
+      .split('<')
+      .filter_map(|chunk| {
+        let text = chunk.split_once('>').map(|(_, t)| t).unwrap_or(chunk).trim();
+        if text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+          Some(text.to_string())
+        } else {
+          None
+        }
+      })
+      .collect();
+
+    assert!(
+      leaked.is_empty(),
+      "Found leaked Chinese text in Locale::EnUs render:\n{}",
+      leaked.join("\n")
+    );
+  }
+
+  #[test]
+  fn ssr_renders_notifications_tab_in_both_locales() {
+    use crate::i18n::Locale;
+    use crate::views::notifications::{NotificationsTab, default_events_config};
+
+    fn render_with(loc: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |target: Locale| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            NotificationsTab {
+              initial_data: Some(dsh_client_rs::NotificationsStateResponse {
+                config: dsh_client_rs::NotificationConfigView {
+                  version: 1,
+                  enabled: true,
+                  min_turn_seconds: 8,
+                  events: default_events_config(),
+                  webhooks: vec![dsh_client_rs::WebhookChannelView {
+                    id: "wh-1".to_string(),
+                    name: "Ops Bot".to_string(),
+                    kind: "feishu".to_string(),
+                    enabled: true,
+                    url: "https://open.feishu.cn/open-apis/bot/v2/hook/abc".to_string(),
+                    chat_id: String::new(),
+                    secret_set: true,
+                  }],
+                },
+                web_push: dsh_client_rs::WebPushStateView {
+                  public_key: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U".to_string(),
+                  subject: "mailto:ops@dsh.local".to_string(),
+                  subscriptions: vec![dsh_client_rs::WebPushSubscriptionSummary {
+                    id: "sub-1".to_string(),
+                    label: "Safari PWA".to_string(),
+                    endpoint_host: "web.push.apple.com".to_string(),
+                    created_at: None,
+                    last_success_at: None,
+                    last_error: None,
+                  }],
+                },
+              }),
+            }
+          }
+        },
+        loc,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_with(Locale::ZhCn);
+    assert!(zh.contains("后台事件通知开关"), "missing zh notifications heading");
+    assert!(zh.contains("飞书机器人"), "missing zh feishu channel");
+    assert!(zh.contains("web.push.apple.com"), "missing web push host");
+
+    let en = render_with(Locale::EnUs);
+    assert!(en.contains("Background Notification Triggers"), "missing en notifications heading");
+    assert!(en.contains("Feishu / Lark Bot"), "missing en feishu channel");
+    assert!(en.contains("web.push.apple.com"), "missing web push host");
+  }
+
+  #[test]
+  fn ssr_renders_mobile_bottom_tab_bar_and_touch_friendly_modals() {
+    use crate::app::App;
+    use crate::i18n::Locale;
+
+    let mut dom = VirtualDom::new(App);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("grid-cols-5"), "missing 5-column mobile bottom bar");
+    assert!(html.contains("md:hidden"), "mobile bottom bar must hide on desktop");
+    assert!(html.contains("min-h-[52px]"), "mobile bottom bar items must meet touch target height");
+
+    // Verify en-US mobile bottom bar label too
+    let mut dom_en = VirtualDom::new_with_props(
+      |loc: Locale| {
+        let mut state = AppState::init();
+        state.locale.set(loc);
+        state.snapshot.write().pending_approvals.push(PendingApproval {
+          client_id: "c1".into(),
+          event_id: "e-mob".into(),
+          agent_id: "s1".into(),
+          payload: ApprovalRequestPayload {
+            tool_name: "bash".into(),
+            call_id: None,
+            reason: Some("Run unit tests".into()),
+            display_reason: None,
+          },
+        });
+        provide_context(state);
+        rsx! { crate::views::modals::InteractionModals {} }
+      },
+      Locale::EnUs,
+    );
+    dom_en.rebuild_in_place();
+    let modal_html = dioxus_ssr::render(&dom_en);
+    assert!(
+      modal_html.contains("min-h-[44px]"),
+      "approval modal buttons must preserve 44px mobile touch targets"
+    );
+    assert!(
+      modal_html.contains("flex-col-reverse"),
+      "approval modal actions must stack cleanly on mobile"
+    );
+  }
+}

@@ -1,0 +1,943 @@
+//! Root responsive Dioxus 0.7 shell built on `dioxus-shadcn`.
+
+use dioxus::prelude::*;
+use dioxus_shadcn::{
+  Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
+  Button, ButtonSize, ButtonVariant, Kbd, KbdSize, NativeSelect, NativeSelectOption,
+  NativeSelectSize, Separator, Sidebar, SidebarContent, SidebarFooter, SidebarGroup,
+  SidebarGroupLabel, SidebarHeader, SidebarItem, SidebarProvider, SidebarTrigger, Status,
+  StatusSize, StatusVariant, Theme, ThemeController,
+};
+use dsh_client_rs::ConnectionState;
+
+use crate::desktop::{
+  DesktopMenuAction, has_macos_unified_titlebar, quit_desktop_app, request_dock_attention,
+  set_dock_badge, show_main_window, start_window_drag, sync_native_menu_locale,
+  toggle_window_maximized, use_desktop_menu_listener, use_desktop_tray, use_desktop_window_events,
+};
+use crate::i18n::{CopyKey, Locale};
+use crate::state::{
+  AppState, BannerAction, BannerKind, NavSection, connect_host, connection_state_label_for,
+  create_quick_session, refresh_snapshot,
+};
+use crate::views::chat::ChatView;
+use crate::views::command_palette::CommandPalette;
+use crate::views::extensions::ExtensionsView;
+use crate::views::files::FilesView;
+use crate::views::hosts::HostsView;
+use crate::views::modals::InteractionModals;
+use crate::views::runtime::RuntimeView;
+use crate::views::schedule::ScheduleView;
+use crate::views::settings::SettingsView;
+use crate::views::shortcuts::ShortcutsDialog;
+
+const APP_CSS: Asset = asset!("/assets/app.generated.css");
+const APP_ICON_SVG: Asset = asset!("/assets/icons/dsh-desktop.svg");
+const FAVICON_ICO: Asset = asset!("/assets/icons/favicon.ico");
+const APPLE_TOUCH_ICON: Asset = asset!("/assets/icons/apple-touch-icon.png");
+
+fn connection_status_variant(conn: &ConnectionState) -> StatusVariant {
+  match conn {
+    ConnectionState::Connected { .. } => StatusVariant::Success,
+    ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => StatusVariant::Warning,
+    ConnectionState::Failed { .. } => StatusVariant::Destructive,
+    ConnectionState::Disconnected | ConnectionState::Closed => StatusVariant::Neutral,
+  }
+}
+
+fn connection_badge_variant(conn: &ConnectionState) -> BadgeVariant {
+  match conn {
+    ConnectionState::Connected { .. } => BadgeVariant::Success,
+    ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => BadgeVariant::Warning,
+    ConnectionState::Failed { .. } => BadgeVariant::Destructive,
+    ConnectionState::Disconnected | ConnectionState::Closed => BadgeVariant::Secondary,
+  }
+}
+
+fn next_theme(current: &Theme) -> Theme {
+  match current {
+    Theme::System => Theme::Light,
+    Theme::Light => Theme::Dark,
+    Theme::Dark | Theme::Preset(_) => Theme::System,
+  }
+}
+
+fn theme_label(current: &Theme, locale: Locale) -> &'static str {
+  let key = match current {
+    Theme::System => CopyKey::ThemeSystem,
+    Theme::Light => CopyKey::ThemeLight,
+    Theme::Dark => CopyKey::ThemeDark,
+    Theme::Preset(_) => CopyKey::ThemeCustom,
+  };
+  locale.t(key)
+}
+
+fn theme_short_icon(current: &Theme) -> &'static str {
+  match current {
+    Theme::System => "◐",
+    Theme::Light => "☀",
+    Theme::Dark => "☾",
+    Theme::Preset(_) => "◈",
+  }
+}
+
+fn theme_short_label(current: &Theme, locale: Locale) -> &'static str {
+  match (locale, current) {
+    (Locale::ZhCn, Theme::System) => "跟随系统",
+    (Locale::EnUs, Theme::System) => "System",
+    (Locale::ZhCn, Theme::Light) => "浅色",
+    (Locale::EnUs, Theme::Light) => "Light",
+    (Locale::ZhCn, Theme::Dark) => "深色",
+    (Locale::EnUs, Theme::Dark) => "Dark",
+    (Locale::ZhCn, Theme::Preset(_)) => "自定义",
+    (Locale::EnUs, Theme::Preset(_)) => "Custom",
+  }
+}
+
+#[component]
+fn NavIcon(section: NavSection) -> Element {
+  match section {
+    NavSection::Chat => rsx! {
+      svg {
+        xmlns: "http://www.w3.org/2000/svg",
+        view_box: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        stroke_width: "1.8",
+        stroke_linecap: "round",
+        stroke_linejoin: "round",
+        class: "h-4 w-4 shrink-0",
+        "aria-hidden": "true",
+        path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
+      }
+    },
+    NavSection::Files => rsx! {
+      svg {
+        xmlns: "http://www.w3.org/2000/svg",
+        view_box: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        stroke_width: "1.8",
+        stroke_linecap: "round",
+        stroke_linejoin: "round",
+        class: "h-4 w-4 shrink-0",
+        "aria-hidden": "true",
+        path { d: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" }
+      }
+    },
+    NavSection::Runtime => rsx! {
+      svg {
+        xmlns: "http://www.w3.org/2000/svg",
+        view_box: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        stroke_width: "1.8",
+        stroke_linecap: "round",
+        stroke_linejoin: "round",
+        class: "h-4 w-4 shrink-0",
+        "aria-hidden": "true",
+        polyline { points: "4 17 10 11 4 5" }
+        line { x1: "12", y1: "19", x2: "20", y2: "19" }
+      }
+    },
+    NavSection::Schedule => rsx! {
+      svg {
+        xmlns: "http://www.w3.org/2000/svg",
+        view_box: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        stroke_width: "1.8",
+        stroke_linecap: "round",
+        stroke_linejoin: "round",
+        class: "h-4 w-4 shrink-0",
+        "aria-hidden": "true",
+        circle { cx: "12", cy: "12", r: "9" }
+        polyline { points: "12 7 12 12 15 15" }
+      }
+    },
+    NavSection::Extensions => rsx! {
+      svg {
+        xmlns: "http://www.w3.org/2000/svg",
+        view_box: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        stroke_width: "1.8",
+        stroke_linecap: "round",
+        stroke_linejoin: "round",
+        class: "h-4 w-4 shrink-0",
+        "aria-hidden": "true",
+        rect { x: "3", y: "3", width: "7", height: "7", rx: "1" }
+        rect { x: "14", y: "3", width: "7", height: "7", rx: "1" }
+        rect { x: "14", y: "14", width: "7", height: "7", rx: "1" }
+        rect { x: "3", y: "14", width: "7", height: "7", rx: "1" }
+      }
+    },
+    NavSection::Settings => rsx! {
+      svg {
+        xmlns: "http://www.w3.org/2000/svg",
+        view_box: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        stroke_width: "1.8",
+        stroke_linecap: "round",
+        stroke_linejoin: "round",
+        class: "h-4 w-4 shrink-0",
+        "aria-hidden": "true",
+        line { x1: "4", y1: "6", x2: "20", y2: "6" }
+        circle { cx: "9", cy: "6", r: "2" }
+        line { x1: "4", y1: "12", x2: "20", y2: "12" }
+        circle { cx: "15", cy: "12", r: "2" }
+        line { x1: "4", y1: "18", x2: "20", y2: "18" }
+        circle { cx: "11", cy: "18", r: "2" }
+      }
+    },
+    NavSection::Hosts => rsx! {
+      svg {
+        xmlns: "http://www.w3.org/2000/svg",
+        view_box: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        stroke_width: "1.8",
+        stroke_linecap: "round",
+        stroke_linejoin: "round",
+        class: "h-4 w-4 shrink-0",
+        "aria-hidden": "true",
+        rect { x: "3", y: "4", width: "18", height: "6", rx: "2" }
+        rect { x: "3", y: "14", width: "18", height: "6", rx: "2" }
+        line { x1: "7", y1: "7", x2: "7.01", y2: "7" }
+        line { x1: "7", y1: "17", x2: "7.01", y2: "17" }
+      }
+    },
+  }
+}
+
+/// Root DSH Desktop application component shared across Desktop, Mobile, and Web targets.
+#[component]
+pub fn App() -> Element {
+  let state = AppState::init();
+  use_context_provider(|| state);
+
+  let mut mobile_open = use_signal(|| false);
+  let mut palette_open = use_signal(|| false);
+  let mut shortcuts_open = use_signal(|| false);
+  let mut auto_booted = use_signal(|| false);
+
+  let mut dispatch_action = move |action: DesktopMenuAction| match action {
+    DesktopMenuAction::ShowMainWindow => {
+      show_main_window();
+    }
+    DesktopMenuAction::QuitApp => {
+      if let Some(client) = state.client.peek().clone() {
+        client.close();
+      }
+      quit_desktop_app();
+    }
+    DesktopMenuAction::CommandPalette => {
+      show_main_window();
+      let next = !*palette_open.peek();
+      palette_open.set(next);
+    }
+    DesktopMenuAction::ShowShortcuts => {
+      show_main_window();
+      let next = !*shortcuts_open.peek();
+      shortcuts_open.set(next);
+    }
+    DesktopMenuAction::NewSession => {
+      show_main_window();
+      spawn(async move {
+        create_quick_session(state).await;
+      });
+    }
+    DesktopMenuAction::RefreshSnapshot => {
+      let seq = *state.connection_seq.peek();
+      spawn(async move {
+        refresh_snapshot(state, seq).await;
+      });
+    }
+    DesktopMenuAction::Reconnect => {
+      if let Some(client) = state.client.peek().clone() {
+        client.reconnect_now();
+      }
+    }
+    DesktopMenuAction::NavChat => {
+      let mut nav = state.nav;
+      nav.set(NavSection::Chat);
+    }
+    DesktopMenuAction::NavFiles => {
+      let mut nav = state.nav;
+      nav.set(NavSection::Files);
+    }
+    DesktopMenuAction::NavRuntime => {
+      let mut nav = state.nav;
+      nav.set(NavSection::Runtime);
+    }
+    DesktopMenuAction::NavSchedule => {
+      let mut nav = state.nav;
+      nav.set(NavSection::Schedule);
+    }
+    DesktopMenuAction::NavExtensions => {
+      let mut nav = state.nav;
+      nav.set(NavSection::Extensions);
+    }
+    DesktopMenuAction::NavSettings => {
+      let mut nav = state.nav;
+      nav.set(NavSection::Settings);
+    }
+    DesktopMenuAction::NavHosts => {
+      let mut nav = state.nav;
+      nav.set(NavSection::Hosts);
+    }
+    DesktopMenuAction::CycleTheme => {
+      let next = next_theme(&state.theme.read());
+      state.set_theme(next);
+    }
+    DesktopMenuAction::ToggleLocale => {
+      let next = (*state.locale.peek()).toggle();
+      state.set_locale(next);
+    }
+  };
+
+  use_desktop_menu_listener(dispatch_action);
+  let window_fullscreen = use_desktop_window_events();
+  let mut last_menu_locale = use_signal(|| *state.locale.peek());
+  let mut last_pending_count = use_signal(|| 0usize);
+
+  // Register the PWA Service Worker once on Web (WASM) over HTTPS / localhost.
+  // Pure WebIDL binding via `web-sys`; zero inline JS / zero `eval`.
+  #[cfg(target_arch = "wasm32")]
+  use_effect(move || {
+    if let Some(window) = web_sys::window() {
+      let loc = window.location();
+      let protocol = loc.protocol().unwrap_or_default();
+      let hostname = loc.hostname().unwrap_or_default();
+      let secure_origin =
+        protocol == "https:" || hostname == "localhost" || hostname == "127.0.0.1";
+      if secure_origin {
+        let _promise = window.navigator().service_worker().register("/sw.js");
+      }
+    }
+  });
+
+  // Fast foreground-resume probe & reconnect (iOS sceneDidBecomeActive, Desktop focus wake, Web online/visibilitychange).
+  use_effect(move || {
+    spawn(async move {
+      let mut rx = crate::ios_scene::subscribe_foreground_resume();
+      while rx.changed().await.is_ok() {
+        if let Some(client) = state.client.peek().clone() {
+          let probe_connected = cfg!(any(
+            target_os = "ios",
+            target_os = "android",
+            target_arch = "wasm32"
+          ));
+          let _ = client.resume_foreground(probe_connected).await;
+        }
+      }
+    });
+  });
+
+  // Web / PWA: translate browser `visibilitychange` (visible) and `online` events into foreground-resume ticks.
+  #[cfg(target_arch = "wasm32")]
+  use_effect(move || {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    let Some(window) = web_sys::window() else {
+      return;
+    };
+    let on_online = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+      crate::ios_scene::notify_foreground_resume();
+    });
+    let _ = window.add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref());
+    on_online.forget();
+
+    if let Some(doc) = window.document() {
+      let doc_clone = doc.clone();
+      let on_vis = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        if doc_clone.visibility_state() == web_sys::VisibilityState::Visible {
+          crate::ios_scene::notify_foreground_resume();
+        }
+      });
+      let _ =
+        doc.add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
+      on_vis.forget();
+    }
+  });
+
+  // Auto-connect to the active host on startup:
+  // - Native (Desktop / Mobile): connects when `auto_connect` is true and a Bearer token is stored.
+  // - Web (WASM): probes `/auth/status` first so an existing `HttpOnly` cookie resumes seamlessly.
+  use_effect(move || {
+    if *auto_booted.peek() {
+      return;
+    }
+    auto_booted.set(true);
+    let candidate = state.hosts.peek().active_host().cloned();
+    if let Some(host) = candidate
+      && host.auto_connect
+    {
+      if host.has_token() {
+        let host_id = host.id.clone();
+        spawn(async move {
+          connect_host(state, host_id).await;
+        });
+      } else if cfg!(target_arch = "wasm32") {
+        spawn(async move {
+          if let Ok(probe_client) = host.build_client() {
+            let authed = probe_client.auth_status().await.unwrap_or(false);
+            probe_client.close();
+            if authed {
+              connect_host(state, host.id).await;
+            }
+          }
+        });
+      }
+    }
+  });
+
+  let store = state.hosts.read().clone();
+  let active_host = store.active_host().cloned();
+  let conn_state = state.connection_state.read().clone();
+  let snap = state.snapshot.read().clone();
+  let current_nav = (state.nav)();
+  let current_theme = state.theme.read().clone();
+  let locale = (state.locale)();
+  let sidebar_collapsed = (state.sidebar_collapsed)();
+  let rail_collapsed = sidebar_collapsed && !mobile_open();
+  let banner = state.banner.read().clone();
+
+  let active_schedules = snap
+    .schedules
+    .iter()
+    .filter(|s| s.status == "active")
+    .count();
+  let running_sessions_count = snap.sessions.iter().filter(|s| s.running).count();
+  let pending_interactions_count =
+    snap.pending_approvals.len() + snap.pending_questions.len();
+  use_desktop_tray(
+    locale,
+    connection_state_label_for(&conn_state, locale).to_string(),
+    running_sessions_count,
+    pending_interactions_count,
+  );
+  use_effect(use_reactive(&locale, move |next_loc| {
+    if *last_menu_locale.peek() != next_loc {
+      last_menu_locale.set(next_loc);
+      sync_native_menu_locale(next_loc);
+    }
+  }));
+  use_effect(use_reactive(&pending_interactions_count, move |count| {
+    let prev = *last_pending_count.peek();
+    last_pending_count.set(count);
+    set_dock_badge(count);
+    if count > prev {
+      request_dock_attention(true);
+    }
+  }));
+  let show_macos_titlebar_inset = has_macos_unified_titlebar() && !window_fullscreen();
+  let nav_sections: [(NavSection, Option<usize>); 7] = [
+    (NavSection::Chat, Some(snap.sessions.len())),
+    (NavSection::Files, Some(snap.workspaces.len())),
+    (NavSection::Runtime, None),
+    (NavSection::Schedule, (active_schedules > 0).then_some(active_schedules)),
+    (NavSection::Extensions, Some(snap.bundles.len())),
+    (NavSection::Settings, None),
+    (NavSection::Hosts, Some(store.hosts.len())),
+  ];
+
+  rsx! {
+    document::Title { "DSH Desktop · DeepSeek Harness" }
+    document::Link { rel: "manifest", href: "/manifest.webmanifest" }
+    document::Link { rel: "icon", r#type: "image/x-icon", href: FAVICON_ICO }
+    document::Link { rel: "icon", r#type: "image/svg+xml", href: APP_ICON_SVG }
+    document::Link { rel: "apple-touch-icon", href: APPLE_TOUCH_ICON }
+    document::Meta { name: "theme-color", content: "#09090b" }
+    document::Meta { name: "apple-mobile-web-app-capable", content: "yes" }
+    document::Meta { name: "mobile-web-app-capable", content: "yes" }
+    document::Meta {
+      name: "apple-mobile-web-app-status-bar-style",
+      content: "black-translucent",
+    }
+    document::Meta { name: "apple-mobile-web-app-title", content: "DSH Desktop" }
+    document::Meta {
+      name: "viewport",
+      content: "width=device-width, initial-scale=1, viewport-fit=cover",
+    }
+    document::Stylesheet { href: APP_CSS }
+    ThemeController {
+      theme: current_theme.clone(),
+      on_theme_change: move |t| {
+        let mut sig = state.theme;
+        sig.set(t);
+      },
+    }
+
+    SidebarProvider {
+      collapsed: Some(sidebar_collapsed),
+      on_collapsed_change: move |next| state.set_sidebar_collapsed(next),
+      off_canvas: true,
+      mobile_open: Some(mobile_open()),
+      on_mobile_open_change: move |open| mobile_open.set(open),
+      div {
+        class: "flex h-[100dvh] w-full overflow-hidden bg-background text-foreground dsh-app-root dsh-safe-x outline-none",
+        "data-locale": locale.code(),
+        onkeydown: move |evt: KeyboardEvent| {
+          // macOS Desktop handles menu accelerators natively via AppKit (`muda`);
+          // other targets (Web, Linux, Windows) handle the same shortcuts here.
+          if cfg!(all(feature = "desktop", target_os = "macos")) {
+            return;
+          }
+          let primary = evt.modifiers().meta() || evt.modifiers().ctrl();
+          if !primary {
+            return;
+          }
+          let matched = match evt.key() {
+            Key::Character(ref ch) if ch.eq_ignore_ascii_case("k") => {
+              Some(DesktopMenuAction::CommandPalette)
+            }
+            Key::Character(ref ch) if ch == "/" || ch == "?" => {
+              Some(DesktopMenuAction::ShowShortcuts)
+            }
+            Key::Character(ref ch) if ch.eq_ignore_ascii_case("t") && evt.modifiers().shift() => {
+              Some(DesktopMenuAction::CycleTheme)
+            }
+            Key::Character(ref ch) if ch == "," => Some(DesktopMenuAction::NavSettings),
+            Key::Character(ref ch) if ch == "1" => Some(DesktopMenuAction::NavChat),
+            Key::Character(ref ch) if ch == "2" => Some(DesktopMenuAction::NavFiles),
+            Key::Character(ref ch) if ch == "3" => Some(DesktopMenuAction::NavRuntime),
+            Key::Character(ref ch) if ch == "4" => Some(DesktopMenuAction::NavSchedule),
+            Key::Character(ref ch) if ch == "5" => Some(DesktopMenuAction::NavExtensions),
+            Key::Character(ref ch) if ch == "6" => Some(DesktopMenuAction::NavSettings),
+            Key::Character(ref ch) if ch == "7" => Some(DesktopMenuAction::NavHosts),
+            _ => None,
+          };
+          if let Some(action) = matched {
+            evt.prevent_default();
+            dispatch_action(action);
+          }
+        },
+        Sidebar { shortcut: 'b', class: "shrink-0",
+          SidebarHeader {
+            class: if rail_collapsed {
+              if show_macos_titlebar_inset {
+                "relative flex-col items-center justify-center gap-2 px-1.5 pt-8 pb-3"
+              } else {
+                "relative flex-col items-center justify-center gap-2 px-1.5 py-3"
+              }
+            } else if show_macos_titlebar_inset {
+              "relative flex-col items-stretch gap-2.5 pt-8 pb-3"
+            } else {
+              "relative flex-col items-stretch gap-2.5 py-3"
+            },
+            if show_macos_titlebar_inset {
+              div {
+                class: "absolute inset-x-0 top-0 h-7 select-none",
+                "aria-hidden": "true",
+                onmousedown: move |_| start_window_drag(),
+                ondoubleclick: move |_| toggle_window_maximized(),
+              }
+            }
+            if rail_collapsed {
+              div {
+                class: "relative flex items-center justify-center",
+                title: "DSH Desktop · {connection_state_label_for(&conn_state, locale)}",
+                img {
+                  src: APP_ICON_SVG,
+                  alt: "DSH Desktop",
+                  class: "h-7 w-7 shrink-0 rounded-md",
+                }
+                span { class: "absolute -bottom-0.5 -right-0.5",
+                  Status {
+                    variant: connection_status_variant(&conn_state),
+                    size: StatusSize::Sm,
+                  }
+                }
+              }
+            } else {
+              div { class: "flex items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 min-w-0",
+                  img {
+                    src: APP_ICON_SVG,
+                    alt: "DSH Desktop",
+                    class: "h-7 w-7 shrink-0 rounded-md",
+                  }
+                  div { class: "min-w-0",
+                    div { class: "truncate text-sm font-semibold leading-tight text-sidebar-foreground",
+                      "DSH Desktop"
+                    }
+                    div { class: "truncate text-[11px] text-muted-foreground",
+                      "Remote Agent Client"
+                    }
+                  }
+                }
+                Status {
+                  variant: connection_status_variant(&conn_state),
+                  size: StatusSize::Md,
+                  label: connection_state_label_for(&conn_state, locale).to_string(),
+                }
+              }
+
+              // Quick multi-Host switcher right in the sidebar header
+              if !store.hosts.is_empty() {
+                NativeSelect {
+                  size: NativeSelectSize::Sm,
+                  "aria-label": locale.t(CopyKey::SelectHostAria),
+                  on_value_change: move |host_id: String| {
+                    spawn(async move {
+                      connect_host(state, host_id).await;
+                    });
+                  },
+                  for host in store.hosts.iter() {
+                    NativeSelectOption {
+                      key: "{host.id}",
+                      value: host.id.clone(),
+                      selected: store.active_host_id.as_deref() == Some(host.id.as_str()),
+                      "{host.name}"
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          SidebarContent {
+            class: if rail_collapsed { "space-y-1 px-1.5 py-2" } else { "space-y-3" },
+            SidebarGroup { class: if rail_collapsed { "gap-1 py-1" } else { "" },
+              if !rail_collapsed {
+                SidebarGroupLabel { "{locale.t(CopyKey::SidebarGroupWorkspace)}" }
+              }
+              for (section, count) in nav_sections {
+                SidebarItem {
+                  active: current_nav == section,
+                  title: section.label_for(locale),
+                  "aria-label": section.label_for(locale),
+                  onclick: move |_| {
+                    let mut nav = state.nav;
+                    nav.set(section);
+                    mobile_open.set(false);
+                  },
+                  class: if rail_collapsed {
+                    "relative w-full justify-center px-0"
+                  } else {
+                    "w-full justify-between text-left"
+                  },
+                  if rail_collapsed {
+                    NavIcon { section }
+                    if let Some(n) = count
+                      && n > 0
+                    {
+                      span { class: "absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary" }
+                    }
+                  } else {
+                    div { class: "flex min-w-0 items-center gap-2",
+                      NavIcon { section }
+                      span { class: "truncate", "{section.label_for(locale)}" }
+                    }
+                    if let Some(n) = count {
+                      Badge {
+                        variant: if current_nav == section { BadgeVariant::Default } else { BadgeVariant::Secondary },
+                        style: BadgeStyle::Soft,
+                        size: BadgeSize::Xs,
+                        pill: true,
+                        "{n}"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            if !rail_collapsed && !snap.workspaces.is_empty() {
+              Separator {}
+              SidebarGroup {
+                SidebarGroupLabel {
+                  if locale == Locale::EnUs {
+                    "Remote Workspaces ({snap.workspaces.len()})"
+                  } else {
+                    "远端工作区 ({snap.workspaces.len()})"
+                  }
+                }
+                for ws in snap.workspaces.iter().take(6) {
+                  div {
+                    key: "{ws.workspace_id}",
+                    class: "rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+                    div { class: "truncate font-medium text-sidebar-foreground", "{ws.title}" }
+                    div { class: "truncate dsh-mono text-[11px]", "{ws.path}" }
+                  }
+                }
+              }
+            }
+          }
+
+          SidebarFooter {
+            class: if rail_collapsed { "flex flex-col items-center gap-1 p-1.5" } else { "space-y-1.5" },
+            if rail_collapsed {
+              Button {
+                variant: ButtonVariant::Ghost,
+                size: ButtonSize::Xs,
+                title: theme_label(&current_theme, locale),
+                "aria-label": theme_label(&current_theme, locale),
+                onclick: move |_| {
+                  let next = next_theme(&state.theme.read());
+                  state.set_theme(next);
+                },
+                "{theme_short_icon(&current_theme)}"
+              }
+              Button {
+                variant: ButtonVariant::Ghost,
+                size: ButtonSize::Xs,
+                title: locale.t(CopyKey::LanguageSwitchTitle),
+                "aria-label": locale.t(CopyKey::LanguageSwitchTitle),
+                onclick: move |_| {
+                  state.set_locale(locale.toggle());
+                },
+                "{locale.short_toggle_label()}"
+              }
+            } else {
+              div { class: "grid grid-cols-2 gap-1",
+                Button {
+                  variant: ButtonVariant::Ghost,
+                  size: ButtonSize::Xs,
+                  class: "w-full min-w-0 justify-center gap-1 px-2 text-xs text-sidebar-foreground/90",
+                  title: theme_label(&current_theme, locale),
+                  "aria-label": theme_label(&current_theme, locale),
+                  onclick: move |_| {
+                    let next = next_theme(&state.theme.read());
+                    state.set_theme(next);
+                  },
+                  span { class: "shrink-0", "{theme_short_icon(&current_theme)}" }
+                  span { class: "truncate", "{theme_short_label(&current_theme, locale)}" }
+                }
+                Button {
+                  variant: ButtonVariant::Ghost,
+                  size: ButtonSize::Xs,
+                  class: "w-full min-w-0 justify-center px-2 text-xs text-sidebar-foreground/90",
+                  title: locale.t(CopyKey::LanguageSwitchTitle),
+                  "aria-label": locale.t(CopyKey::LanguageSwitchTitle),
+                  onclick: move |_| {
+                    state.set_locale(locale.toggle());
+                  },
+                  "{locale.short_toggle_label()}"
+                }
+              }
+              if let Some(host) = &active_host {
+                div { class: "flex items-center justify-between gap-1.5 px-1.5 pb-0.5",
+                  div { class: "min-w-0 flex-1 truncate text-[11px] text-muted-foreground dsh-mono",
+                    title: "{host.base_url}",
+                    "{host.base_url}"
+                  }
+                  if matches!(conn_state, ConnectionState::Connected { .. } | ConnectionState::Reconnecting { .. }) {
+                    Button {
+                      variant: ButtonVariant::Ghost,
+                      size: ButtonSize::Xs,
+                      class: "h-6 shrink-0 px-1.5 text-[11px] text-muted-foreground hover:text-foreground",
+                      title: locale.t(CopyKey::Reconnect),
+                      "aria-label": locale.t(CopyKey::Reconnect),
+                      onclick: move |_| {
+                        if let Some(client) = state.client.peek().clone() {
+                          client.reconnect_now();
+                        }
+                      },
+                      "{locale.t(CopyKey::Reconnect)}"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Main viewport column
+        div { class: "flex min-w-0 flex-1 flex-col overflow-hidden",
+          header {
+            class: "flex min-h-13 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-border bg-card/80 px-3 sm:px-4 dsh-safe-top select-none overflow-hidden",
+            onmousedown: move |_| {
+              if has_macos_unified_titlebar() {
+                start_window_drag();
+              }
+            },
+            ondoubleclick: move |_| {
+              if has_macos_unified_titlebar() {
+                toggle_window_maximized();
+              }
+            },
+            div { class: "flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden",
+              div {
+                class: "shrink-0",
+                onmousedown: move |evt: MouseEvent| evt.stop_propagation(),
+                SidebarTrigger {
+                  "aria-label": if locale == Locale::EnUs { "Toggle sidebar" } else { "切换侧边栏" },
+                  span { class: "text-base leading-none", "☰" }
+                }
+              }
+              div { class: "min-w-0 flex-1 overflow-hidden",
+                div { class: "truncate text-sm font-semibold leading-tight text-foreground",
+                  "{current_nav.label_for(locale)}"
+                }
+                div { class: "hidden truncate text-xs leading-tight text-muted-foreground sm:block",
+                  "{current_nav.subtitle_for(locale)}"
+                }
+              }
+            }
+
+            div {
+              class: "flex shrink-0 items-center gap-1.5 sm:gap-2",
+              onmousedown: move |evt: MouseEvent| evt.stop_propagation(),
+              Button {
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Xs,
+                class: "hidden sm:inline-flex items-center gap-1.5 px-2 text-muted-foreground whitespace-nowrap",
+                title: "{locale.t(CopyKey::CommandPalette)} (⌘K)",
+                onclick: move |_| palette_open.set(true),
+                span { class: "hidden lg:inline", "{locale.t(CopyKey::CommandPalette)}" }
+                Kbd { size: KbdSize::Sm, "⌘K" }
+              }
+              Button {
+                variant: ButtonVariant::Ghost,
+                size: ButtonSize::Xs,
+                class: "hidden xl:inline-flex items-center gap-1 px-2 text-muted-foreground whitespace-nowrap",
+                title: "{locale.t(CopyKey::Shortcuts)} (⌘/)",
+                onclick: move |_| shortcuts_open.set(true),
+                span { "{locale.t(CopyKey::Shortcuts)}" }
+                Kbd { size: KbdSize::Sm, "⌘/" }
+              }
+              if !snap.pending_approvals.is_empty() || !snap.pending_questions.is_empty() {
+                Badge {
+                  variant: BadgeVariant::Warning,
+                  style: BadgeStyle::Solid,
+                  size: BadgeSize::Sm,
+                  pill: true,
+                  class: "shrink-0 whitespace-nowrap",
+                  "{locale.t(CopyKey::PendingInteractions)} ({snap.pending_approvals.len() + snap.pending_questions.len()})"
+                }
+              }
+              Badge {
+                variant: connection_badge_variant(&conn_state),
+                style: BadgeStyle::Soft,
+                size: BadgeSize::Sm,
+                pill: true,
+                class: "gap-1.5 shrink-0 whitespace-nowrap",
+                Status {
+                  variant: connection_status_variant(&conn_state),
+                  size: StatusSize::Sm,
+                }
+                span { "{connection_state_label_for(&conn_state, locale)}" }
+              }
+            }
+          }
+
+          // Optional dismissible notification banner
+          if let Some(msg) = banner {
+            div { class: "shrink-0 border-b border-border px-4 py-2 bg-background",
+              Alert {
+                variant: match msg.kind {
+                  BannerKind::Success => AlertVariant::Success,
+                  BannerKind::Error => AlertVariant::Destructive,
+                  BannerKind::Info => AlertVariant::Info,
+                },
+                style: AlertStyle::Soft,
+                class: "flex items-center justify-between gap-3 py-2 px-3",
+                AlertDescription { class: "min-w-0 flex-1 break-all text-xs", "{msg.text}" }
+                div { class: "flex shrink-0 items-center gap-1.5",
+                  if let Some(BannerAction::RevealPath(path)) = msg.action.clone() {
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      onclick: move |_| {
+                        crate::desktop::reveal_in_finder(&path);
+                      },
+                      if locale == Locale::EnUs { "Reveal in Finder" } else { "在访达中显示" }
+                    }
+                  }
+                  Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Xs,
+                    onclick: move |_| {
+                      let mut b = state.banner;
+                      b.set(None);
+                    },
+                    "{locale.t(CopyKey::Close)}"
+                  }
+                }
+              }
+            }
+          }
+
+          main { class: "min-w-0 flex-1 overflow-y-auto overflow-x-hidden dsh-safe-bottom-md",
+            match current_nav {
+              NavSection::Hosts => rsx! { HostsView {} },
+              NavSection::Chat => rsx! { ChatView {} },
+              NavSection::Files => rsx! { FilesView {} },
+              NavSection::Runtime => rsx! { RuntimeView {} },
+              NavSection::Schedule => rsx! { ScheduleView {} },
+              NavSection::Extensions => rsx! { ExtensionsView {} },
+              NavSection::Settings => rsx! { SettingsView {} },
+            }
+          }
+
+          // Mobile (< 768px) fixed safe-area bottom navigation bar with >= 48px touch targets.
+          nav {
+            "aria-label": locale.pick("移动端底部导航", "Mobile navigation"),
+            class: "grid grid-cols-5 shrink-0 border-t border-border bg-card/95 backdrop-blur dsh-safe-bottom md:hidden",
+            for (section, short_zh, short_en) in [
+              (NavSection::Chat, "会话", "Chat"),
+              (NavSection::Files, "文件", "Files"),
+              (NavSection::Runtime, "终端", "Term"),
+              (NavSection::Settings, "设置", "Settings"),
+              (NavSection::Hosts, "服务器", "Hosts"),
+            ] {
+              {
+                let is_active = current_nav == section;
+                let show_pending = section == NavSection::Chat && pending_interactions_count > 0;
+                let show_conn_dot = section == NavSection::Hosts;
+                let btn_cls = if is_active {
+                  "relative flex min-h-[52px] flex-col items-center justify-center gap-1 px-1 py-1.5 text-[10px] font-semibold leading-none text-primary transition-colors"
+                } else {
+                  "relative flex min-h-[52px] flex-col items-center justify-center gap-1 px-1 py-1.5 text-[10px] font-medium leading-none text-muted-foreground hover:text-foreground transition-colors"
+                };
+                rsx! {
+                  button {
+                    key: "mob-{short_en}",
+                    r#type: "button",
+                    class: "{btn_cls}",
+                    "aria-current": if is_active { "page" } else { "false" },
+                    onclick: move |_| {
+                      let mut nav = state.nav;
+                      nav.set(section);
+                      mobile_open.set(false);
+                    },
+                    span { class: "relative inline-flex items-center justify-center",
+                      NavIcon { section }
+                      if show_pending {
+                        span {
+                          class: "absolute -right-2 -top-1 inline-flex min-w-[14px] h-[14px] items-center justify-center rounded-full bg-warning px-1 text-[9px] font-bold text-warning-foreground",
+                          "{pending_interactions_count}"
+                        }
+                      } else if show_conn_dot {
+                        span { class: "absolute -right-1.5 -top-0.5",
+                          Status {
+                            variant: connection_status_variant(&conn_state),
+                            size: StatusSize::Sm,
+                          }
+                        }
+                      }
+                    }
+                    span { class: "max-w-full truncate",
+                      {locale.pick(short_zh, short_en)}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      CommandPalette {
+        open: palette_open,
+        on_action: dispatch_action,
+      }
+      ShortcutsDialog { open: shortcuts_open }
+      InteractionModals {}
+    }
+  }
+}

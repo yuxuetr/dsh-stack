@@ -1,0 +1,35 @@
+services:
+  dsh-server:
+    container_name: dsh-server
+    image: dsh-server:latest
+    build:
+      context: ./src
+      dockerfile: dsh-stack/server/Dockerfile
+    env_file:
+      - ./.env
+    environment:
+      DSH_HOME: /var/lib/dsh
+      DSH_PORT: "3080"
+      DSH_PROFILE: api-server
+      DSH_WORKSPACE_ROOT: /workspaces
+      DSH_WEB_DIST_DIR: /var/lib/dsh-web
+      DSH_BACKUP_DIR: /var/lib/dsh-backups
+      DSH_TELEMETRY_DISABLED: "1"
+      DSH_ENABLE_LSP: "${DSH_ENABLE_LSP:-1}"
+      DSH_ENABLE_BROWSER: "${DSH_ENABLE_BROWSER:-0}"
+    ports:
+      - "127.0.0.1:23080:3080"
+    volumes:
+      - ./data:/var/lib/dsh
+      - ./workspaces:/workspaces
+      - ./web-dist:/var/lib/dsh-web:ro
+      - ./backups:/var/lib/dsh-backups:ro
+      - ./src/dsh-stack/server/profile:/app/dsh-stack/server/profile:ro
+      - ./src/dsh-stack/server/entrypoint.sh:/app/dsh-stack/server/entrypoint.sh:ro
+    restart: unless-stopped
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

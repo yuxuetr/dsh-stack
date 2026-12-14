@@ -1,0 +1,6 @@
+{
+  "name": "dsh-api-server-runtime",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs"
+}

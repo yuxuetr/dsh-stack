@@ -1,0 +1,41 @@
+# Pure-Host LSP code-navigation overlay for clientless DSH API Server.
+#
+# Activated automatically by `entrypoint.sh` when `DSH_ENABLE_LSP=1` and the
+# language-server binaries (`rust-analyzer`, `typescript-language-server`,
+# `pyright-langserver`) are present on PATH. Processes launch lazily on the
+# first matching `lsp` tool query and are pooled per canonical workspace.
+
+- insert:
+    - id: lsp
+      name: '@deepseek-ai/dsh-lsp'
+
+    - id: lsp-stdio
+      name: '@deepseek-ai/dsh-lsp-stdio'
+      config:
+        servers:
+          rust:
+            command: rust-analyzer
+            args: []
+            extensionToLanguage:
+              '.rs': rust
+          typescript:
+            command: typescript-language-server
+            args: ['--stdio']
+            extensionToLanguage:
+              '.ts': typescript
+              '.tsx': typescriptreact
+              '.mts': typescript
+              '.cts': typescript
+              '.js': javascript
+              '.jsx': javascriptreact
+              '.mjs': javascript
+              '.cjs': javascript
+          python:
+            command: pyright-langserver
+            args: ['--stdio']
+            extensionToLanguage:
+              '.py': python
+              '.pyi': python
+
+    - id: tool-lsp
+      name: '@deepseek-ai/dsh-tool-lsp'

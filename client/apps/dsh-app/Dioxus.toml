@@ -1,0 +1,39 @@
+[application]
+name = "dsh-desktop"
+
+[web.app]
+title = "DSH Desktop · DeepSeek Harness"
+
+[bundle]
+identifier = "dev.dshstack.desktop"
+publisher = "DSH Stack"
+icon = ["assets/icons/app-icon.icns", "assets/icons/icon-512.png"]
+category = "DeveloperTool"
+short_description = "Remote DeepSeek Harness Agent Workbench"
+copyright = "Copyright (c) 2026 DSH Stack Contributors"
+
+[bundle.macos]
+bundle_name = "DSH Desktop"
+minimum_system_version = "13.0"
+hardened_runtime = false
+
+[ios.raw]
+info_plist = """
+<key>UIApplicationSceneManifest</key>
+<dict>
+  <key>UIApplicationSupportsMultipleScenes</key>
+  <false/>
+  <key>UISceneConfigurations</key>
+  <dict>
+    <key>UIWindowSceneSessionRoleApplication</key>
+    <array>
+      <dict>
+        <key>UISceneConfigurationName</key>
+        <string>Default Configuration</string>
+        <key>UISceneDelegateClassName</key>
+        <string>DshSceneDelegate</string>
+      </dict>
+    </array>
+  </dict>
+</dict>
+"""

@@ -1,0 +1,2856 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+// ---------------------------------------------------------------------------
+// Health
+// ---------------------------------------------------------------------------
+
+/// Response from `GET /healthz` (`api-server-runtime`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HealthStatus {
+  pub ok: bool,
+  pub ready: bool,
+  #[serde(default)]
+  pub mode: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// LLM Content Blocks & Streaming Chunks (merge-extensible)
+// ---------------------------------------------------------------------------
+
+/// Token accounting reported on `assistant/message` or `usage` stream chunks.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+  pub input_tokens: u64,
+  pub output_tokens: u64,
+  #[serde(default)]
+  pub total_tokens: Option<u64>,
+  #[serde(default)]
+  pub cache_read_tokens: Option<u64>,
+  #[serde(default)]
+  pub cache_write_tokens: Option<u64>,
+  #[serde(default)]
+  pub reasoning_tokens: Option<u64>,
+}
+
+/// Known canonical `ContentBlock` variants (`packages/llm/llm/src/types.ts`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum KnownContentBlock {
+  Text {
+    text: String,
+  },
+  Reasoning {
+    text: String,
+  },
+  ToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+  },
+  Image {
+    attachment: Value,
+    #[serde(default)]
+    offloaded: Option<bool>,
+  },
+  File {
+    attachment: Value,
+  },
+  ToolAddition {
+    #[serde(rename = "toolName")]
+    tool_name: String,
+  },
+  ToolRemoval {
+    #[serde(rename = "toolName")]
+    tool_name: String,
+  },
+}
+
+/// Merge-extensible message content block; unknown plugin blocks fall through to `Unknown`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ContentBlock {
+  Known(KnownContentBlock),
+  Unknown(Value),
+}
+
+/// Known `StreamChunk` variants inside `SessionAssistantStreamFrame::Chunk`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum KnownStreamChunk {
+  BlockStart {
+    index: usize,
+    #[serde(rename = "blockType")]
+    block_type: String,
+  },
+  TextDelta {
+    index: usize,
+    text: String,
+  },
+  ReasoningDelta {
+    index: usize,
+    text: String,
+  },
+  ToolCallDelta {
+    index: usize,
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "argumentsDelta")]
+    arguments_delta: String,
+  },
+  BlockEnd {
+    index: usize,
+    block: ContentBlock,
+  },
+  Usage {
+    usage: TokenUsage,
+  },
+  Finish {
+    reason: Value,
+    #[serde(default, rename = "replayState")]
+    replay_state: Option<Value>,
+  },
+}
+
+/// Merge-extensible LLM stream chunk.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum StreamChunk {
+  Known(KnownStreamChunk),
+  Unknown(Value),
+}
+
+// ---------------------------------------------------------------------------
+// Session namespace (`packages/api/session-controller/src/types.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionProjectionHints {
+  pub kind: String,
+  pub as_of_seq: u64,
+  #[serde(default)]
+  pub values: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionProjectionBaseline {
+  pub as_of_seq: u64,
+  #[serde(default)]
+  pub values: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+  pub agent_available: bool,
+  #[serde(default)]
+  pub format_status: Option<String>,
+  pub session_id: String,
+  pub updated_at: u64,
+  pub running: bool,
+  pub blank: bool,
+  #[serde(default)]
+  pub parent_session_id: Option<String>,
+  #[serde(default)]
+  pub origin: Option<Value>,
+  #[serde(default)]
+  pub cwd: Option<String>,
+  #[serde(default)]
+  pub projections: Option<SessionProjectionHints>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListRequest {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SessionListValue {
+  pub items: Vec<SessionSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchRequest {
+  pub query: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchItem {
+  pub session_id: String,
+  pub snippet: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchValue {
+  pub items: Vec<SessionSearchItem>,
+  pub has_more: bool,
+}
+
+/// Whole-log turn/step counts and LLM/tool/TTFT/decode timings (`sessionStats` projection).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionStatsProjection {
+  pub turns: u64,
+  pub steps: u64,
+  pub llm_ms: u64,
+  pub tool_ms: u64,
+  pub ttft_ms: u64,
+  pub ttft_steps: u64,
+  pub decode_ms: u64,
+  pub decode_tokens: u64,
+}
+
+/// One started turn's outline entry (`turnOutline` projection).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TurnOutlineEntry {
+  pub turn: u64,
+  pub seq: u64,
+  pub prompt: String,
+  pub response: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCreateRequest {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub workspace_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cwd: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub session_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub agent_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCreateValue {
+  pub session_id: String,
+  #[serde(default)]
+  pub agent_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSelection {
+  pub provider: String,
+  pub model: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSelectModelRequest {
+  pub session_id: String,
+  pub provider: String,
+  pub model: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SessionSelectModelValue {
+  pub selected: ModelSelection,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SessionRenameValue {
+  pub title: String,
+  pub seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionForkRequest {
+  pub session_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub at_seq: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub allow_migration: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionForkValue {
+  pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptMode {
+  Queue,
+  Steer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum PromptContentPart {
+  Text {
+    text: String,
+  },
+  Image {
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+  },
+  File {
+    #[serde(rename = "receiptId")]
+    receipt_id: String,
+  },
+}
+
+impl PromptContentPart {
+  pub fn text(text: impl Into<String>) -> Self {
+    Self::Text { text: text.into() }
+  }
+
+  pub fn file(receipt_id: impl Into<String>) -> Self {
+    Self::File {
+      receipt_id: receipt_id.into(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPromptRequest {
+  pub request_id: String,
+  pub session_id: String,
+  pub mode: PromptMode,
+  pub content: Vec<PromptContentPart>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub client_time_zone: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AcceptedValue {
+  pub accepted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum QueueAction {
+  Edit { content: Vec<TextPart> },
+  Remove,
+  Steer,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TextPart {
+  #[serde(rename = "type")]
+  pub kind: &'static str,
+  pub text: String,
+}
+
+impl TextPart {
+  pub fn new(text: impl Into<String>) -> Self {
+    Self {
+      kind: "text",
+      text: text.into(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SessionAddress {
+  Session {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+  },
+  Subagent {
+    #[serde(rename = "parentSessionId")]
+    parent_session_id: String,
+    #[serde(rename = "childSessionId")]
+    child_session_id: String,
+    mode: String,
+  },
+}
+
+impl SessionAddress {
+  pub fn session(session_id: impl Into<String>) -> Self {
+    Self::Session {
+      session_id: session_id.into(),
+    }
+  }
+
+  pub fn subagent(
+    parent_session_id: impl Into<String>,
+    child_session_id: impl Into<String>,
+    mode: impl Into<String>,
+  ) -> Self {
+    Self::Subagent {
+      parent_session_id: parent_session_id.into(),
+      child_session_id: child_session_id.into(),
+      mode: mode.into(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWireHeader {
+  pub version: u32,
+  pub id: String,
+  pub created_at: u64,
+  #[serde(default)]
+  pub cwd: Option<String>,
+  #[serde(default)]
+  pub parent_session: Option<String>,
+  pub is_seeded: bool,
+  #[serde(default)]
+  pub origin: Option<Value>,
+  #[serde(default)]
+  pub delegation_depth: Option<u32>,
+  #[serde(default)]
+  pub agent_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWireEvent {
+  #[serde(rename = "type")]
+  pub kind: String,
+  pub seq: u64,
+  pub time: u64,
+  pub data: Value,
+  #[serde(default)]
+  pub ignorable: Option<bool>,
+  #[serde(default)]
+  pub source_event_seqs: Option<Value>,
+  #[serde(default)]
+  pub surface_op: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SessionEventEntry {
+  #[serde(rename = "type")]
+  pub kind: String,
+  pub event: SessionWireEvent,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTurnWindow {
+  pub min_messages: u32,
+  pub min_turns: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPageRequest {
+  pub address: SessionAddress,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub through_seq: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub before_seq: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_messages: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub turn_window: Option<SessionTurnWindow>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEventsPage {
+  pub records: Vec<SessionEventEntry>,
+  pub has_more: bool,
+  pub cursor: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFollowRequest {
+  pub address: SessionAddress,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_messages: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub turn_window: Option<SessionTurnWindow>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub activate: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub assistant_stream: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAssistantStreamAttempt {
+  pub attempt_id: String,
+  pub started_after_seq: u64,
+  pub turn: u64,
+  pub step: u64,
+  pub next_index: u64,
+  #[serde(default)]
+  pub stream: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAssistantStreamBaseline {
+  pub revision: u64,
+  #[serde(default)]
+  pub active_attempt: Option<SessionAssistantStreamAttempt>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SessionAssistantEndOutcome {
+  Committed {
+    #[serde(rename = "eventType")]
+    event_type: String,
+    seq: u64,
+  },
+  Abandoned,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SessionAssistantStreamFrame {
+  Start {
+    #[serde(rename = "attemptId")]
+    attempt_id: String,
+    revision: u64,
+    #[serde(rename = "startedAfterSeq")]
+    started_after_seq: u64,
+    turn: u64,
+    step: u64,
+  },
+  Chunk {
+    #[serde(rename = "attemptId")]
+    attempt_id: String,
+    revision: u64,
+    index: u64,
+    time: u64,
+    chunk: StreamChunk,
+  },
+  End {
+    #[serde(rename = "attemptId")]
+    attempt_id: String,
+    revision: u64,
+    index: u64,
+    outcome: SessionAssistantEndOutcome,
+  },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum SessionFollowFrame {
+  Snapshot {
+    header: SessionWireHeader,
+    cursor: u64,
+    records: Vec<SessionEventEntry>,
+    #[serde(rename = "hasMore")]
+    has_more: bool,
+    projections: SessionProjectionBaseline,
+    #[serde(default, rename = "assistantStream")]
+    assistant_stream: Option<SessionAssistantStreamBaseline>,
+  },
+  Event {
+    event: SessionWireEvent,
+  },
+  AssistantStream {
+    frame: SessionAssistantStreamFrame,
+  },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SessionControlBaseline {
+  #[serde(default)]
+  pub projections: BTreeMap<String, SessionProjectionBaseline>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SessionProjectionChangeItem {
+  pub key: String,
+  pub val: Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SessionControlFrame {
+  Baseline {
+    value: SessionControlBaseline,
+  },
+  Projection {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    seq: u64,
+    changes: Vec<SessionProjectionChangeItem>,
+  },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionQueuedItem {
+  pub id: String,
+  pub placement: String,
+  #[serde(default)]
+  pub rpc_id: Option<String>,
+  #[serde(default)]
+  pub content: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionState {
+  pub cursor: u64,
+  pub active: bool,
+  pub running: bool,
+  #[serde(default)]
+  pub queue: Option<Vec<SessionQueuedItem>>,
+  #[serde(default)]
+  pub pending_input: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWaitRequest {
+  pub session_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timeout_ms: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub after_seq: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_messages: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SessionWaitOutput {
+  pub records: Vec<SessionEventEntry>,
+  pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SessionWaitValue {
+  pub reason: String,
+  pub state: SessionState,
+  pub output: SessionWaitOutput,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SessionEventFrame {
+  Ready,
+  Event { event: SessionWireEvent },
+}
+
+// ---------------------------------------------------------------------------
+// Skills namespace (`packages/api/session-controller/src/skill-catalog.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillEntry {
+  #[serde(default)]
+  pub path: Option<String>,
+  pub name: String,
+  pub description: String,
+  #[serde(default)]
+  pub when_to_use: Option<String>,
+  pub model_invocable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SkillListValue {
+  pub skills: Vec<SkillEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// Workspace & DirectoryPicker namespaces
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceView {
+  pub workspace_id: String,
+  pub path: String,
+  pub title: String,
+  pub session_ids: Vec<String>,
+  pub created_at: String,
+  pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBaseline {
+  pub items: Vec<WorkspaceView>,
+  pub archived_session_ids: Vec<String>,
+  pub pinned_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum WorkspaceFollowFrame {
+  Baseline {
+    value: WorkspaceBaseline,
+  },
+  Replace {
+    value: WorkspaceBaseline,
+  },
+  Upsert {
+    workspace: WorkspaceView,
+  },
+  Remove {
+    #[serde(rename = "workspaceId")]
+    workspace_id: String,
+  },
+  Order {
+    #[serde(rename = "workspaceIds")]
+    workspace_ids: Vec<String>,
+  },
+  Archived {
+    #[serde(rename = "archivedSessionIds")]
+    archived_session_ids: Vec<String>,
+  },
+  Pinned {
+    #[serde(rename = "pinnedSessionIds")]
+    pinned_session_ids: Vec<String>,
+  },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorkspaceCreateValue {
+  pub workspace: WorkspaceView,
+  pub created: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorkspaceValue {
+  pub workspace: WorkspaceView,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorkspaceDeleteValue {
+  pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceArchiveValue {
+  pub archived_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePinValue {
+  pub pinned_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DirectoryEntry {
+  pub name: String,
+  pub path: String,
+  pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DirectoryListing {
+  pub path: String,
+  pub home: String,
+  pub crumbs: Vec<DirectoryEntry>,
+  pub entries: Vec<DirectoryEntry>,
+  pub truncated: bool,
+}
+
+// ---------------------------------------------------------------------------
+// WorkspaceFiles namespace (`packages/api/workspace-files/src/types.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileStat {
+  pub absolute_path: String,
+  pub version: String,
+  #[serde(default)]
+  pub bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WorkspaceFileRange {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub offset: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileText {
+  pub absolute_path: String,
+  pub version: String,
+  #[serde(default)]
+  pub bytes: Option<u64>,
+  pub offset: u64,
+  pub text: String,
+  pub lines: u64,
+  pub eof: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WorkspaceByteRange {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub offset: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub length: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceByteReadOptions {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub range: Option<WorkspaceByteRange>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub base_file: Option<String>,
+}
+
+/// Decoded binary file response after splicing the `bytes-0` multipart attachment.
+#[derive(Debug, Clone)]
+pub struct WorkspaceFileBytes {
+  pub absolute_path: String,
+  pub version: String,
+  pub bytes: Option<u64>,
+  pub offset: u64,
+  pub data: Vec<u8>,
+  pub eof: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorkspaceDirectoryEntry {
+  pub name: String,
+  #[serde(rename = "type")]
+  pub entry_type: String,
+  #[serde(default)]
+  pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorkspaceDirectoryListing {
+  pub path: String,
+  pub entries: Vec<WorkspaceDirectoryEntry>,
+  pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileSearchRequest {
+  pub query: String,
+  pub excluded_paths: Vec<String>,
+  pub include_hidden: bool,
+  pub respect_gitignore: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorkspaceFileSearchMatch {
+  pub path: String,
+  #[serde(rename = "type")]
+  pub entry_type: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorkspaceFileSearchResult {
+  pub matches: Vec<WorkspaceFileSearchMatch>,
+  pub truncated: bool,
+  pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum WorkspaceFileChange {
+  Present {
+    #[serde(rename = "absolutePath")]
+    absolute_path: String,
+    version: String,
+  },
+  Absent {
+    #[serde(rename = "absolutePath")]
+    absolute_path: String,
+    absent: bool,
+  },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkspaceFileWatchFrame {
+  Ready,
+  Change { change: WorkspaceFileChange },
+}
+
+// ---------------------------------------------------------------------------
+// File Uploads (`POST /api/session/uploadFileBinary`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadReceipt {
+  pub receipt_id: String,
+  #[serde(default)]
+  pub file: Option<Value>,
+  #[serde(default)]
+  pub image: Option<Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Settings, Models, Agent Presets
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SettingsSecretView {
+  #[serde(default)]
+  pub path: Vec<String>,
+  #[serde(default)]
+  pub set: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsNamespaceView {
+  #[serde(default)]
+  pub auto_generate: bool,
+  pub ns: String,
+  #[serde(default)]
+  pub schema: Value,
+  #[serde(default)]
+  pub value: Value,
+  #[serde(default)]
+  pub base: Option<Value>,
+  #[serde(default)]
+  pub user: Option<Value>,
+  #[serde(default)]
+  pub applies: Option<String>,
+  #[serde(default)]
+  pub secrets: Vec<SettingsSecretView>,
+  #[serde(default)]
+  pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDescribeValue {
+  pub writable: bool,
+  pub has_document: bool,
+  #[serde(default)]
+  pub namespaces: Vec<SettingsNamespaceView>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ModelReasoningEffort {
+  pub id: String,
+  pub name: String,
+  #[serde(default)]
+  pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelReasoning {
+  pub efforts: Vec<ModelReasoningEffort>,
+  #[serde(default)]
+  pub default_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ModelCatalogModel {
+  pub id: String,
+  pub name: String,
+  #[serde(default)]
+  pub description: Option<String>,
+  #[serde(default)]
+  pub reasoning: Option<ModelReasoning>,
+  #[serde(default)]
+  pub badge: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ModelProviderGroup {
+  pub id: String,
+  pub name: String,
+  pub models: Vec<ModelCatalogModel>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ModelCatalogFailure {
+  pub id: String,
+  pub name: String,
+  pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalog {
+  pub default: ModelSelection,
+  #[serde(default)]
+  pub routable_providers: Vec<String>,
+  #[serde(default)]
+  pub groups: Vec<ModelProviderGroup>,
+  #[serde(default)]
+  pub failures: Vec<ModelCatalogFailure>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPresetRow {
+  pub id: String,
+  pub is_default: bool,
+  #[serde(default)]
+  pub name: Option<String>,
+  #[serde(default)]
+  pub description: Option<String>,
+  #[serde(default)]
+  pub broken: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AgentPresetRoster {
+  pub presets: Vec<AgentPresetRow>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPresetDocument {
+  pub agent_preset: String,
+  pub content: String,
+  #[serde(default)]
+  pub name: Option<String>,
+  #[serde(default)]
+  pub description: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Plugins & MCP (`pluginInventory`, `pluginManager`, `mcpManager`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInventoryEntry {
+  pub entry_id: String,
+  pub module_name: String,
+  #[serde(default)]
+  pub meta: Option<Value>,
+  pub enabled: bool,
+  #[serde(default)]
+  pub fiber_phase: Option<String>,
+  #[serde(default)]
+  pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInventorySnapshot {
+  #[serde(default)]
+  pub management_available: Option<bool>,
+  pub entries: Vec<PluginInventoryEntry>,
+  #[serde(default)]
+  pub agent_presets: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleRowInfo {
+  pub row_id: String,
+  pub module_name: String,
+  #[serde(default)]
+  pub meta: Option<Value>,
+  #[serde(default)]
+  pub entry_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleInfo {
+  pub name: String,
+  pub official: bool,
+  pub availability: String,
+  #[serde(default)]
+  pub version: Option<String>,
+  #[serde(default)]
+  pub meta: Option<Value>,
+  #[serde(default)]
+  pub description: Option<String>,
+  #[serde(default)]
+  pub listed_by_default: Option<bool>,
+  pub enabled: bool,
+  pub installed: bool,
+  #[serde(default)]
+  pub source: Option<String>,
+  pub optional: bool,
+  pub removable: bool,
+  #[serde(default)]
+  pub update: Option<String>,
+  #[serde(default)]
+  pub read_only_reason: Option<String>,
+  #[serde(default)]
+  pub error: Option<Value>,
+  #[serde(default)]
+  pub rows: Vec<BundleRowInfo>,
+  #[serde(default)]
+  pub overrides: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallBundleOptions {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub enabled: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub save_exact: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub request_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub approved_builds: Option<Vec<String>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub registry: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeResult {
+  pub changed: bool,
+  pub application: String,
+  #[serde(default)]
+  pub restart_reason: Option<String>,
+  pub stage: String,
+  pub target: String,
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub error: Option<Value>,
+  #[serde(default)]
+  pub warnings: Option<Vec<String>>,
+  #[serde(default)]
+  pub package_result: Option<Value>,
+  #[serde(default)]
+  pub bundle: Option<String>,
+  #[serde(default)]
+  pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpManagedServerView {
+  #[serde(default)]
+  pub authorization: Option<Value>,
+  pub name: String,
+  pub configured: bool,
+  pub status: Value,
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Waterfalls (`approval/request`, `user-questions/request`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalOutcome {
+  AllowedOnce,
+  Rejected,
+  Cancelled,
+  Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequestPayload {
+  pub tool_name: String,
+  #[serde(default)]
+  pub call_id: Option<String>,
+  #[serde(default)]
+  pub reason: Option<String>,
+  #[serde(default)]
+  pub display_reason: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AskUserQuestionOption {
+  pub label: String,
+  #[serde(default)]
+  pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionItem {
+  pub id: String,
+  pub question: String,
+  #[serde(default)]
+  pub detail: Option<String>,
+  #[serde(default)]
+  pub header: Option<String>,
+  #[serde(default)]
+  pub options: Option<Vec<AskUserQuestionOption>>,
+  #[serde(default)]
+  pub multi_select: Option<bool>,
+  #[serde(default)]
+  pub intent: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionWait {
+  pub call_id: String,
+  #[serde(default)]
+  pub timed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct AskUserQuestionRequestPayload {
+  pub questions: Vec<AskUserQuestionItem>,
+  #[serde(default)]
+  pub wait: Option<AskUserQuestionWait>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AskUserQuestionAnswerItem {
+  pub id: String,
+  pub selected: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub custom: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AskUserQuestionAnswer {
+  pub answers: Vec<AskUserQuestionAnswerItem>,
+}
+
+// ---------------------------------------------------------------------------
+// Terminal & Job namespaces
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TerminalShell {
+  pub path: String,
+  pub args: Vec<String>,
+  pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTerminalInfo {
+  pub id: String,
+  pub title: String,
+  pub shell: TerminalShell,
+  pub cwd: String,
+  pub cols: u16,
+  pub rows: u16,
+  pub state: String,
+  #[serde(default)]
+  pub exit_code: Option<i32>,
+  #[serde(default)]
+  pub error: Option<String>,
+  pub origin: String,
+  pub control: String,
+  #[serde(default)]
+  pub agent_released: Option<bool>,
+  #[serde(default)]
+  pub sandbox_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCreateRequest {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub shell_path: Option<String>,
+  pub id: String,
+  pub cols: u16,
+  pub rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum TerminalInput {
+  Write {
+    sequence: u64,
+    data: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    typed: Option<bool>,
+  },
+  Resize {
+    sequence: u64,
+    cols: u16,
+    rows: u16,
+  },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum TerminalFrame {
+  Snapshot {
+    sequence: u64,
+    screen: String,
+    info: WebTerminalInfo,
+    writable: bool,
+    #[serde(default, rename = "inputWindow")]
+    input_window: Option<Value>,
+  },
+  Output {
+    sequence: u64,
+    data: String,
+  },
+  State {
+    info: WebTerminalInfo,
+    writable: bool,
+  },
+  Ack {
+    sequence: u64,
+    #[serde(default)]
+    refusal: Option<String>,
+  },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobOutputMeta {
+  #[serde(default)]
+  pub total: u64,
+  #[serde(default)]
+  pub earliest: u64,
+  #[serde(default)]
+  pub spill_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobView {
+  pub id: String,
+  pub kind: String,
+  pub label: String,
+  #[serde(default)]
+  pub owner: Option<String>,
+  #[serde(default)]
+  pub output_limit_bytes: Option<u64>,
+  pub status: String,
+  #[serde(default)]
+  pub progress: Option<String>,
+  #[serde(default)]
+  pub detail: Option<String>,
+  #[serde(default)]
+  pub exit_code: Option<i32>,
+  #[serde(default)]
+  pub started_at: u64,
+  #[serde(default)]
+  pub finished_at: Option<u64>,
+  #[serde(default)]
+  pub output: JobOutputMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobChunk {
+  #[serde(default)]
+  pub at: u64,
+  #[serde(default)]
+  pub text: String,
+  #[serde(default)]
+  pub channel: Option<String>,
+  #[serde(default)]
+  pub gap_before: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct JobListFrame {
+  #[serde(rename = "type")]
+  pub kind: String,
+  #[serde(default)]
+  pub jobs: Vec<JobView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum JobFollowFrame {
+  Opened {
+    job: JobView,
+    from: u64,
+  },
+  Output {
+    #[serde(default)]
+    chunks: Vec<JobChunk>,
+    next: u64,
+    #[serde(default)]
+    lossy: Option<bool>,
+  },
+  Status {
+    job: JobView,
+  },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct JobKillValue {
+  pub outcome: String,
+}
+
+// ---------------------------------------------------------------------------
+// Permission Presets (`packages/interaction/permission-presets/src/types.ts`)
+// ---------------------------------------------------------------------------
+
+/// One selectable permission preset or the derived `custom` state.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetOption {
+  pub value: String,
+  pub name: String,
+  #[serde(default)]
+  pub description: Option<String>,
+}
+
+/// Process-level permission preset catalog returned by `permissionPresets/catalog`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionCatalog {
+  #[serde(default)]
+  pub options: Vec<PresetOption>,
+  #[serde(default)]
+  pub default_options: Vec<PresetOption>,
+  pub default_preset: String,
+}
+
+/// Session `permissions` projection and return value of `permissionPresets/set`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionSelection {
+  pub current_value: String,
+}
+
+/// Request payload for `permissionPresets/set`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionPresetSetRequest {
+  pub session_id: String,
+  pub preset: String,
+}
+
+// ---------------------------------------------------------------------------
+// Session Inbox Projection & Log Export (`dsh-agent-loop/inbox`, `dsh-session-log-export`)
+// ---------------------------------------------------------------------------
+
+/// Wire message pending in `inbox` projection (`next-turn` or `next-step`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxWireMessage {
+  pub id: String,
+  #[serde(default)]
+  pub content: Vec<Value>,
+  #[serde(default)]
+  pub source: Option<Value>,
+}
+
+/// Wire view of the `inbox` session projection.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct InboxWireState {
+  #[serde(default, rename = "next-turn")]
+  pub next_turn: Vec<InboxWireMessage>,
+  #[serde(default, rename = "next-step")]
+  pub next_step: Vec<InboxWireMessage>,
+}
+
+/// Downloaded Session ZIP archive returned by `GET /api/session.export`.
+#[derive(Debug, Clone)]
+pub struct ExportedSessionZip {
+  pub filename: String,
+  pub bytes: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Slash Commands & Context References (`dsh-commands`, `dsh-file-reference`, `dsh-session-reference`)
+// ---------------------------------------------------------------------------
+
+/// Input metadata advertised by a slash command descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandInputDescriptor {
+  pub hint: String,
+  #[serde(default)]
+  pub attachments: Option<bool>,
+}
+
+/// Immutable slash command descriptor returned by `commands/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandDescriptor {
+  #[serde(default)]
+  pub definition_id: Option<String>,
+  pub name: String,
+  pub description: String,
+  #[serde(default)]
+  pub input: Option<CommandInputDescriptor>,
+}
+
+/// Attachment forwarded alongside `commands/execute`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum CommandSubmitAttachment {
+  File {
+    #[serde(rename = "receiptId")]
+    receipt_id: String,
+  },
+  Image {
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+  },
+}
+
+/// Normalized result returned inside `CommandExecution`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum CommandResult {
+  Success {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default, rename = "sourceEventSeq")]
+    source_event_seq: Option<u64>,
+  },
+  Error {
+    text: String,
+  },
+}
+
+/// Settled execution response returned by `commands/execute` (or `None` if unmatched).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandExecution {
+  pub command_id: String,
+  pub result: CommandResult,
+}
+
+/// Path-only file or directory candidate returned by `fileReferences/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileReferenceCandidate {
+  pub path: String,
+  pub kind: String,
+}
+
+/// Session reference completion candidate returned by `sessionReferenceResolver/candidates`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReferenceMentionCandidate {
+  pub session_id: String,
+  pub label: String,
+  #[serde(default)]
+  pub display_title: Option<String>,
+  #[serde(default)]
+  pub cwd: Option<String>,
+  pub same_workspace: bool,
+  pub created_at: u64,
+  pub mention: String,
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Changes & Deliverables (`dsh-workspace-changes`, `dsh-tool-present`)
+// ---------------------------------------------------------------------------
+
+/// One file changed during a top-level turn (`workspace-changes`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceChangedFile {
+  pub path: String,
+  pub display: String,
+  pub added: u64,
+  pub deleted: u64,
+  #[serde(default)]
+  pub binary: Option<bool>,
+  #[serde(default)]
+  pub oversized: Option<bool>,
+}
+
+/// Summary served by `GET /api/changes.summary`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceChangesSummary {
+  pub turn: u64,
+  pub cwd: String,
+  #[serde(default)]
+  pub files: Vec<WorkspaceChangedFile>,
+  pub total: u64,
+  pub added: u64,
+  pub deleted: u64,
+}
+
+/// One unified-diff hunk with context lines (`+`, `-`, or space prefixed).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDiffHunk {
+  pub old_start: u64,
+  pub old_lines: u64,
+  pub new_start: u64,
+  pub new_lines: u64,
+  #[serde(default)]
+  pub lines: Vec<String>,
+}
+
+/// Per-file comparison served by `GET /api/changes.diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkspaceFileDiff {
+  Text {
+    path: String,
+    display: String,
+    before: bool,
+    after: bool,
+    #[serde(default)]
+    hunks: Vec<WorkspaceDiffHunk>,
+    #[serde(default)]
+    coarse: bool,
+  },
+  Binary {
+    path: String,
+    display: String,
+  },
+  Oversized {
+    path: String,
+    display: String,
+  },
+}
+
+/// One declared deliverable file in a `deliverables/presented` event.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresentedFile {
+  pub path: String,
+  #[serde(default)]
+  pub description: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Plan Mode & Goal Domain (`dsh-plan-mode`, `dsh-goal`)
+// ---------------------------------------------------------------------------
+
+/// Wire view of the `plan` session projection (`packages/plan/plan-mode/src/index.ts`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanModeProjection {
+  #[serde(default)]
+  pub active: bool,
+  #[serde(default)]
+  pub pending: bool,
+}
+
+/// Compare-and-set goal identity passed to `goals/{edit,pause,resume,complete,clear}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalRef {
+  pub id: String,
+  pub revision: u64,
+}
+
+/// Blocker explanation attached when a goal's phase is `blocked`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalBlockReason {
+  pub code: String,
+  pub message: String,
+}
+
+/// Durable snapshot of one goal.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalSnapshot {
+  pub id: String,
+  pub revision: u64,
+  pub objective: String,
+  pub phase: String,
+  #[serde(default)]
+  pub blocked_reason: Option<GoalBlockReason>,
+  pub max_goal_rounds: u64,
+}
+
+/// Wire view of the `goal` session projection (`packages/goal/goal/src/types.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalProjection {
+  pub goal: GoalSnapshot,
+  pub rounds_started: u64,
+  pub created_at: u64,
+  pub updated_at: u64,
+}
+
+/// Live goal view returned by `goals/{get,edit,pause,resume,complete}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalView {
+  pub id: String,
+  pub revision: u64,
+  pub objective: String,
+  pub phase: String,
+  #[serde(default)]
+  pub blocked_reason: Option<GoalBlockReason>,
+  pub max_goal_rounds: u64,
+  pub rounds_started: u64,
+  pub created_at: u64,
+  pub updated_at: u64,
+  pub activation: String,
+}
+
+impl GoalView {
+  pub fn into_projection(self) -> GoalProjection {
+    GoalProjection {
+      goal: GoalSnapshot {
+        id: self.id,
+        revision: self.revision,
+        objective: self.objective,
+        phase: self.phase,
+        blocked_reason: self.blocked_reason,
+        max_goal_rounds: self.max_goal_rounds,
+      },
+      rounds_started: self.rounds_started,
+      created_at: self.created_at,
+      updated_at: self.updated_at,
+    }
+  }
+}
+
+/// Request payload for `goals/create`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateGoalRequest {
+  pub objective: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_goal_rounds: Option<u64>,
+}
+
+/// Return value of `goals/create`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateGoalResult {
+  #[serde(rename = "ref")]
+  pub goal_ref: GoalRef,
+}
+
+/// Request payload for `goals/edit`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditGoalRequest {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub objective: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_goal_rounds: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Credentials, LLM Providers, and Settings Path Mutations
+// ---------------------------------------------------------------------------
+
+/// Masked credential metadata returned by `credentials/describe` (full secrets never leave the Host).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialInfo {
+  pub configured: bool,
+  #[serde(default)]
+  pub source: Option<String>,
+  pub writable: bool,
+  #[serde(default)]
+  pub masked: Option<String>,
+}
+
+/// Active LLM provider summary returned by `llm/listProviders`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmProviderInfo {
+  pub id: String,
+  pub name: String,
+}
+
+/// Native ambient auth capabilities reported for one configurable provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmNativeAuth {
+  #[serde(default)]
+  pub env: Vec<String>,
+  #[serde(default)]
+  pub oauth: bool,
+}
+
+/// Configurable LLM provider route returned by `llm/listConfigurableProviders`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmConfigurableProvider {
+  pub provider: String,
+  pub display_name: String,
+  pub settings_ns: String,
+  #[serde(default)]
+  pub settings_path: Vec<String>,
+  #[serde(default)]
+  pub declared: Option<bool>,
+  #[serde(default, rename = "defaultBaseURL")]
+  pub default_base_url: Option<String>,
+  #[serde(default, rename = "baseURLEnv")]
+  pub base_url_env: Vec<String>,
+  #[serde(default)]
+  pub native_auth: Option<LlmNativeAuth>,
+  #[serde(default)]
+  pub error: Option<String>,
+}
+
+/// Request payload for `llm/discoverModels`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmModelDiscoveryRequest {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub provider: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none", rename = "baseURL")]
+  pub base_url: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub api: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub api_key: Option<String>,
+}
+
+/// One model entry returned by `llm/discoverModels`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmDiscoveredModel {
+  pub id: String,
+  #[serde(default)]
+  pub name: Option<String>,
+  #[serde(default)]
+  pub context_window: Option<u64>,
+  #[serde(default)]
+  pub max_tokens: Option<u64>,
+  #[serde(default)]
+  pub input_modalities: Vec<String>,
+}
+
+/// Path mutation operation accepted by `settings/mutate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum SettingsPathOp {
+  Set { path: Vec<String>, value: Value },
+  Unset { path: Vec<String> },
+}
+
+// ---------------------------------------------------------------------------
+// Profile Plugin Entries, Plugin Market, and Message Feedback
+// ---------------------------------------------------------------------------
+
+/// Typed projection of one entry returned by `pluginManager/listPlugins`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginEntryInfo {
+  pub entry_id: String,
+  #[serde(default)]
+  pub module_name: Option<String>,
+  #[serde(default)]
+  pub patch_id: Option<String>,
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub read_only_reason: Option<String>,
+  #[serde(default)]
+  pub fiber_phase: Option<String>,
+}
+
+/// Configured plugin market index summary returned by `pluginMarket/listIndexes`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketIndexSummary {
+  pub url: String,
+  #[serde(default)]
+  pub title: Option<Value>,
+  #[serde(default)]
+  pub description: Option<Value>,
+  #[serde(default)]
+  pub error: Option<String>,
+}
+
+/// Sort specification inside `MarketQuery`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum MarketSort {
+  Index,
+  Relevance,
+  Published { direction: String },
+}
+
+/// Page search request for `pluginMarket/search`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketQuery {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub text: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub category: Option<String>,
+  pub sort: MarketSort,
+  pub offset: u64,
+  pub limit: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub refresh: Option<bool>,
+}
+
+/// Installation relation for one market plugin entry.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketInstallation {
+  pub status: String,
+  #[serde(default)]
+  pub installed_version: Option<String>,
+}
+
+/// One listed version inside `MarketListingEntry`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketListingVersion {
+  pub version: String,
+  #[serde(default)]
+  pub install: Value,
+  #[serde(default)]
+  pub compatibility: Value,
+  #[serde(default)]
+  pub update: bool,
+}
+
+/// One plugin entry returned by `pluginMarket/search`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketListingEntry {
+  pub name: String,
+  #[serde(default)]
+  pub title: Option<Value>,
+  #[serde(default)]
+  pub description: Option<Value>,
+  #[serde(default)]
+  pub author: Option<Value>,
+  #[serde(default)]
+  pub versions: Vec<MarketListingVersion>,
+  #[serde(default)]
+  pub default_version: Option<String>,
+  pub installation: MarketInstallation,
+}
+
+/// One search result page returned by `pluginMarket/search`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketSearchResult {
+  pub url: String,
+  #[serde(default)]
+  pub title: Value,
+  #[serde(default)]
+  pub description: Option<Value>,
+  #[serde(default)]
+  pub fetched_at: u64,
+  #[serde(default)]
+  pub entries: Vec<MarketListingEntry>,
+  #[serde(default)]
+  pub total: u64,
+  #[serde(default)]
+  pub next_offset: Option<u64>,
+}
+
+/// Markdown detail result returned by `pluginMarket/readEntryDetail`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum PluginDetail {
+  Found {
+    origin: String,
+    markdown: String,
+    document: String,
+  },
+  None,
+}
+
+/// One message feedback record (`packages/feedback/message-feedback/src/types.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageFeedbackItem {
+  pub message_id: String,
+  pub rating: String,
+  #[serde(default)]
+  pub note: Option<String>,
+  #[serde(default)]
+  pub category: Option<String>,
+  pub version: String,
+  pub created_at: u64,
+  pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageFeedbackListValue {
+  #[serde(default)]
+  pub items: Vec<MessageFeedbackItem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageFeedbackListResult {
+  pub ok: bool,
+  #[serde(default)]
+  pub value: Option<MessageFeedbackListValue>,
+  #[serde(default)]
+  pub error: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageFeedbackPutRequest {
+  pub session_id: String,
+  pub message_id: String,
+  pub rating: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub category: Option<String>,
+  pub if_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageFeedbackPutResult {
+  pub ok: bool,
+  #[serde(default)]
+  pub value: Option<MessageFeedbackItem>,
+  #[serde(default)]
+  pub error: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageFeedbackDeleteRequest {
+  pub session_id: String,
+  pub message_id: String,
+  pub if_version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageFeedbackDeleteResult {
+  pub ok: bool,
+  #[serde(default)]
+  pub value: Option<Value>,
+  #[serde(default)]
+  pub error: Option<Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled Automation (`packages/schedule/schedule/src/types.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDeliveryLimits {
+  pub new_session_interval_seconds: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleDailyInput {
+  pub time: String,
+  pub time_zone: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleWeeklyInput {
+  pub time: String,
+  pub time_zone: String,
+  pub weekdays: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleCronInput {
+  pub expression: String,
+  pub time_zone: String,
+}
+
+/// Authoritative typed timing input accepted by `schedule/create` and `schedule/edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ScheduleTiming {
+  After { after_seconds: u64 },
+  At { at: String },
+  Every { every_seconds: u64 },
+  Daily { daily: ScheduleDailyInput },
+  Weekly { weekly: ScheduleWeeklyInput },
+  Cron { cron: ScheduleCronInput },
+  Rrule { rrule: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSessionCreateSpec {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cwd: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub agent_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleTargetRequest {
+  Session {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+  },
+  NewOnce {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    create: Option<ScheduleSessionCreateSpec>,
+  },
+  New {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    create: Option<ScheduleSessionCreateSpec>,
+  },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDeliveryReceipt {
+  pub scheduled_at: String,
+  pub delivered_at: String,
+  pub message_id: String,
+  pub target_session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDeliveryRecord {
+  pub scheduled_at: String,
+  pub delivered_at: String,
+  pub message_id: String,
+  pub target_session_id: String,
+  #[serde(default)]
+  pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleCatalogEntry {
+  pub id: String,
+  pub kind: String,
+  pub title: String,
+  pub prompt: String,
+  pub scheduled_at: String,
+  pub status: String,
+  pub target: Value,
+  #[serde(default)]
+  pub involved_session_ids: Vec<String>,
+  #[serde(default)]
+  pub created_at: Option<String>,
+  #[serde(default)]
+  pub updated_at: Option<String>,
+  #[serde(default)]
+  pub execution_active: Option<bool>,
+  #[serde(default)]
+  pub delivery_floor_ends_at: Option<String>,
+  #[serde(default)]
+  pub last_delivery: Option<ScheduleDeliveryReceipt>,
+  #[serde(default)]
+  pub after_seconds: Option<u64>,
+  #[serde(default)]
+  pub every_seconds: Option<u64>,
+  #[serde(default)]
+  pub time: Option<String>,
+  #[serde(default)]
+  pub time_zone: Option<String>,
+  #[serde(default)]
+  pub weekdays: Option<Vec<u8>>,
+  #[serde(default)]
+  pub expression: Option<String>,
+  #[serde(default)]
+  pub rrule: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleCreateRequest {
+  pub title: String,
+  pub prompt: String,
+  pub timing: ScheduleTiming,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub target: Option<ScheduleTargetRequest>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleListRequest {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub active: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub limit: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleListResult {
+  #[serde(default)]
+  pub items: Vec<ScheduleCatalogEntry>,
+  pub shown: u64,
+  pub total: u64,
+  pub limit: u64,
+  pub offset: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulePatch {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub prompt: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timing: Option<ScheduleTiming>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub target: Option<ScheduleTargetRequest>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum ScheduleEditRequest {
+  Update {
+    id: String,
+    patch: SchedulePatch,
+    #[serde(rename = "expectedUpdatedAt", skip_serializing_if = "Option::is_none")]
+    expected_updated_at: Option<String>,
+  },
+  Delete {
+    id: String,
+    #[serde(rename = "expectedUpdatedAt", skip_serializing_if = "Option::is_none")]
+    expected_updated_at: Option<String>,
+  },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDeliveryHistoryRequest {
+  pub id: String,
+  pub limit: u32,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub before: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDeliveryHistoryPage {
+  pub id: String,
+  #[serde(default)]
+  pub records: Vec<ScheduleDeliveryRecord>,
+  #[serde(default)]
+  pub earlier_records_unavailable: bool,
+  #[serde(default)]
+  pub earlier_records_pruned: bool,
+  #[serde(default)]
+  pub next_before: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDeleteInactiveResult {
+  pub deleted: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Subagents & Agent Teams (`packages/subagent/subagent`, `packages/team/agent-team`)
+// ---------------------------------------------------------------------------
+
+/// Direct child row from the parent's `subagentCatalog` projection.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentCatalogEntry {
+  pub id: String,
+  pub created_at: u64,
+  /// `"one-shot" | "continuable" | "external" | "unknown"`
+  pub mode: String,
+  #[serde(default)]
+  pub label: Option<String>,
+  #[serde(default)]
+  pub name: Option<String>,
+}
+
+/// Active open turn bounds on `subagentTiming` projection.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentTimingActive {
+  pub since: u64,
+  pub through: u64,
+}
+
+/// Durable active-turn timing for a descriptor-backed child session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentTimingProjection {
+  #[serde(default)]
+  pub settled_ms: u64,
+  #[serde(default)]
+  pub active: Option<SubagentTimingActive>,
+  #[serde(default)]
+  pub last_turn_completed: Option<bool>,
+  #[serde(default)]
+  pub last_turn_ended_at: Option<u64>,
+}
+
+/// Durable identity of a descriptor-backed subagent session (`subagent` projection).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentIdentityProjection {
+  pub mode: String,
+  #[serde(default)]
+  pub label: Option<String>,
+  pub seq: u64,
+}
+
+/// Follow-up prompt request addressed to a continuable subagent (`subagents/prompt`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentPromptRequest {
+  pub request_id: String,
+  pub child_session_id: String,
+  pub delivery: PromptMode,
+  pub content: Vec<PromptContentPart>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub client_time_zone: Option<String>,
+}
+
+/// Receipt returned by `subagents/prompt`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentPromptReceipt {
+  pub message_id: String,
+}
+
+/// Receipt returned by `subagents/interruptByUser`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentInterruptReceipt {
+  pub accepted: bool,
+}
+
+/// Model override request for a continuable subagent (`subagents/selectModelByUser`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSelectModelRequest {
+  pub child_session_id: String,
+  pub provider: String,
+  pub model: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub reasoning_effort: Option<String>,
+}
+
+/// Receipt returned by `subagents/selectModelByUser`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSelectModelReceipt {
+  pub selected: ModelSelection,
+}
+
+/// One task entry in the `agentTeam` session projection.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamTaskView {
+  pub id: String,
+  pub revision: u64,
+  pub subject: String,
+  #[serde(default)]
+  pub description: String,
+  /// `"pending" | "in_progress" | "completed" | "deleted"`
+  pub status: String,
+  #[serde(default)]
+  pub blocked_by: Vec<String>,
+  #[serde(default)]
+  pub write_scopes: Vec<String>,
+  #[serde(default)]
+  pub owner_id: Option<String>,
+  #[serde(default)]
+  pub owner_name: Option<String>,
+  #[serde(default)]
+  pub ready: bool,
+  #[serde(default)]
+  pub write_scope_warnings: Vec<String>,
+}
+
+/// Wire view of the `agentTeam` session projection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamProjection {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub tasks: Vec<TeamTaskView>,
+  #[serde(default)]
+  pub failure: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Git Clone (`POST /api/workspace.clone`)
+// ---------------------------------------------------------------------------
+
+/// Authenticated request payload for `POST /api/workspace.clone`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCloneRequest {
+  pub url: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub parent_dir: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub directory_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub branch: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub depth: Option<u32>,
+}
+
+/// Successful response from `POST /api/workspace.clone`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCloneResult {
+  pub path: String,
+  pub directory_name: String,
+  pub url: String,
+  #[serde(default)]
+  pub branch: Option<String>,
+  #[serde(default)]
+  pub output: String,
+}
+
+// ---------------------------------------------------------------------------
+// Rewind (`rewind/rewind`)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `rewind/rewind` (`packages/experimental/client-ui-rewind/src/types.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindRequest {
+  pub session_id: String,
+  pub retracted_user_message_id: String,
+}
+
+/// Response returned by `rewind/rewind`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindResponse {
+  pub new_session_id: String,
+  pub source_archived: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Sidechat (`sidechat/fork`, `sidechat/archiveUnused`)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `sidechat/fork` (`packages/experimental/client-ui-sidechat/src/types.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidechatForkRequest {
+  pub session_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub title_prefix: Option<String>,
+}
+
+/// Response value returned by `sidechat/fork`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidechatForkValue {
+  pub session_id: String,
+}
+
+/// Request payload for `sidechat/archiveUnused`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidechatArchiveUnusedRequest {
+  pub session_id: String,
+}
+
+/// Response value returned by `sidechat/archiveUnused`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidechatArchiveUnusedValue {
+  pub archived: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Git Worktree Multi-Session Isolation (`@deepseek-ai/dsh-experimental-worktree`)
+// ---------------------------------------------------------------------------
+
+/// A Git worktree created by `WorktreeService` and recorded in `plugin:worktree/created`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedWorktree {
+  pub path: String,
+  pub branch: String,
+  pub base_commit: String,
+  pub repository_root: String,
+}
+
+/// An existing Git worktree entered by a session (`plugin:worktree/entered`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnteredWorktree {
+  pub path: String,
+  #[serde(default)]
+  pub branch: Option<String>,
+  pub repository_root: String,
+}
+
+/// One wire entry in the `worktree` session projection (`packages/experimental/worktree/src/projection.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCreation {
+  pub worktree: CreatedWorktree,
+  pub owned: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Read-only Ops & Security Status (`GET /api/ops/status`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsServerRuntime {
+  pub uptime_seconds: u64,
+  pub node_version: String,
+  pub platform: String,
+  pub arch: String,
+  pub memory_rss_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsDiskStats {
+  pub path: String,
+  pub total_bytes: u64,
+  pub free_bytes: u64,
+  pub available_bytes: u64,
+  pub used_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsBackupSummary {
+  pub filename: String,
+  pub size_bytes: u64,
+  pub mtime_ms: u64,
+  pub has_sha256: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsBackupStatus {
+  pub count: usize,
+  #[serde(default)]
+  pub latest: Option<OpsBackupSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsTokenItem {
+  pub id: String,
+  pub label: String,
+  pub status: String,
+  #[serde(default)]
+  pub built_in: bool,
+  #[serde(default)]
+  pub created_at: Option<String>,
+  #[serde(default)]
+  pub revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsTokensStatus {
+  pub total: usize,
+  pub active: usize,
+  pub revoked: usize,
+  #[serde(default)]
+  pub items: Vec<OpsTokenItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsAuditItem {
+  #[serde(default)]
+  pub ts: String,
+  pub event: String,
+  pub outcome: String,
+  #[serde(default)]
+  pub token_id: Option<String>,
+  #[serde(default)]
+  pub method: Option<String>,
+  #[serde(default)]
+  pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsAuditStatus {
+  pub recent_count: usize,
+  #[serde(default)]
+  pub recent: Vec<OpsAuditItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsLspCapabilities {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub rust_analyzer: bool,
+  #[serde(default)]
+  pub typescript: bool,
+  #[serde(default)]
+  pub pyright: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsBrowserCapabilities {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub chromium_available: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsImCapabilities {
+  #[serde(default)]
+  pub overlay_enabled: bool,
+  #[serde(default)]
+  pub telegram_configured: bool,
+  #[serde(default)]
+  pub qq_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsToolchainCapabilities {
+  #[serde(default)]
+  pub rustc: bool,
+  #[serde(default)]
+  pub cargo: bool,
+  #[serde(default)]
+  pub python3: bool,
+  #[serde(default)]
+  pub ruff: bool,
+  #[serde(default)]
+  pub typescript: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsCapabilitiesStatus {
+  #[serde(default)]
+  pub lsp: OpsLspCapabilities,
+  #[serde(default)]
+  pub browser_use: OpsBrowserCapabilities,
+  #[serde(default)]
+  pub im_connector: OpsImCapabilities,
+  #[serde(default)]
+  pub toolchains: OpsToolchainCapabilities,
+}
+
+/// Strictly read-only ops & security snapshot returned by `GET /api/ops/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpsStatusResponse {
+  pub generated_at: String,
+  pub read_only: bool,
+  pub server: OpsServerRuntime,
+  #[serde(default)]
+  pub data_disk: Option<OpsDiskStats>,
+  #[serde(default)]
+  pub workspaces_disk: Option<OpsDiskStats>,
+  #[serde(default)]
+  pub backups: OpsBackupStatus,
+  #[serde(default)]
+  pub tokens: OpsTokensStatus,
+  #[serde(default)]
+  pub audit: OpsAuditStatus,
+  #[serde(default)]
+  pub capabilities: Option<OpsCapabilitiesStatus>,
+}
+
+// ---------------------------------------------------------------------------
+// Background Webhook & Web Push Notification Relay (`/api/notifications/*`, `/api/push/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationEventsConfig {
+  #[serde(default = "default_true_bool")]
+  pub approval: bool,
+  #[serde(default = "default_true_bool")]
+  pub questions: bool,
+  #[serde(default = "default_true_bool")]
+  pub long_turn: bool,
+  #[serde(default = "default_true_bool")]
+  pub schedule: bool,
+}
+
+fn default_true_bool() -> bool {
+  true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookChannelView {
+  pub id: String,
+  pub name: String,
+  pub kind: String,
+  pub enabled: bool,
+  pub url: String,
+  #[serde(default)]
+  pub chat_id: String,
+  #[serde(default)]
+  pub secret_set: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookChannelInput {
+  pub id: String,
+  pub name: String,
+  pub kind: String,
+  pub enabled: bool,
+  pub url: String,
+  #[serde(default)]
+  pub chat_id: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub secret: String,
+  #[serde(default, skip_serializing_if = "is_false")]
+  pub clear_secret: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+  !*b
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationConfigView {
+  #[serde(default)]
+  pub version: u32,
+  #[serde(default = "default_true_bool")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub min_turn_seconds: u32,
+  #[serde(default)]
+  pub events: NotificationEventsConfig,
+  #[serde(default)]
+  pub webhooks: Vec<WebhookChannelView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationConfigUpdate {
+  pub enabled: bool,
+  pub min_turn_seconds: u32,
+  pub events: NotificationEventsConfig,
+  pub webhooks: Vec<WebhookChannelInput>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPushSubscriptionSummary {
+  pub id: String,
+  pub label: String,
+  pub endpoint_host: String,
+  #[serde(default)]
+  pub created_at: Option<String>,
+  #[serde(default)]
+  pub last_success_at: Option<String>,
+  #[serde(default)]
+  pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPushStateView {
+  pub public_key: String,
+  #[serde(default)]
+  pub subject: String,
+  #[serde(default)]
+  pub subscriptions: Vec<WebPushSubscriptionSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationsStateResponse {
+  pub config: NotificationConfigView,
+  pub web_push: WebPushStateView,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationDeliveryOutcome {
+  pub id: String,
+  #[serde(default)]
+  pub name: Option<String>,
+  #[serde(default)]
+  pub label: Option<String>,
+  #[serde(default)]
+  pub kind: Option<String>,
+  pub ok: bool,
+  #[serde(default)]
+  pub status: u16,
+  #[serde(default)]
+  pub expired: Option<bool>,
+  #[serde(default)]
+  pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationTestResponse {
+  #[serde(default)]
+  pub webhooks: Vec<NotificationDeliveryOutcome>,
+  #[serde(default)]
+  pub web_push: Vec<NotificationDeliveryOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPushKeysInput {
+  pub p256dh: String,
+  pub auth: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPushSubscribeRequest {
+  pub endpoint: String,
+  pub keys: WebPushKeysInput,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPushUnsubscribeRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPushSubscribeResponse {
+  pub ok: bool,
+  #[serde(default)]
+  pub id: Option<String>,
+  #[serde(default)]
+  pub subscriptions: Vec<WebPushSubscriptionSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPushTestResponse {
+  #[serde(default)]
+  pub results: Vec<NotificationDeliveryOutcome>,
+}

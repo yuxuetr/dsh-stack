@@ -1,0 +1,97 @@
+[package]
+name = "dsh-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+default-run = "dsh-app"
+
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop"]
+mobile = ["dioxus/mobile"]
+web = ["dioxus/web"]
+
+[dependencies]
+dioxus = { version = "0.7" }
+dioxus-shadcn = { git = "https://github.com/dioxuspress/dioxus-ui", rev = "ce8b8e65", features = [
+  "alert",
+  "badge",
+  "button",
+  "card",
+  "collapsible",
+  "command",
+  "dialog",
+  "dropdown",
+  "empty",
+  "input",
+  "kbd",
+  "label",
+  "message",
+  "native-select",
+  "resizable",
+  "scroll-area",
+  "separator",
+  "sheet",
+  "sidebar",
+  "spinner",
+  "status",
+  "switch",
+  "tabs",
+  "textarea",
+  "theme-controller",
+] }
+dsh-client-rs = { path = "../../crates/dsh-client-rs" }
+pulldown-cmark = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+uuid = { version = "1", features = ["v4", "js"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+  "Blob",
+  "BlobPropertyBag",
+  "Clipboard",
+  "ClipboardEvent",
+  "DataTransfer",
+  "DataTransferItem",
+  "DataTransferItemList",
+  "Document",
+  "Element",
+  "Event",
+  "EventTarget",
+  "File",
+  "FileList",
+  "HtmlAnchorElement",
+  "HtmlElement",
+  "Location",
+  "Navigator",
+  "Notification",
+  "NotificationPermission",
+  "PushManager",
+  "PushSubscription",
+  "PushSubscriptionJson",
+  "PushSubscriptionOptionsInit",
+  "ServiceWorkerContainer",
+  "ServiceWorkerRegistration",
+  "Url",
+  "VisibilityState",
+  "Window",
+] }
+
+[dev-dependencies]
+dioxus-ssr = "0.7"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

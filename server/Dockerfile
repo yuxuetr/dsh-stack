@@ -1,0 +1,139 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage build for clientless DeepSeek Harness API Server (linux/amd64).
+# Compiles native/system (flock + static musl landlock-run) and Host/API runtime
+# artifacts only, skipping apps/web frontend and Electron Desktop builds.
+
+FROM node:24-bookworm-slim AS builder
+
+ENV CI=true \
+    ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    NODE_OPTIONS="--max-old-space-size=3072" \
+    PNPM_HOME="/pnpm" \
+    PATH="/pnpm:$PATH"
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    build-essential \
+    musl-tools \
+    python3 \
+  && rm -rf /var/lib/apt/lists/* \
+  && npm install -g pnpm@11.28.5
+
+WORKDIR /app
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig*.json tsdown.config.ts ./
+COPY patches ./patches
+COPY scripts ./scripts
+COPY vendor ./vendor
+COPY native ./native
+COPY packages ./packages
+COPY apps ./apps
+COPY website ./website
+COPY benchmarks ./benchmarks
+COPY python ./python
+
+RUN --mount=type=cache,id=dsh-pnpm-store,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
+
+# Build linux-x64 native system artifacts (glibc/musl flock + static landlock-run)
+RUN pnpm exec tsx native/system/scripts/build.ts
+
+# Compile Typert declarations, Host TypeScript projects, and Host tsdown bundles
+RUN pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
+
+# Emit Node-side lib/index.js for the 4 dual-face server packages without hostPhase: true
+RUN pnpm --filter @deepseek-ai/dsh-typert-registry exec tsdown --config-loader native \
+  && pnpm --filter @deepseek-ai/dsh-api-gateway exec tsdown --config-loader native \
+  && pnpm --filter @deepseek-ai/dsh-client-connection exec tsdown --config-loader native \
+  && pnpm --filter @deepseek-ai/dsh-client-file-upload exec tsdown --config-loader native
+
+# Trim build-only source trees and incremental caches before copying to runtime
+RUN rm -rf \
+    apps/desktop/src apps/desktop/resources apps/desktop/scripts \
+    apps/web/src apps/web/public \
+    website benchmarks python docs snapshots \
+  && find /app -name '*.tsbuildinfo' -delete
+
+FROM node:24-bookworm-slim AS runtime
+
+ARG INSTALL_RUST_TOOLCHAIN=1
+ARG INSTALL_PLAYWRIGHT_BROWSER=1
+
+ENV NODE_ENV=production \
+    DSH_HOME=/var/lib/dsh \
+    DSH_PORT=3080 \
+    DSH_PROFILE=api-server \
+    DSH_WORKSPACE_ROOT=/workspaces \
+    DSH_TELEMETRY_DISABLED=1 \
+    DSH_ENABLE_LSP=1 \
+    DSH_CHROMIUM_PATH=/usr/local/bin/chromium-headless \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH="/usr/local/cargo/bin:/opt/py-tools/bin:$PATH"
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    bash \
+    bubblewrap \
+    ca-certificates \
+    curl \
+    fd-find \
+    git \
+    jq \
+    less \
+    openssh-client \
+    procps \
+    python3 \
+    python3-pip \
+    python3-venv \
+    ripgrep \
+    sqlite3 \
+    tini \
+    tree \
+    unzip \
+  && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+  && npm install -g pnpm@11.28.5 typescript typescript-language-server pyright \
+  && npm cache clean --force \
+  && python3 -m venv /opt/py-tools \
+  && /opt/py-tools/bin/pip install --no-cache-dir ruff \
+  && ln -sf /opt/py-tools/bin/ruff /usr/local/bin/ruff \
+  && rm -rf /var/lib/apt/lists/*
+
+# Optional Rust toolchain + rust-analyzer for 24x7 cloud Rust development & LSP navigation
+RUN if [ "${INSTALL_RUST_TOOLCHAIN}" = "1" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev \
+      && rm -rf /var/lib/apt/lists/* \
+      && curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain stable --component clippy,rustfmt,rust-analyzer \
+      && rm -rf /usr/local/rustup/downloads /usr/local/rustup/tmp; \
+    fi
+
+# Optional headless Chromium + container-safe wrapper for Playwright MCP browser-use
+RUN if [ "${INSTALL_PLAYWRIGHT_BROWSER}" = "1" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends chromium fonts-liberation \
+      && rm -rf /var/lib/apt/lists/* \
+      && printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' > /usr/local/bin/chromium-headless \
+      && chmod 0755 /usr/local/bin/chromium-headless; \
+    fi
+
+WORKDIR /app
+
+COPY --from=builder /app /app
+COPY dsh-stack/server /app/dsh-stack/server
+
+RUN chmod +x \
+    /app/dsh-stack/server/entrypoint.sh \
+    /app/dsh-stack/server/profile/init-profile.mjs \
+  && mkdir -p /var/lib/dsh /workspaces
+
+EXPOSE 3080
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=4 \
+  CMD sh -c 'HOST=$(hostname -i | awk "{print \$1}"); curl -fsS "http://${HOST}:${DSH_PORT:-3080}/healthz" >/dev/null'
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/dsh-stack/server/entrypoint.sh"]

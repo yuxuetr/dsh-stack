@@ -1,0 +1,18 @@
+# Opt-in headless Chromium browser-use overlay over Playwright MCP.
+#
+# Disabled by default (`DSH_ENABLE_BROWSER=0`) so ordinary coding sessions pay
+# zero browser startup latency or Chromium RAM overhead. Enable by setting
+# `DSH_ENABLE_BROWSER=1` in `/data/dsh-server/.env` (or passing this patch
+# via `DSH_EXTRA_PATCHES`). Uses `/usr/local/bin/chromium-headless` inside Docker
+# (`--no-sandbox --disable-dev-shm-usage`).
+
+- insert:
+    - id: browser-use
+      name: '@deepseek-ai/dsh-browser-use'
+
+    - id: browser-use-playwright-mcp
+      name: '@deepseek-ai/dsh-experimental-browser-use-playwright-mcp'
+      config:
+        mode: launch
+        headless: true
+        executablePath: !!js process.env.DSH_CHROMIUM_PATH || '/usr/local/bin/chromium-headless'

@@ -1,0 +1,11 @@
+{
+  "name": "dsh-api-server-bundle",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Clientless DeepSeek Harness API Server profile bundle",
+  "dsh": {
+    "bundle": {
+      "patch": ["./api-server.patch.yml"]
+    }
+  }
+}

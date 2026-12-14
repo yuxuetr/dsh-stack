@@ -1,0 +1,248 @@
+# Clientless DSH API Server overlay over `@deepseek-ai/dsh-base`.
+#
+# Retains all Host controllers, Typert Gateway HTTP/WS transport, workspace/session/
+# schedule/MCP/plugin-manager services, and agent preset hosting while excluding
+# `web-runtime`, `frontend-static`, `client-modules`, `client-hmr`, and all 60+
+# browser `client-ui-*` plugins.
+
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      You are a coding agent powered by the {{model}} model.
+
+- id: session-query-sqlite
+  config:
+    path: !!js (process.env.DSH_HOME || '/var/lib/dsh') + '/session-query.sqlite'
+    openAt: first-search
+
+- id: session-title-llm
+  disabled: true
+
+- id: typert-loader
+  config:
+    packages: ['@deepseek-ai/dsh-file-reference']
+
+- insert:
+    # Host-owned subagent model selection settings
+    - id: subagent-model-selection-settings
+      name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
+
+    # Multi-turn LLM automatic session title generator (replaces static session-title-llm)
+    - id: optional-session-title-all-prompts
+      name: '@deepseek-ai/dsh-session-title-all-prompts-llm'
+      config:
+        targetWords: 5
+        targetCjkCharacters: 10
+        maxInputBytes: 4096
+        maxOutputTokens: 64
+        timeoutMs: 60000
+
+    - id: message-feedback
+      name: '@deepseek-ai/dsh-message-feedback'
+      config:
+        maxNoteBytes: 8192
+
+    - id: session-log-download
+      name: '@deepseek-ai/dsh-session-log-export'
+
+    # Workspace & session metadata/reference projections
+    - id: workspace
+      name: '@deepseek-ai/dsh-workspace'
+
+    - id: session-reference
+      name: '@deepseek-ai/dsh-session-reference'
+
+    - id: file-reference-local
+      name: '@deepseek-ai/dsh-file-reference-local'
+
+    - id: session-stats
+      name: '@deepseek-ai/dsh-session-stats'
+
+    - id: session-turn-outline
+      name: '@deepseek-ai/dsh-session-turn-outline'
+
+    # Server-side filesystem directory browsing (no native desktop picker)
+    - id: directory-picker
+      name: '@deepseek-ai/dsh-host-directory-picker-browse'
+
+    # Read-only Loader plugin inventory over Typert Remote
+    - id: plugin-inventory
+      name: '@deepseek-ai/dsh-host-plugin-inventory'
+
+    # Plugin market index reader & search over Typert Remote (Host-only, no browser UI)
+    - id: plugin-market
+      name: '@deepseek-ai/dsh-plugin-market'
+      disabled: !!js "!ctx.get('profileContext')"
+
+    # Core BFF controllers over Typert Remote
+    - id: session-controller
+      name: '@deepseek-ai/dsh-api-session-controller'
+
+    # Host-half Rewind controller (`rewind/rewind` RPC; browser UI excluded)
+    - id: rewind
+      name: '@deepseek-ai/dsh-client-ui-rewind'
+
+    # Host-half Sidechat controller (`sidechat/{fork,archiveUnused}` + `sideConversations` projection)
+    - id: sidechat
+      name: '@deepseek-ai/dsh-client-ui-sidechat'
+
+    # Git Worktree multi-session isolation runtime + model tools (`enter_worktree`, `exit_worktree`)
+    - id: worktree
+      name: '@deepseek-ai/dsh-experimental-worktree'
+    - id: tool-worktree
+      name: '@deepseek-ai/dsh-experimental-tool-worktree'
+
+    - id: tool-session-control
+      name: '@deepseek-ai/dsh-tool-session-control'
+      disabled: true
+
+    - id: job-controller
+      name: '@deepseek-ai/dsh-api-job-controller'
+
+    - id: terminal-controller
+      name: '@deepseek-ai/dsh-api-terminal-controller'
+
+    - id: workspace-files
+      name: '@deepseek-ai/dsh-api-workspace-files'
+
+    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+
+    - id: settings-controller
+      name: '@deepseek-ai/dsh-api-settings-controller'
+
+    - id: mcp-manager
+      name: '@deepseek-ai/dsh-mcp-manager'
+      inject: [credentials]
+
+    - id: workspace-controller
+      name: '@deepseek-ai/dsh-api-workspace-controller'
+
+    - id: cordis-host-runner
+      name: '@deepseek-ai/dsh-cordis-host-runner'
+
+    - id: deliverable-file-references
+      name: '@deepseek-ai/dsh-deliverable-file-references'
+
+    - id: workspace-changes
+      name: '@deepseek-ai/dsh-workspace-changes'
+
+    # CLI flags parser (`--host`, `--port`, `--trusted-host`, `--tls-cert`, `--tls-key`)
+    - id: web-startup
+      name: '@deepseek-ai/dsh-web-app/startup'
+
+    # HTTP/HTTPS carrier (rejects wildcard binds)
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      inject: [webStartup]
+      config:
+        host: !!js ctx.webStartup.host ?? '127.0.0.1'
+        port: !!js ctx.webStartup.port ?? 3080
+        tls: !!js ctx.webStartup.tls
+        compression: gzip
+        compressionLevel: 1
+        compressionThresholdBytes: 1024
+
+    # Clientless runtime glue (`/healthz` + ready banner; no apps/web/dist)
+    - id: api-server-runtime
+      name: ./plugins/api-server-runtime/index.mjs
+
+    # Host RPC & trust fence (`/api/*` + `webserver/authorize`)
+    - id: connection
+      name: '@deepseek-ai/dsh-client-connection'
+      inject: [webStartup]
+      config:
+        trustedHosts: !!js ctx.webStartup.trustedHosts
+
+    # Persistent static + multi-device Bearer Token & Cookie auth with redacted audit log
+    - id: static-token-auth
+      name: ./plugins/static-token-auth/index.mjs
+      config:
+        token: !!js process.env.DSH_API_TOKEN
+        tokensFile: !!js process.env.DSH_TOKENS_FILE || ((process.env.DSH_HOME || '/var/lib/dsh') + '/auth-tokens.json')
+        auditLogPath: !!js process.env.DSH_AUTH_AUDIT_LOG ?? ((process.env.DSH_HOME || '/var/lib/dsh') + '/auth-audit.jsonl')
+
+    # Binary upload handler used by `session-controller`
+    - id: file-upload
+      name: '@deepseek-ai/dsh-client-file-upload'
+
+    # Host-to-client forwarded Cordis event stream (`$events`)
+    - id: api-remotes
+      name: '@deepseek-ai/dsh-api-remotes'
+
+    # Background Webhook (Feishu / Telegram / Bark / Generic HMAC) & RFC 8291 Web Push relay
+    - id: notification-relay
+      name: ./plugins/notification-relay/index.mjs
+
+# Move single-session agent tools behind per-session presets (matching `web-app`)
+- id: tool-plugin-manager
+  disabled: true
+
+- id: tool-bash
+  disabled: true
+
+- id: tool-pwsh
+  disabled: true
+
+- id: tool-jobs
+  disabled: true
+
+- id: tool-fs
+  disabled: true
+
+- id: tool-fs-search
+  disabled: true
+
+- id: skill-filesystem
+  disabled: true
+
+- id: tool-skill
+  disabled: true
+
+- id: command-goal
+  disabled: true
+
+- id: tool-goal
+  disabled: true
+
+- id: plan-mode
+  disabled: true
+
+- id: compaction-basic
+  disabled: true
+
+- id: command-compact
+  disabled: true
+
+- id: tool-result-pruner
+  disabled: true
+
+- id: tool-subagent-control
+  disabled: true
+
+- id: tool-subagent
+  disabled: true
+
+- id: tool-subagent-fork
+  disabled: true
+
+- id: workflow-ptc
+  disabled: true
+
+- id: tool-workflow
+  disabled: true
+
+- id: agent-instructions
+  disabled: true
+
+- id: tool-todo
+  disabled: true
+
+- id: tool-web
+  disabled: true
+
+# Enable preset selection registry; presets are layered via --patch
+- id: agent-preset-registry
+  disabled: false
+  config:
+    default: standard

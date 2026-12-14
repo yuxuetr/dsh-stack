@@ -1,0 +1,1162 @@
+//! Pure-Rust VT100/ANSI virtual terminal screen grid with 16/256/24-bit TrueColor,
+//! cursor positioning, erase/scroll regions, DEC alternate screen buffer, and
+//! bounded scrollback — zero JS `eval`, zero external crates, Desktop/Web/Mobile safe.
+
+use std::collections::VecDeque;
+
+use dioxus::prelude::{Key, Modifiers};
+
+pub const DEFAULT_TERM_COLS: u16 = 100;
+pub const DEFAULT_TERM_ROWS: u16 = 30;
+const MIN_COLS: u16 = 20;
+const MAX_COLS: u16 = 240;
+const MIN_ROWS: u16 = 6;
+const MAX_ROWS: u16 = 80;
+const MAX_SCROLLBACK_LINES: usize = 600;
+const MAX_CSI_PARAMS: usize = 32;
+const MAX_OSC_LEN: usize = 512;
+
+/// Terminal color representation supporting default, 16/256 indexed palette, and 24-bit RGB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TermColor {
+  #[default]
+  Default,
+  Indexed(u8),
+  Rgb(u8, u8, u8),
+}
+
+impl TermColor {
+  /// Resolve to a CSS hex color string (returns `None` for terminal default).
+  pub fn to_css_hex(self) -> Option<String> {
+    match self {
+      Self::Default => None,
+      Self::Indexed(idx) => Some(indexed_color_hex(idx)),
+      Self::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+    }
+  }
+}
+
+/// Standard GitHub-Dark-inspired 16-color ANSI palette + xterm 256-color cube & grayscale ramp.
+pub fn indexed_color_hex(idx: u8) -> String {
+  const ANSI16: [&str; 16] = [
+    "#484f58", // 0 black
+    "#ff7b72", // 1 red
+    "#3fb950", // 2 green
+    "#d29922", // 3 yellow
+    "#58a6ff", // 4 blue
+    "#bc8cff", // 5 magenta
+    "#39c5cf", // 6 cyan
+    "#b1bac4", // 7 white
+    "#6e7681", // 8 bright black
+    "#ffa198", // 9 bright red
+    "#56d364", // 10 bright green
+    "#e3b341", // 11 bright yellow
+    "#79c0ff", // 12 bright blue
+    "#d2a8ff", // 13 bright magenta
+    "#56d4dd", // 14 bright cyan
+    "#f0f6fc", // 15 bright white
+  ];
+  if (idx as usize) < ANSI16.len() {
+    return ANSI16[idx as usize].to_string();
+  }
+  if idx < 232 {
+    const LEVELS: [u8; 6] = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
+    let n = idx - 16;
+    let r = LEVELS[(n / 36) as usize];
+    let g = LEVELS[((n % 36) / 6) as usize];
+    let b = LEVELS[(n % 6) as usize];
+    return format!("#{r:02x}{g:02x}{b:02x}");
+  }
+  let gray = 8u8.saturating_add((idx - 232).saturating_mul(10));
+  format!("#{gray:02x}{gray:02x}{gray:02x}")
+}
+
+/// Visual SGR attributes attached to a single terminal cell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CellStyle {
+  pub fg: TermColor,
+  pub bg: TermColor,
+  pub bold: bool,
+  pub dim: bool,
+  pub italic: bool,
+  pub underline: bool,
+  pub inverse: bool,
+  pub strike: bool,
+}
+
+impl CellStyle {
+  /// Build a compact inline CSS string for this cell style (safe static tokens + hex values only).
+  pub fn to_inline_css(self, cursor_cell: bool) -> String {
+    let mut fg = self.fg;
+    let bg = self.bg;
+    let invert = self.inverse ^ cursor_cell;
+    let mut css = String::new();
+
+    if invert {
+      let fg_hex = bg
+        .to_css_hex()
+        .unwrap_or_else(|| "#0b0f17".to_string());
+      let bg_hex = fg
+        .to_css_hex()
+        .unwrap_or_else(|| "#e6edf3".to_string());
+      css.push_str("color:");
+      css.push_str(&fg_hex);
+      css.push_str(";background-color:");
+      css.push_str(&bg_hex);
+      css.push(';');
+    } else {
+      if self.bold && let TermColor::Indexed(i) = fg && i < 8 {
+        fg = TermColor::Indexed(i + 8);
+      }
+      if let Some(hex) = fg.to_css_hex() {
+        css.push_str("color:");
+        css.push_str(&hex);
+        css.push(';');
+      }
+      if let Some(hex) = bg.to_css_hex() {
+        css.push_str("background-color:");
+        css.push_str(&hex);
+        css.push(';');
+      }
+    }
+
+    if self.bold {
+      css.push_str("font-weight:700;");
+    }
+    if self.dim {
+      css.push_str("opacity:0.7;");
+    }
+    if self.italic {
+      css.push_str("font-style:italic;");
+    }
+    match (self.underline, self.strike) {
+      (true, true) => css.push_str("text-decoration:underline line-through;"),
+      (true, false) => css.push_str("text-decoration:underline;"),
+      (false, true) => css.push_str("text-decoration:line-through;"),
+      (false, false) => {}
+    }
+    css
+  }
+}
+
+/// One cell in the terminal grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermCell {
+  pub ch: char,
+  pub style: CellStyle,
+}
+
+impl Default for TermCell {
+  fn default() -> Self {
+    Self {
+      ch: ' ',
+      style: CellStyle::default(),
+    }
+  }
+}
+
+/// Coalesced styled text segment inside one rendered terminal line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledRun {
+  pub text: String,
+  pub style: CellStyle,
+  pub is_cursor: bool,
+}
+
+/// One rendered terminal row (coalesced styled runs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedLine {
+  pub runs: Vec<StyledRun>,
+}
+
+#[derive(Debug, Clone)]
+struct SavedMainScreen {
+  grid: Vec<Vec<TermCell>>,
+  cursor_row: usize,
+  cursor_col: usize,
+  style: CellStyle,
+  scroll_top: usize,
+  scroll_bottom: usize,
+  wrap_next: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParseState {
+  Normal,
+  Esc,
+  EscCharset,
+  Csi { buf: String },
+  Osc { buf: String },
+  OscEsc { buf: String },
+}
+
+/// Pure-Rust VT100/ANSI screen emulator with scrollback and alternate screen support.
+#[derive(Debug, Clone)]
+pub struct VtScreen {
+  cols: usize,
+  rows: usize,
+  grid: Vec<Vec<TermCell>>,
+  scrollback: VecDeque<Vec<TermCell>>,
+  cursor_row: usize,
+  cursor_col: usize,
+  saved_cursor: (usize, usize),
+  cursor_visible: bool,
+  wrap_next: bool,
+  style: CellStyle,
+  scroll_top: usize,
+  scroll_bottom: usize,
+  alt_screen: Option<SavedMainScreen>,
+  title: Option<String>,
+  state: ParseState,
+}
+
+impl Default for VtScreen {
+  fn default() -> Self {
+    Self::new(DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS)
+  }
+}
+
+impl VtScreen {
+  /// Create an empty virtual terminal with bounded `cols × rows`.
+  pub fn new(cols: u16, rows: u16) -> Self {
+    let c = usize::from(cols.clamp(MIN_COLS, MAX_COLS));
+    let r = usize::from(rows.clamp(MIN_ROWS, MAX_ROWS));
+    Self {
+      cols: c,
+      rows: r,
+      grid: vec![vec![TermCell::default(); c]; r],
+      scrollback: VecDeque::new(),
+      cursor_row: 0,
+      cursor_col: 0,
+      saved_cursor: (0, 0),
+      cursor_visible: true,
+      wrap_next: false,
+      style: CellStyle::default(),
+      scroll_top: 0,
+      scroll_bottom: r.saturating_sub(1),
+      alt_screen: None,
+      title: None,
+      state: ParseState::Normal,
+    }
+  }
+
+  pub fn cols(&self) -> u16 {
+    u16::try_from(self.cols).unwrap_or(DEFAULT_TERM_COLS)
+  }
+
+  pub fn rows(&self) -> u16 {
+    u16::try_from(self.rows).unwrap_or(DEFAULT_TERM_ROWS)
+  }
+
+  pub fn cursor(&self) -> (usize, usize) {
+    (self.cursor_row, self.cursor_col)
+  }
+
+  pub fn cursor_visible(&self) -> bool {
+    self.cursor_visible
+  }
+
+  pub fn title(&self) -> Option<&str> {
+    self.title.as_deref()
+  }
+
+  pub fn in_alt_screen(&self) -> bool {
+    self.alt_screen.is_some()
+  }
+
+  pub fn scrollback_len(&self) -> usize {
+    self.scrollback.len()
+  }
+
+  /// Reset grid, scrollback, style, and feed an initial snapshot string.
+  pub fn reset_with(&mut self, raw: &str) {
+    self.clear();
+    self.push_chunk(raw);
+  }
+
+  /// Clear screen and scrollback locally while keeping current `cols × rows`.
+  pub fn clear(&mut self) {
+    self.grid = vec![vec![TermCell::default(); self.cols]; self.rows];
+    self.scrollback.clear();
+    self.cursor_row = 0;
+    self.cursor_col = 0;
+    self.saved_cursor = (0, 0);
+    self.cursor_visible = true;
+    self.wrap_next = false;
+    self.style = CellStyle::default();
+    self.scroll_top = 0;
+    self.scroll_bottom = self.rows.saturating_sub(1);
+    self.alt_screen = None;
+    self.state = ParseState::Normal;
+  }
+
+  /// Resize the active grid cleanly while preserving visible rows and clamping the cursor.
+  pub fn resize(&mut self, cols: u16, rows: u16) {
+    let new_cols = usize::from(cols.clamp(MIN_COLS, MAX_COLS));
+    let new_rows = usize::from(rows.clamp(MIN_ROWS, MAX_ROWS));
+    if new_cols == self.cols && new_rows == self.rows {
+      return;
+    }
+
+    for row in &mut self.grid {
+      row.resize(new_cols, TermCell::default());
+    }
+    if new_rows > self.rows {
+      for _ in self.rows..new_rows {
+        self.grid.push(vec![TermCell::default(); new_cols]);
+      }
+    } else if new_rows < self.rows {
+      let drop_count = self.rows - new_rows;
+      let move_to_scrollback = drop_count.min(self.cursor_row.saturating_sub(new_rows.saturating_sub(1)));
+      if move_to_scrollback > 0 && self.alt_screen.is_none() {
+        for _ in 0..move_to_scrollback {
+          if !self.grid.is_empty() {
+            let line = self.grid.remove(0);
+            self.push_scrollback(line);
+          }
+        }
+        self.cursor_row = self.cursor_row.saturating_sub(move_to_scrollback);
+      }
+      self.grid.truncate(new_rows);
+    }
+
+    self.cols = new_cols;
+    self.rows = new_rows;
+    self.cursor_row = self.cursor_row.min(self.rows.saturating_sub(1));
+    self.cursor_col = self.cursor_col.min(self.cols.saturating_sub(1));
+    self.saved_cursor.0 = self.saved_cursor.0.min(self.rows.saturating_sub(1));
+    self.saved_cursor.1 = self.saved_cursor.1.min(self.cols.saturating_sub(1));
+    self.scroll_top = 0;
+    self.scroll_bottom = self.rows.saturating_sub(1);
+    self.wrap_next = false;
+  }
+
+  /// Feed incremental PTY UTF-8 output chunks through the VT100/ANSI state machine.
+  pub fn push_chunk(&mut self, raw: &str) {
+    for ch in raw.chars() {
+      let current = std::mem::replace(&mut self.state, ParseState::Normal);
+      match current {
+        ParseState::Normal => self.process_normal(ch),
+        ParseState::Esc => self.process_esc(ch),
+        ParseState::EscCharset => {
+          // Consume the single charset designator byte and return to Normal.
+          self.state = ParseState::Normal;
+        }
+        ParseState::Csi { mut buf } => {
+          let code = ch as u32;
+          if (0x40..=0x7E).contains(&code) {
+            self.dispatch_csi(&buf, ch);
+            self.state = ParseState::Normal;
+          } else if buf.len() < 128 {
+            buf.push(ch);
+            self.state = ParseState::Csi { buf };
+          } else {
+            self.state = ParseState::Normal;
+          }
+        }
+        ParseState::Osc { mut buf } => match ch {
+          '\x07' => {
+            self.dispatch_osc(&buf);
+            self.state = ParseState::Normal;
+          }
+          '\x1b' => {
+            self.state = ParseState::OscEsc { buf };
+          }
+          c => {
+            if buf.len() < MAX_OSC_LEN {
+              buf.push(c);
+            }
+            self.state = ParseState::Osc { buf };
+          }
+        },
+        ParseState::OscEsc { mut buf } => {
+          if ch == '\\' {
+            self.dispatch_osc(&buf);
+            self.state = ParseState::Normal;
+          } else {
+            if buf.len() < MAX_OSC_LEN {
+              buf.push(ch);
+            }
+            self.state = ParseState::Osc { buf };
+          }
+        }
+      }
+    }
+  }
+
+  /// Whether the screen and scrollback contain any non-space characters.
+  pub fn is_empty(&self) -> bool {
+    if !self.scrollback.is_empty() {
+      return false;
+    }
+    self
+      .grid
+      .iter()
+      .all(|row| row.iter().all(|cell| cell.ch == ' ' && cell.style == CellStyle::default()))
+  }
+
+  /// Extract trimmed plain text lines (useful for clipboard copy and unit assertions).
+  pub fn plain_text(&self) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if self.alt_screen.is_none() {
+      for row in &self.scrollback {
+        lines.push(row_to_trimmed_string(row));
+      }
+    }
+    let last_non_empty = self
+      .grid
+      .iter()
+      .rposition(|row| row.iter().any(|c| c.ch != ' '))
+      .map(|idx| idx + 1)
+      .unwrap_or(0);
+    for row in self.grid.iter().take(last_non_empty) {
+      lines.push(row_to_trimmed_string(row));
+    }
+    lines.join("\n")
+  }
+
+  /// Render all visible lines (scrollback + active viewport, or alternate screen only)
+  /// as coalesced styled runs ready for Dioxus `rsx!`.
+  pub fn rendered_lines(&self, show_cursor: bool) -> Vec<RenderedLine> {
+    let mut out = Vec::new();
+    if self.alt_screen.is_none() {
+      for row in &self.scrollback {
+        out.push(coalesce_row(row, None));
+      }
+    }
+
+    let active_limit = if self.alt_screen.is_some() {
+      self.rows
+    } else {
+      let last_content = self
+        .grid
+        .iter()
+        .rposition(|row| {
+          row
+            .iter()
+            .any(|c| c.ch != ' ' || c.style.bg != TermColor::Default || c.style.inverse)
+        })
+        .unwrap_or(0);
+      last_content.max(self.cursor_row) + 1
+    };
+
+    for (r_idx, row) in self.grid.iter().take(active_limit.min(self.rows)).enumerate() {
+      let cursor_col = if show_cursor && self.cursor_visible && r_idx == self.cursor_row {
+        Some(self.cursor_col)
+      } else {
+        None
+      };
+      out.push(coalesce_row(row, cursor_col));
+    }
+    out
+  }
+
+  /// Read one cell directly (for deterministic assertions).
+  pub fn cell(&self, row: usize, col: usize) -> Option<TermCell> {
+    self.grid.get(row).and_then(|r| r.get(col)).copied()
+  }
+
+  fn process_normal(&mut self, ch: char) {
+    match ch {
+      '\x1b' => self.state = ParseState::Esc,
+      '\r' => {
+        self.cursor_col = 0;
+        self.wrap_next = false;
+      }
+      '\n' | '\x0b' | '\x0c' => {
+        self.wrap_next = false;
+        self.line_feed();
+      }
+      '\x08' => {
+        self.wrap_next = false;
+        self.cursor_col = self.cursor_col.saturating_sub(1);
+      }
+      '\t' => {
+        self.wrap_next = false;
+        let next_tab = ((self.cursor_col / 8) + 1) * 8;
+        self.cursor_col = next_tab.min(self.cols.saturating_sub(1));
+      }
+      '\x07' => {} // BEL
+      c if c.is_control() => {}
+      c => self.put_char(c),
+    }
+  }
+
+  fn process_esc(&mut self, ch: char) {
+    match ch {
+      '[' => self.state = ParseState::Csi { buf: String::new() },
+      ']' => self.state = ParseState::Osc { buf: String::new() },
+      '(' | ')' | '*' | '+' => self.state = ParseState::EscCharset,
+      '7' => {
+        self.saved_cursor = (self.cursor_row, self.cursor_col);
+      }
+      '8' => {
+        self.cursor_row = self.saved_cursor.0.min(self.rows.saturating_sub(1));
+        self.cursor_col = self.saved_cursor.1.min(self.cols.saturating_sub(1));
+        self.wrap_next = false;
+      }
+      'D' => {
+        self.wrap_next = false;
+        self.line_feed();
+      }
+      'E' => {
+        self.wrap_next = false;
+        self.cursor_col = 0;
+        self.line_feed();
+      }
+      'M' => {
+        self.wrap_next = false;
+        if self.cursor_row == self.scroll_top {
+          self.scroll_region_down(1);
+        } else {
+          self.cursor_row = self.cursor_row.saturating_sub(1);
+        }
+      }
+      'c' => {
+        self.clear();
+      }
+      _ => {}
+    }
+  }
+
+  fn put_char(&mut self, ch: char) {
+    if self.wrap_next {
+      self.wrap_next = false;
+      self.cursor_col = 0;
+      self.line_feed();
+    }
+    if let Some(row) = self.grid.get_mut(self.cursor_row)
+      && let Some(cell) = row.get_mut(self.cursor_col)
+    {
+      *cell = TermCell {
+        ch,
+        style: self.style,
+      };
+    }
+    if self.cursor_col + 1 >= self.cols {
+      self.wrap_next = true;
+    } else {
+      self.cursor_col += 1;
+    }
+  }
+
+  fn line_feed(&mut self) {
+    if self.cursor_row == self.scroll_bottom {
+      self.scroll_region_up(1);
+    } else if self.cursor_row + 1 < self.rows {
+      self.cursor_row += 1;
+    }
+  }
+
+  fn push_scrollback(&mut self, line: Vec<TermCell>) {
+    self.scrollback.push_back(line);
+    while self.scrollback.len() > MAX_SCROLLBACK_LINES {
+      let _ = self.scrollback.pop_front();
+    }
+  }
+
+  fn scroll_region_up(&mut self, count: usize) {
+    let top = self.scroll_top.min(self.rows.saturating_sub(1));
+    let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
+    if top > bottom {
+      return;
+    }
+    let height = bottom - top + 1;
+    let steps = count.min(height);
+    let record_scrollback = self.alt_screen.is_none() && top == 0 && bottom + 1 == self.rows;
+    for _ in 0..steps {
+      let removed = self.grid.remove(top);
+      if record_scrollback {
+        self.push_scrollback(removed);
+      }
+      self
+        .grid
+        .insert(bottom, vec![TermCell::default(); self.cols]);
+    }
+  }
+
+  fn scroll_region_down(&mut self, count: usize) {
+    let top = self.scroll_top.min(self.rows.saturating_sub(1));
+    let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
+    if top > bottom {
+      return;
+    }
+    let height = bottom - top + 1;
+    let steps = count.min(height);
+    for _ in 0..steps {
+      let _ = self.grid.remove(bottom);
+      self
+        .grid
+        .insert(top, vec![TermCell::default(); self.cols]);
+    }
+  }
+
+  fn enter_alt_screen(&mut self) {
+    if self.alt_screen.is_some() {
+      return;
+    }
+    let saved = SavedMainScreen {
+      grid: std::mem::replace(
+        &mut self.grid,
+        vec![vec![TermCell::default(); self.cols]; self.rows],
+      ),
+      cursor_row: self.cursor_row,
+      cursor_col: self.cursor_col,
+      style: self.style,
+      scroll_top: self.scroll_top,
+      scroll_bottom: self.scroll_bottom,
+      wrap_next: self.wrap_next,
+    };
+    self.alt_screen = Some(saved);
+    self.cursor_row = 0;
+    self.cursor_col = 0;
+    self.scroll_top = 0;
+    self.scroll_bottom = self.rows.saturating_sub(1);
+    self.wrap_next = false;
+  }
+
+  fn leave_alt_screen(&mut self) {
+    if let Some(saved) = self.alt_screen.take() {
+      self.grid = saved.grid;
+      self.cursor_row = saved.cursor_row.min(self.rows.saturating_sub(1));
+      self.cursor_col = saved.cursor_col.min(self.cols.saturating_sub(1));
+      self.style = saved.style;
+      self.scroll_top = saved.scroll_top.min(self.rows.saturating_sub(1));
+      self.scroll_bottom = saved.scroll_bottom.min(self.rows.saturating_sub(1));
+      self.wrap_next = saved.wrap_next;
+      for row in &mut self.grid {
+        row.resize(self.cols, TermCell::default());
+      }
+      self
+        .grid
+        .resize_with(self.rows, || vec![TermCell::default(); self.cols]);
+    }
+  }
+
+  fn dispatch_osc(&mut self, buf: &str) {
+    if let Some((code, rest)) = buf.split_once(';')
+      && (code == "0" || code == "2")
+    {
+      let trimmed = rest.trim();
+      if !trimmed.is_empty() {
+        self.title = Some(trimmed.to_string());
+      }
+    }
+  }
+
+  fn dispatch_csi(&mut self, raw_params: &str, final_ch: char) {
+    let (is_private, body) = match raw_params.strip_prefix('?') {
+      Some(rest) => (true, rest),
+      None => (false, raw_params),
+    };
+
+    if is_private {
+      let params = parse_csi_numbers(body);
+      match final_ch {
+        'h' => {
+          for p in params {
+            match p {
+              25 => self.cursor_visible = true,
+              47 | 1047 | 1049 => self.enter_alt_screen(),
+              _ => {}
+            }
+          }
+        }
+        'l' => {
+          for p in params {
+            match p {
+              25 => self.cursor_visible = false,
+              47 | 1047 | 1049 => self.leave_alt_screen(),
+              _ => {}
+            }
+          }
+        }
+        _ => {}
+      }
+      return;
+    }
+
+    if final_ch == 'm' {
+      self.apply_sgr(body);
+      return;
+    }
+
+    let params = parse_csi_numbers(body);
+    let p0 = params.first().copied().unwrap_or(0);
+    let p1 = params.get(1).copied().unwrap_or(0);
+    let count1 = |v: usize| if v == 0 { 1 } else { v };
+
+    match final_ch {
+      'A' => {
+        self.wrap_next = false;
+        self.cursor_row = self.cursor_row.saturating_sub(count1(p0));
+      }
+      'B' => {
+        self.wrap_next = false;
+        self.cursor_row = (self.cursor_row + count1(p0)).min(self.rows.saturating_sub(1));
+      }
+      'C' => {
+        self.wrap_next = false;
+        self.cursor_col = (self.cursor_col + count1(p0)).min(self.cols.saturating_sub(1));
+      }
+      'D' => {
+        self.wrap_next = false;
+        self.cursor_col = self.cursor_col.saturating_sub(count1(p0));
+      }
+      'E' => {
+        self.wrap_next = false;
+        self.cursor_row = (self.cursor_row + count1(p0)).min(self.rows.saturating_sub(1));
+        self.cursor_col = 0;
+      }
+      'F' => {
+        self.wrap_next = false;
+        self.cursor_row = self.cursor_row.saturating_sub(count1(p0));
+        self.cursor_col = 0;
+      }
+      'G' => {
+        self.wrap_next = false;
+        self.cursor_col = count1(p0).saturating_sub(1).min(self.cols.saturating_sub(1));
+      }
+      'd' => {
+        self.wrap_next = false;
+        self.cursor_row = count1(p0).saturating_sub(1).min(self.rows.saturating_sub(1));
+      }
+      'H' | 'f' => {
+        self.wrap_next = false;
+        let row = count1(p0).saturating_sub(1).min(self.rows.saturating_sub(1));
+        let col = count1(p1).saturating_sub(1).min(self.cols.saturating_sub(1));
+        self.cursor_row = row;
+        self.cursor_col = col;
+      }
+      's' => {
+        self.saved_cursor = (self.cursor_row, self.cursor_col);
+      }
+      'u' => {
+        self.cursor_row = self.saved_cursor.0.min(self.rows.saturating_sub(1));
+        self.cursor_col = self.saved_cursor.1.min(self.cols.saturating_sub(1));
+        self.wrap_next = false;
+      }
+      'J' => {
+        let blank = self.blank_cell();
+        match p0 {
+          0 => {
+            if let Some(row) = self.grid.get_mut(self.cursor_row) {
+              for cell in row.iter_mut().skip(self.cursor_col) {
+                *cell = blank;
+              }
+            }
+            for row in self.grid.iter_mut().skip(self.cursor_row + 1) {
+              row.fill(blank);
+            }
+          }
+          1 => {
+            for row in self.grid.iter_mut().take(self.cursor_row) {
+              row.fill(blank);
+            }
+            if let Some(row) = self.grid.get_mut(self.cursor_row) {
+              for cell in row.iter_mut().take(self.cursor_col + 1) {
+                *cell = blank;
+              }
+            }
+          }
+          2 => {
+            for row in &mut self.grid {
+              row.fill(blank);
+            }
+          }
+          3 => {
+            self.scrollback.clear();
+            for row in &mut self.grid {
+              row.fill(blank);
+            }
+          }
+          _ => {}
+        }
+      }
+      'K' => {
+        let blank = self.blank_cell();
+        if let Some(row) = self.grid.get_mut(self.cursor_row) {
+          match p0 {
+            0 => {
+              for cell in row.iter_mut().skip(self.cursor_col) {
+                *cell = blank;
+              }
+            }
+            1 => {
+              for cell in row.iter_mut().take(self.cursor_col + 1) {
+                *cell = blank;
+              }
+            }
+            2 => row.fill(blank),
+            _ => {}
+          }
+        }
+      }
+      'X' => {
+        let blank = self.blank_cell();
+        let n = count1(p0);
+        if let Some(row) = self.grid.get_mut(self.cursor_row) {
+          for cell in row.iter_mut().skip(self.cursor_col).take(n) {
+            *cell = blank;
+          }
+        }
+      }
+      'P' => {
+        let blank = self.blank_cell();
+        let n = count1(p0);
+        if let Some(row) = self.grid.get_mut(self.cursor_row)
+          && self.cursor_col < row.len()
+        {
+          let end = (self.cursor_col + n).min(row.len());
+          row.drain(self.cursor_col..end);
+          row.resize(self.cols, blank);
+        }
+      }
+      '@' => {
+        let blank = self.blank_cell();
+        let n = count1(p0).min(self.cols.saturating_sub(self.cursor_col));
+        if let Some(row) = self.grid.get_mut(self.cursor_row) {
+          for _ in 0..n {
+            row.insert(self.cursor_col, blank);
+          }
+          row.truncate(self.cols);
+        }
+      }
+      'L' => {
+        let n = count1(p0);
+        if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+          let steps = n.min(self.scroll_bottom - self.cursor_row + 1);
+          for _ in 0..steps {
+            let _ = self.grid.remove(self.scroll_bottom);
+            self
+              .grid
+              .insert(self.cursor_row, vec![TermCell::default(); self.cols]);
+          }
+        }
+      }
+      'M' => {
+        let n = count1(p0);
+        if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+          let steps = n.min(self.scroll_bottom - self.cursor_row + 1);
+          for _ in 0..steps {
+            let _ = self.grid.remove(self.cursor_row);
+            self
+              .grid
+              .insert(self.scroll_bottom, vec![TermCell::default(); self.cols]);
+          }
+        }
+      }
+      'S' => self.scroll_region_up(count1(p0)),
+      'T' => self.scroll_region_down(count1(p0)),
+      'r' => {
+        let top = if p0 == 0 { 0 } else { p0 - 1 };
+        let bottom = if p1 == 0 {
+          self.rows.saturating_sub(1)
+        } else {
+          (p1 - 1).min(self.rows.saturating_sub(1))
+        };
+        if top < bottom {
+          self.scroll_top = top;
+          self.scroll_bottom = bottom;
+        } else {
+          self.scroll_top = 0;
+          self.scroll_bottom = self.rows.saturating_sub(1);
+        }
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.wrap_next = false;
+      }
+      _ => {}
+    }
+  }
+
+  fn blank_cell(&self) -> TermCell {
+    TermCell {
+      ch: ' ',
+      style: CellStyle {
+        bg: self.style.bg,
+        ..CellStyle::default()
+      },
+    }
+  }
+
+  fn apply_sgr(&mut self, body: &str) {
+    if body.is_empty() {
+      self.style = CellStyle::default();
+      return;
+    }
+
+    // Normalize colon sub-parameters (`38:2:R:G:B`, `38:5:N`) into semicolon tokens so both work cleanly.
+    let normalized = body.replace(':', ";");
+    let params = parse_csi_numbers(&normalized);
+    if params.is_empty() {
+      self.style = CellStyle::default();
+      return;
+    }
+
+    let mut i = 0;
+    while i < params.len() {
+      let code = params[i];
+      match code {
+        0 => self.style = CellStyle::default(),
+        1 => self.style.bold = true,
+        2 => self.style.dim = true,
+        3 => self.style.italic = true,
+        4 => self.style.underline = true,
+        7 => self.style.inverse = true,
+        9 => self.style.strike = true,
+        22 => {
+          self.style.bold = false;
+          self.style.dim = false;
+        }
+        23 => self.style.italic = false,
+        24 => self.style.underline = false,
+        27 => self.style.inverse = false,
+        29 => self.style.strike = false,
+        30..=37 => self.style.fg = TermColor::Indexed((code - 30) as u8),
+        39 => self.style.fg = TermColor::Default,
+        40..=47 => self.style.bg = TermColor::Indexed((code - 40) as u8),
+        49 => self.style.bg = TermColor::Default,
+        90..=97 => self.style.fg = TermColor::Indexed((code - 90 + 8) as u8),
+        100..=107 => self.style.bg = TermColor::Indexed((code - 100 + 8) as u8),
+        38 | 48 => {
+          let is_fg = code == 38;
+          if let Some(&mode) = params.get(i + 1) {
+            if mode == 5
+              && let Some(&idx) = params.get(i + 2)
+            {
+              let color = TermColor::Indexed((idx.min(255)) as u8);
+              if is_fg {
+                self.style.fg = color;
+              } else {
+                self.style.bg = color;
+              }
+              i += 2;
+            } else if mode == 2
+              && let (Some(&r), Some(&g), Some(&b)) =
+                (params.get(i + 2), params.get(i + 3), params.get(i + 4))
+            {
+              let color = TermColor::Rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
+              if is_fg {
+                self.style.fg = color;
+              } else {
+                self.style.bg = color;
+              }
+              i += 4;
+            }
+          }
+        }
+        _ => {}
+      }
+      i += 1;
+    }
+  }
+}
+
+fn parse_csi_numbers(body: &str) -> Vec<usize> {
+  if body.is_empty() {
+    return Vec::new();
+  }
+  body
+    .split(';')
+    .take(MAX_CSI_PARAMS)
+    .map(|seg| {
+      let digits: String = seg.chars().filter(char::is_ascii_digit).collect();
+      digits.parse::<usize>().unwrap_or(0)
+    })
+    .collect()
+}
+
+fn row_to_trimmed_string(row: &[TermCell]) -> String {
+  let s: String = row.iter().map(|c| c.ch).collect();
+  s.trim_end_matches(' ').to_string()
+}
+
+fn coalesce_row(row: &[TermCell], cursor_col: Option<usize>) -> RenderedLine {
+  let last_styled = row
+    .iter()
+    .rposition(|c| c.ch != ' ' || c.style.bg != TermColor::Default || c.style.inverse)
+    .map(|i| i + 1)
+    .unwrap_or(0);
+  let limit = match cursor_col {
+    Some(c) => last_styled.max(c + 1).min(row.len()),
+    None => last_styled,
+  };
+
+  let mut runs: Vec<StyledRun> = Vec::new();
+  for (col_idx, cell) in row.iter().take(limit).enumerate() {
+    let is_cursor = cursor_col == Some(col_idx);
+    if let Some(last) = runs.last_mut()
+      && last.style == cell.style
+      && last.is_cursor == is_cursor
+    {
+      last.text.push(cell.ch);
+    } else {
+      let mut text = String::new();
+      text.push(cell.ch);
+      runs.push(StyledRun {
+        text,
+        style: cell.style,
+        is_cursor,
+      });
+    }
+  }
+  RenderedLine { runs }
+}
+
+/// Translate a Dioxus keyboard event into VT100/xterm bytes for interactive PTY forwarding.
+/// Returns `None` for OS shortcut combos (`Meta`/`Cmd`) or non-input modifier keys.
+pub fn encode_terminal_key(key: &Key, mods: Modifiers) -> Option<String> {
+  // Never hijack macOS Cmd shortcuts (Cmd+C, Cmd+V, Cmd+K, Cmd+Q, etc.).
+  if mods.contains(Modifiers::META) {
+    return None;
+  }
+
+  let ctrl = mods.contains(Modifiers::CONTROL);
+  let alt = mods.contains(Modifiers::ALT);
+
+  match key {
+    Key::Enter => Some("\r".to_string()),
+    Key::Backspace => Some("\x7f".to_string()),
+    Key::Tab => Some("\t".to_string()),
+    Key::Escape => Some("\x1b".to_string()),
+    Key::ArrowUp => Some("\x1b[A".to_string()),
+    Key::ArrowDown => Some("\x1b[B".to_string()),
+    Key::ArrowRight => Some("\x1b[C".to_string()),
+    Key::ArrowLeft => Some("\x1b[D".to_string()),
+    Key::Home => Some("\x1b[H".to_string()),
+    Key::End => Some("\x1b[F".to_string()),
+    Key::PageUp => Some("\x1b[5~".to_string()),
+    Key::PageDown => Some("\x1b[6~".to_string()),
+    Key::Delete => Some("\x1b[3~".to_string()),
+    Key::Insert => Some("\x1b[2~".to_string()),
+    Key::Character(s) => {
+      if ctrl {
+        let ch = s.chars().next()?;
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() {
+          let ctrl_byte = (lower as u8) - b'a' + 1;
+          return Some((ctrl_byte as char).to_string());
+        }
+        return match ch {
+          '[' | '3' => Some("\x1b".to_string()),
+          '\\' | '4' => Some("\x1c".to_string()),
+          ']' | '5' => Some("\x1d".to_string()),
+          '^' | '6' => Some("\x1e".to_string()),
+          '_' | '7' => Some("\x1f".to_string()),
+          ' ' | '@' | '2' => Some("\x00".to_string()),
+          _ => None,
+        };
+      }
+      if alt {
+        Some(format!("\x1b{s}"))
+      } else {
+        Some(s.clone())
+      }
+    }
+    _ => None,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn renders_ansi_16_256_truecolor_and_text_attributes() {
+    let mut vt = VtScreen::new(80, 10);
+    vt.push_chunk(
+      "\x1b[1;32mGREEN\x1b[0m \x1b[38;5;208mORANGE\x1b[0m \x1b[38;2;12;34;56;48;2;200;210;220;4mRGB\x1b[0m",
+    );
+
+    assert_eq!(vt.plain_text(), "GREEN ORANGE RGB");
+
+    let g = vt.cell(0, 0).unwrap();
+    assert_eq!(g.ch, 'G');
+    assert!(g.style.bold);
+    assert_eq!(g.style.fg, TermColor::Indexed(2));
+    assert!(g.style.to_inline_css(false).contains("font-weight:700;"));
+
+    let o = vt.cell(0, 6).unwrap();
+    assert_eq!(o.ch, 'O');
+    assert_eq!(o.style.fg, TermColor::Indexed(208));
+    assert_eq!(o.style.fg.to_css_hex().as_deref(), Some("#ff8700"));
+
+    let r = vt.cell(0, 13).unwrap();
+    assert_eq!(r.ch, 'R');
+    assert_eq!(r.style.fg, TermColor::Rgb(12, 34, 56));
+    assert_eq!(r.style.bg, TermColor::Rgb(200, 210, 220));
+    assert!(r.style.underline);
+    let css = r.style.to_inline_css(false);
+    assert!(css.contains("color:#0c2238;"));
+    assert!(css.contains("background-color:#c8d2dc;"));
+    assert!(css.contains("text-decoration:underline;"));
+  }
+
+  #[test]
+  fn handles_cursor_positioning_carriage_return_overwrite_and_osc_title() {
+    let mut vt = VtScreen::new(40, 6);
+    vt.push_chunk("\x1b]0;build-task\x07progress 10%\rprogress 100%\r\nline2");
+    assert_eq!(vt.title(), Some("build-task"));
+    assert_eq!(vt.plain_text(), "progress 100%\nline2");
+
+    // Move cursor to row 2, col 3 and overwrite, then erase to end of line
+    vt.push_chunk("\x1b[2;3HXY\x1b[K");
+    assert_eq!(vt.plain_text(), "progress 100%\nliXY");
+  }
+
+  #[test]
+  fn supports_alternate_screen_buffer_and_restores_main_grid() {
+    let mut vt = VtScreen::new(40, 6);
+    vt.push_chunk("main shell prompt$");
+    assert!(!vt.in_alt_screen());
+
+    vt.push_chunk("\x1b[?1049h\x1b[1;1Hhtop header");
+    assert!(vt.in_alt_screen());
+    assert_eq!(vt.plain_text(), "htop header");
+
+    vt.push_chunk("\x1b[?1049l");
+    assert!(!vt.in_alt_screen());
+    assert_eq!(vt.plain_text(), "main shell prompt$");
+  }
+
+  #[test]
+  fn enforces_bounded_scrollback_and_resizes_safely() {
+    let mut vt = VtScreen::new(40, 8);
+    for i in 0..800 {
+      vt.push_chunk(&format!("中文日志第 {i} 行\r\n"));
+    }
+    assert!(vt.scrollback_len() <= MAX_SCROLLBACK_LINES);
+    assert!(vt.plain_text().contains("中文日志第 799 行"));
+
+    vt.resize(120, 24);
+    assert_eq!(vt.cols(), 120);
+    assert_eq!(vt.rows(), 24);
+    assert!(vt.cursor().0 < 24);
+    assert!(vt.cursor().1 < 120);
+  }
+
+  #[test]
+  fn encodes_interactive_terminal_keys_without_hijacking_cmd() {
+    assert_eq!(
+      encode_terminal_key(&Key::Character("c".into()), Modifiers::CONTROL).as_deref(),
+      Some("\x03")
+    );
+    assert_eq!(
+      encode_terminal_key(&Key::Character("c".into()), Modifiers::META),
+      None
+    );
+    assert_eq!(
+      encode_terminal_key(&Key::ArrowUp, Modifiers::empty()).as_deref(),
+      Some("\x1b[A")
+    );
+    assert_eq!(
+      encode_terminal_key(&Key::Tab, Modifiers::empty()).as_deref(),
+      Some("\t")
+    );
+    assert_eq!(
+      encode_terminal_key(&Key::Backspace, Modifiers::empty()).as_deref(),
+      Some("\x7f")
+    );
+  }
+}

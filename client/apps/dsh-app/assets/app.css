@@ -1,0 +1,244 @@
+@import "tailwindcss";
+
+@source "../src";
+/* dioxus-shadcn Rust sources are scanned dynamically by client/scripts/build-css.mjs via DIOXUS_UI_ROOT. */
+
+/* Semantic design tokens for DSH Desktop ("Studio Paper" light / "Observatory Graphite" dark),
+   compatible with all dioxus-shadcn v0.9 components. */
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --radius: 0.5rem;
+  --background: #F7F8FA;
+  --foreground: #111827;
+  --card: #FFFFFF;
+  --card-foreground: #111827;
+  --popover: #FFFFFF;
+  --popover-foreground: #111827;
+  --primary: #1D4ED8;
+  --primary-foreground: #F8FAFC;
+  --secondary: #E8EDF4;
+  --secondary-foreground: #1E293B;
+  --muted: #EEF2F6;
+  --muted-foreground: #526071;
+  --accent: #E6ECF5;
+  --accent-foreground: #0F172A;
+  --destructive: #B91C1C;
+  --destructive-foreground: #FEF2F2;
+  --success: #15803D;
+  --success-foreground: #F0FDF4;
+  --warning: #B45309;
+  --warning-foreground: #FFFBEB;
+  --info: #0369A1;
+  --info-foreground: #F0F9FF;
+  --border: #DCE2EA;
+  --input: #CFD8E3;
+  --ring: #2563EB;
+  --chart-1: #1D4ED8;
+  --chart-2: #0F766E;
+  --chart-3: #B45309;
+  --chart-4: #4338CA;
+  --chart-5: #BE123C;
+  --sidebar: #EFF2F6;
+  --sidebar-foreground: #111827;
+  --sidebar-primary: #1D4ED8;
+  --sidebar-primary-foreground: #F8FAFC;
+  --sidebar-accent: #E2E8F0;
+  --sidebar-accent-foreground: #0F172A;
+  --sidebar-border: #D5DDE7;
+  --sidebar-ring: #2563EB;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #0E1116;
+  --foreground: #E6EDF3;
+  --card: #151A22;
+  --card-foreground: #E6EDF3;
+  --popover: #151A22;
+  --popover-foreground: #E6EDF3;
+  --primary: #4F8BFF;
+  --primary-foreground: #091326;
+  --secondary: #1E2633;
+  --secondary-foreground: #E6EDF3;
+  --muted: #1A212C;
+  --muted-foreground: #8B98AB;
+  --accent: #222B39;
+  --accent-foreground: #F0F6FC;
+  --destructive: #F87171;
+  --destructive-foreground: #1A0909;
+  --success: #4ADE80;
+  --success-foreground: #052E16;
+  --warning: #FBBF24;
+  --warning-foreground: #1F1503;
+  --info: #38BDF8;
+  --info-foreground: #082F49;
+  --border: #26303D;
+  --input: #313E4F;
+  --ring: #60A5FA;
+  --chart-1: #60A5FA;
+  --chart-2: #2DD4BF;
+  --chart-3: #FBBF24;
+  --chart-4: #A78BFA;
+  --chart-5: #FB7185;
+  --sidebar: #11161D;
+  --sidebar-foreground: #E6EDF3;
+  --sidebar-primary: #4F8BFF;
+  --sidebar-primary-foreground: #091326;
+  --sidebar-accent: #1D2532;
+  --sidebar-accent-foreground: #F0F6FC;
+  --sidebar-border: #222B38;
+  --sidebar-ring: #60A5FA;
+}
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    overflow: hidden;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+/* Keep fixed-height action controls, badges, and tab triggers single-line across zh-CN & en-US
+   so multi-word English labels never wrap vertically inside h-7/h-8 buttons or break toolbar height. */
+.dsh-app-root button.inline-flex.items-center.justify-center,
+.dsh-app-root a.inline-flex.items-center.justify-center {
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  touch-action: manipulation;
+}
+
+.dsh-app-root button {
+  touch-action: manipulation;
+}
+
+.dsh-app-root span.inline-flex.items-center.font-semibold {
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1.1;
+}
+
+/* Horizontal tab bar wrapper with unobtrusive scroll behavior on narrow widths or en-US labels. */
+.dsh-tabs-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.dsh-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* Subtle native-feeling scrollbars inside desktop WebView & browser panels. */
+.dsh-app-root * {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground) 30%, transparent) transparent;
+}
+
+.dsh-app-root *::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.dsh-app-root *::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dsh-app-root *::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--muted-foreground) 28%, transparent);
+  border-radius: 9999px;
+}
+
+.dsh-app-root *::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--muted-foreground) 48%, transparent);
+}
+
+.dsh-mono {
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.dsh-pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.dsh-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.dsh-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (min-width: 768px) {
+  .dsh-safe-bottom-md {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+.dsh-safe-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}

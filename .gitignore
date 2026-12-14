@@ -1,0 +1,37 @@
+# Standalone dsh-stack Git ignore rules (kept strictly isolated from upstream deepseek-harness)
+
+# Build artifacts and packaged binaries
+client/dist/
+**/target/
+**/node_modules/
+*.dmg
+*.apk
+*.aab
+*.ipa
+*.app/
+*.tsbuildinfo
+
+# Secrets, runtime state, certificates, and credentials (never commit)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.crt
+*.cer
+*.mobileprovision
+hosts.json
+auth-tokens.json
+auth-audit.jsonl
+notifications.json
+web-push-*.json
+
+# OS and editor residue
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.log
+.idea/
+.vscode/

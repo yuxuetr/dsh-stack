@@ -1,0 +1,13 @@
+pub mod chat;
+pub mod command_palette;
+pub mod extensions;
+pub mod files;
+pub mod hosts;
+pub mod modals;
+pub mod notifications;
+pub mod runtime;
+pub mod schedule;
+pub mod settings;
+pub mod shortcuts;
+pub mod subagents;
+pub mod workbench;

@@ -1,0 +1,73 @@
+# Opt-in pure-Host IM Connector overlay for clientless DSH API Server.
+#
+# Disabled by default; activate only by setting in `/data/dsh-server/.env`:
+#   DSH_EXTRA_PATCHES=/app/dsh-stack/server/profile/im-connector.patch.yml
+#
+# Excludes `@deepseek-ai/dsh-client-ui-im-connector` (`im-connector-ui`) so no
+# browser UI modules are mounted on the clientless API Server. Bots are managed
+# through `ctx.imConnector` (or Cordis runner) and each bot's `access` rule
+# MUST declare explicit `users` / `chats` allowlists in production.
+
+- insert:
+    # Isolated HTTP client shared exclusively by IM adapters and platform checks.
+    - id: im-http
+      name: '@deepseek-ai/cordis-plugin-http'
+      isolate:
+        http: im
+      config:
+        timeout: 120000
+
+    # Satori IM core service (`ctx.satori`).
+    - id: im-core
+      name: '@deepseek-ai/cordis-plugin-im-core'
+      isolate:
+        http: im
+
+    # `<markdown>` element factory so model replies render cleanly per IM dialect.
+    - id: im-markdown
+      name: '@deepseek-ai/cordis-plugin-im-markdown'
+
+    # Durable IM intake, admission rules, hosted sessions, and global `im_*` tools.
+    - id: im
+      name: '@deepseek-ai/dsh-im'
+      isolate:
+        http: im
+
+    # Chat slash commands (`/stop`, `/clear`, `/new`, `/status`, `/help`, `/compact`).
+    - id: im-session-commands
+      name: '@deepseek-ai/dsh-im-session-commands'
+
+    # Runtime bot registry, credential-backed secrets, and per-bot admission rules.
+    - id: im-connector
+      name: '@deepseek-ai/dsh-im-connector'
+      isolate:
+        http: im
+
+    # Feishu / Lark platform (WebSocket long connection; runs 0 adapters until a bot is created).
+    - id: im-connector-lark
+      name: '@deepseek-ai/dsh-im-connector-lark'
+      isolate:
+        http: im
+
+    # Optional QQ platform (enabled only when `DSH_IM_ENABLE_QQ=1`).
+    - id: im-connector-qq
+      name: '@deepseek-ai/dsh-im-connector-qq'
+      disabled: !!js process.env.DSH_IM_ENABLE_QQ !== '1'
+      isolate:
+        http: im
+
+    # Optional Telegram MTProto bot storage + adapter (enabled only when `DSH_TELEGRAM_BOT_TOKEN` is set;
+    # requires an explicit `ctx.im.sources.provide(...)` admission allowlist before messages reach a session).
+    - id: im-telegram-store
+      name: '@deepseek-ai/dsh-im-telegram-store'
+      disabled: !!js "!process.env.DSH_TELEGRAM_BOT_TOKEN"
+
+    - id: im-telegram
+      name: '@deepseek-ai/cordis-plugin-im-adapter-telegram'
+      disabled: !!js "!process.env.DSH_TELEGRAM_BOT_TOKEN"
+      isolate:
+        http: im
+      config:
+        account:
+          type: bot
+          token: !!js process.env.DSH_TELEGRAM_BOT_TOKEN

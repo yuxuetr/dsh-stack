@@ -1,0 +1,6 @@
+{
+  "name": "dsh-static-token-auth",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs"
+}
