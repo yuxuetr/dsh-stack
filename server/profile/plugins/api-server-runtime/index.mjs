@@ -22,6 +22,18 @@ import {
   statSync,
 } from 'node:fs'
 import { basename, extname, join, resolve, sep } from 'node:path'
+import {
+  GIT_BRANCHES_PATH,
+  GIT_COMMIT_PATH,
+  GIT_DIFF_PATH,
+  GIT_GRAPH_PATH,
+  GIT_STATUS_PATH,
+  handleGitBranchesRequest,
+  handleGitCommitRequest,
+  handleGitDiffRequest,
+  handleGitGraphRequest,
+  handleGitStatusRequest,
+} from './git.mjs'
 
 export const name = 'api-server-runtime'
 export const inject = ['webServer']
@@ -710,6 +722,29 @@ export function apply(ctx) {
         return task
       },
     }), 'api-server-runtime: /api/workspace.clone')
+
+    const registerScopedGitRoute = (routePath, handler) => {
+      child.effect(() => child.connection.fetch.register({
+        path: routePath,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: (request) => {
+          const scoped = new Request(request, {
+            signal: AbortSignal.any([request.signal, lifetime.signal]),
+          })
+          const task = handler(scoped, workspaceRoot)
+          pending.add(task)
+          void task.then(() => { pending.delete(task) }, () => { pending.delete(task) })
+          return task
+        },
+      }), `api-server-runtime: ${routePath}`)
+    }
+
+    registerScopedGitRoute(GIT_STATUS_PATH, handleGitStatusRequest)
+    registerScopedGitRoute(GIT_BRANCHES_PATH, handleGitBranchesRequest)
+    registerScopedGitRoute(GIT_GRAPH_PATH, handleGitGraphRequest)
+    registerScopedGitRoute(GIT_COMMIT_PATH, handleGitCommitRequest)
+    registerScopedGitRoute(GIT_DIFF_PATH, handleGitDiffRequest)
   })
 
   ctx.inject(['connection', 'workspaceChanges'], (child) => {
