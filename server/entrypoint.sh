@@ -70,6 +70,85 @@ export GLAB_CONFIG_DIR="${GLAB_CONFIG_DIR:-${DSH_HOME}/glab}"
 mkdir -p "${GH_CONFIG_DIR}" "${GLAB_CONFIG_DIR}"
 chmod 700 "${GH_CONFIG_DIR}" "${GLAB_CONFIG_DIR}"
 
+# Persist interactive Zsh + Starship shell configuration inside $DSH_HOME/shell.
+# Seeds clean defaults once without ever overwriting user-synced dotfiles.
+export ZDOTDIR="${ZDOTDIR:-${DSH_HOME}/shell}"
+export STARSHIP_CONFIG="${STARSHIP_CONFIG:-${ZDOTDIR}/starship.toml}"
+export COLORTERM="${COLORTERM:-truecolor}"
+mkdir -p "${ZDOTDIR}"
+chmod 700 "${ZDOTDIR}"
+
+if [[ ! -f "${ZDOTDIR}/.zshrc" ]]; then
+  cat > "${ZDOTDIR}/.zshrc" <<'ZSHRC'
+# Managed bootstrap .zshrc for DSH remote interactive terminals.
+# Place custom Linux-safe aliases or exports in $ZDOTDIR/.zshrc.local.
+export TERM="${TERM:-xterm-256color}"
+export COLORTERM="${COLORTERM:-truecolor}"
+
+HISTFILE="${ZDOTDIR:-$HOME}/.zsh_history"
+HISTSIZE=10000
+SAVEHIST=10000
+setopt APPEND_HISTORY SHARE_HISTORY HIST_IGNORE_DUPS HIST_IGNORE_SPACE AUTO_CD INTERACTIVE_COMMENTS
+
+bindkey -e
+bindkey '^[[H' beginning-of-line
+bindkey '^[[F' end-of-line
+bindkey '^[[3~' delete-char
+bindkey '^[[1;5C' forward-word
+bindkey '^[[1;5D' backward-word
+
+autoload -Uz compinit
+compinit -C -d "${ZDOTDIR:-$HOME}/.zcompdump" 2>/dev/null || true
+
+if [[ -r /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
+  source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+fi
+if [[ -r /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+  source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+fi
+
+if [[ -r "${ZDOTDIR:-$HOME}/.zshrc.local" ]]; then
+  source "${ZDOTDIR:-$HOME}/.zshrc.local"
+fi
+
+if command -v starship >/dev/null 2>&1; then
+  eval "$(starship init zsh)"
+fi
+ZSHRC
+  chmod 600 "${ZDOTDIR}/.zshrc"
+fi
+
+if [[ ! -f "${STARSHIP_CONFIG}" ]]; then
+  cat > "${STARSHIP_CONFIG}" <<'STARSHIP'
+add_newline = false
+command_timeout = 1000
+
+[character]
+success_symbol = "[❯](bold green)"
+error_symbol = "[❯](bold red)"
+
+[directory]
+truncation_length = 4
+truncate_to_repo = true
+
+[git_branch]
+symbol = " "
+STARSHIP
+  chmod 600 "${STARSHIP_CONFIG}"
+fi
+
+if [[ -n "${HOME:-}" ]]; then
+  if [[ -L "${HOME}/.zshrc" || ! -e "${HOME}/.zshrc" ]]; then
+    ln -sfn "${ZDOTDIR}/.zshrc" "${HOME}/.zshrc"
+  fi
+fi
+
+if [[ -n "${DSH_DEFAULT_SHELL:-}" ]]; then
+  export SHELL="${DSH_DEFAULT_SHELL}"
+elif command -v zsh >/dev/null 2>&1; then
+  export SHELL="$(command -v zsh)"
+fi
+
 # Materialize combined CA bundle (`$DSH_HOME/certs/combined-ca.crt`) from the system trust store
 # plus any optional enterprise private HTTPS CA certificates (`$DSH_HOME/certs/*.crt|*.pem`),
 # so both the server and interactive `docker exec` (`glab`, `gh`, `git`, Node) always have a valid bundle.

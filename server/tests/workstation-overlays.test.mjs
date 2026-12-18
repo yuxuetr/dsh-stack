@@ -103,3 +103,54 @@ test('docker-compose.yml and Dockerfile expose persistent Forge CLI & CA env var
     assert.match(dockerfile, new RegExp(`\\b${key}=/var/lib/dsh/`), `Dockerfile must export ${key}`)
   }
 })
+
+test('docker-compose.yml, Dockerfile, and entrypoint.sh configure persistent Zsh + Starship', () => {
+  const serverDir = resolve(profileDir, '..')
+  const compose = readFileSync(join(serverDir, 'docker-compose.yml'), 'utf8')
+  const dockerfile = readFileSync(join(serverDir, 'Dockerfile'), 'utf8')
+  const entrypoint = readFileSync(join(serverDir, 'entrypoint.sh'), 'utf8')
+
+  assert.match(dockerfile, /ARG INSTALL_ZSH_STARSHIP=1/)
+  assert.match(dockerfile, /zsh-autosuggestions/)
+  assert.match(dockerfile, /zsh-syntax-highlighting/)
+  assert.match(dockerfile, /starship-\$\{STARSHIP_ARCH\}-unknown-linux-musl\.tar\.gz/)
+  assert.match(dockerfile, /ZDOTDIR=\/var\/lib\/dsh\/shell/)
+  assert.match(dockerfile, /STARSHIP_CONFIG=\/var\/lib\/dsh\/shell\/starship\.toml/)
+
+  assert.match(compose, /ZDOTDIR:\s*\/var\/lib\/dsh\/shell/)
+  assert.match(compose, /STARSHIP_CONFIG:\s*\/var\/lib\/dsh\/shell\/starship\.toml/)
+  assert.match(compose, /COLORTERM:\s*truecolor/)
+
+  assert.match(entrypoint, /starship init zsh/)
+  assert.match(entrypoint, /\.zshrc\.local/)
+  assert.match(entrypoint, /command -v zsh/)
+})
+
+test('sync-shell-config.sh supports --dry-run and rejects missing files cleanly', () => {
+  const serverDir = resolve(profileDir, '..')
+  const scriptPath = join(serverDir, 'scripts/sync-shell-config.sh')
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-sync-shell-'))
+  try {
+    const starshipFile = join(tmp, 'starship.toml')
+    const extraFile = join(tmp, 'zshrc.local')
+    execFileSync('bash', ['-c', 'printf "add_newline = false\\n" > "$1" && printf "alias ll=\\"ls -la\\"\\n" > "$2"', '--', starshipFile, extraFile])
+    const out = execFileSync('bash', [
+      scriptPath,
+      '--remote-host', 'example-host',
+      '--remote-dir', '/data/dsh-server',
+      '--starship', starshipFile,
+      '--zshrc-local', extraFile,
+      '--dry-run',
+    ], { encoding: 'utf8' })
+    assert.match(out, /dry-run target=example-host:\/data\/dsh-server\/data\/shell/)
+    assert.match(out, /starship\.toml/)
+    assert.match(out, /\.zshrc\.local/)
+
+    assert.throws(
+      () => execFileSync('bash', [scriptPath, '--starship', join(tmp, 'does-not-exist.toml'), '--dry-run'], { stdio: 'pipe' }),
+      'missing starship config should fail non-zero',
+    )
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})

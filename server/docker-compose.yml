@@ -25,6 +25,9 @@ services:
       SSL_CERT_FILE: /var/lib/dsh/certs/combined-ca.crt
       GIT_SSL_CAINFO: /var/lib/dsh/certs/combined-ca.crt
       NODE_EXTRA_CA_CERTS: /var/lib/dsh/certs/combined-ca.crt
+      ZDOTDIR: /var/lib/dsh/shell
+      STARSHIP_CONFIG: /var/lib/dsh/shell/starship.toml
+      COLORTERM: truecolor
     ports:
       - "127.0.0.1:23080:3080"
     volumes:

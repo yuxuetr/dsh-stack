@@ -62,8 +62,10 @@ FROM node:24-bookworm-slim AS runtime
 ARG INSTALL_RUST_TOOLCHAIN=1
 ARG INSTALL_PLAYWRIGHT_BROWSER=1
 ARG INSTALL_FORGE_CLIS=1
+ARG INSTALL_ZSH_STARSHIP=1
 ARG GH_VERSION=2.99.0
 ARG GLAB_VERSION=1.122.0
+ARG STARSHIP_VERSION=1.28.0
 
 ENV NODE_ENV=production \
     DSH_HOME=/var/lib/dsh \
@@ -79,6 +81,9 @@ ENV NODE_ENV=production \
     SSL_CERT_FILE=/var/lib/dsh/certs/combined-ca.crt \
     GIT_SSL_CAINFO=/var/lib/dsh/certs/combined-ca.crt \
     NODE_EXTRA_CA_CERTS=/var/lib/dsh/certs/combined-ca.crt \
+    ZDOTDIR=/var/lib/dsh/shell \
+    STARSHIP_CONFIG=/var/lib/dsh/shell/starship.toml \
+    COLORTERM=truecolor \
     RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:/opt/py-tools/bin:$PATH"
@@ -140,6 +145,27 @@ RUN if [ "${INSTALL_FORGE_CLIS}" = "1" ]; then \
       && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${ARCH}.tar.gz" \
         | tar -xz -C "${TMP_DIR}" \
       && install -m 0755 "${TMP_DIR}/bin/glab" /usr/local/bin/glab \
+      && rm -rf "${TMP_DIR}"; \
+    fi
+
+# Optional interactive Zsh + Starship prompt + autosuggestions/syntax-highlighting for session terminals
+RUN if [ "${INSTALL_ZSH_STARSHIP}" = "1" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends \
+        zsh \
+        zsh-autosuggestions \
+        zsh-syntax-highlighting \
+      && rm -rf /var/lib/apt/lists/* \
+      && ARCH="$(dpkg --print-architecture)" \
+      && case "${ARCH}" in \
+           amd64) STARSHIP_ARCH="x86_64" ;; \
+           arm64) STARSHIP_ARCH="aarch64" ;; \
+           *) echo "Unsupported architecture for starship: ${ARCH}" >&2; exit 1 ;; \
+         esac \
+      && TMP_DIR="$(mktemp -d)" \
+      && curl -fsSL "https://github.com/starship/starship/releases/download/v${STARSHIP_VERSION}/starship-${STARSHIP_ARCH}-unknown-linux-musl.tar.gz" \
+        | tar -xz -C "${TMP_DIR}" \
+      && install -m 0755 "${TMP_DIR}/starship" /usr/local/bin/starship \
       && rm -rf "${TMP_DIR}"; \
     fi
 
