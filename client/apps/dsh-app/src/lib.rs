@@ -1203,7 +1203,27 @@ flowchart LR
           on_open_child: move |_| {},
         }
         MarkdownView {
-          content: "```rust\nfn main() {}\n```\n\n$$x^2$$\n\n```mermaid\nflowchart LR\n  A --> B\n```".to_string(),
+          content: "# Intro\n\n## Details\n\n![Badge](https://example.com/badge.png) [Guide](./docs/guide.md)\n\n```rust\nfn main() {}\n```\n\n$$x^2$$\n\n```mermaid\nflowchart LR\n  A --> B\n```".to_string(),
+          session_id: Some("sess-1".to_string()),
+          base_path: Some("README".to_string()),
+          on_navigate_relative: Some(EventHandler::new(|_: String| {})),
+        }
+        crate::views::file_preview::FilePreviewPane {
+          session_id: "sess-1".to_string(),
+          path: "README".to_string(),
+          show_mention_and_download: true,
+          on_navigate_file: Some(EventHandler::new(|_: String| {})),
+          initial_payload: Some(crate::views::file_preview::FilePreviewPayload::Text(
+            dsh_client_rs::WorkspaceFileText {
+              absolute_path: "/workspaces/demo/README".to_string(),
+              version: "v1".to_string(),
+              offset: 1,
+              lines: 6,
+              eof: true,
+              bytes: Some(128),
+              text: "# Demo\n\n## Install\n\nSee [Guide](docs/guide.md) and ![Logo](https://example.com/logo.png).\n".to_string(),
+            },
+          )),
         }
         crate::views::notifications::NotificationsTab {
           initial_data: Some(dsh_client_rs::NotificationsStateResponse {
@@ -1371,5 +1391,60 @@ flowchart LR
       modal_html.contains("flex-col-reverse"),
       "approval modal actions must stack cleanly on mobile"
     );
+  }
+
+  #[test]
+  fn ssr_renders_unified_file_preview_pane_with_markdown_toc_images_and_modes() {
+    use crate::i18n::Locale;
+    use crate::views::file_preview::{FilePreviewPane, FilePreviewPayload};
+
+    fn render_preview(loc: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |target: Locale| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            FilePreviewPane {
+              session_id: "sess-1".to_string(),
+              path: "repo/README".to_string(),
+              show_mention_and_download: true,
+              on_navigate_file: Some(EventHandler::new(|_: String| {})),
+              initial_payload: Some(FilePreviewPayload::Text(
+                dsh_client_rs::WorkspaceFileText {
+                  absolute_path: "/workspaces/repo/README".to_string(),
+                  version: "v1".to_string(),
+                  offset: 1,
+                  lines: 8,
+                  eof: true,
+                  bytes: Some(256),
+                  text: "# Overview\n\n## Setup\n\n![Banner](https://example.com/banner.png) ![BadSvg](bad.svg) [Next](./docs/next.md)\n\n```go\nfunc main() {}\n```\n".to_string(),
+                },
+              )),
+            }
+          }
+        },
+        loc,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_preview(Locale::ZhCn);
+    assert!(zh.contains("Markdown 预览"), "missing zh Markdown preview mode");
+    assert!(zh.contains("分屏"), "missing zh split mode");
+    assert!(zh.contains("高亮源码"), "missing zh source mode");
+    assert!(zh.contains("文档大纲"), "missing zh TOC panel");
+    assert!(zh.contains("md-h-overview"), "missing heading anchor id");
+    assert!(zh.contains("https://example.com/banner.png"), "missing safe external image");
+    assert!(!zh.contains("src=\"bad.svg\""), "unsafe svg must never emit img src");
+    assert!(zh.contains("repo/docs/next.md"), "missing resolved relative doc navigation target");
+
+    let en = render_preview(Locale::EnUs);
+    assert!(en.contains("Markdown Preview"), "missing en Markdown preview mode");
+    assert!(en.contains("Split"), "missing en split mode");
+    assert!(en.contains("Source"), "missing en source mode");
+    assert!(en.contains("Table of Contents"), "missing en TOC panel");
+    assert!(en.contains("TOC (2)"), "missing en TOC button count");
   }
 }
