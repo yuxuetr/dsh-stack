@@ -299,3 +299,23 @@ docker exec -it dsh-server glab auth login --hostname gitlab.internal.example
 
 > 启用后无需重启容器，也可直接在客户端「文件 → PR / MR → 宿主机与登录」面板中添加或移除私有 GitLab / GHES 域名（底层调用 `settings/mutate` 热更新 `forge-gitlab` / `forge-github` 配置）并实时探测 CLI 登录状态。
 
+---
+
+## 10. 远端交互终端 Zsh + Starship 持久化与配置同步
+
+镜像默认通过 `ARG INSTALL_ZSH_STARSHIP=1` 预装 `zsh`、`zsh-autosuggestions`、`zsh-syntax-highlighting` 与静态 `starship` 二进制，`docker-compose.yml` 与 `entrypoint.sh` 自动持久化 `ZDOTDIR=/var/lib/dsh/shell`、`STARSHIP_CONFIG=/var/lib/dsh/shell/starship.toml`、`COLORTERM=truecolor` 并将默认交互 Shell 切为 `zsh`（不覆盖已有用户配置，同时保留 `bash` 可选）。
+
+将你本机的 `~/.config/starship.toml`（以及可选的 Linux 兼容 `.zshrc.local` 片段）一键同步到远端持久目录（免重启容器、且个人 dotfiles 不入 Git）：
+
+```bash
+# 预览同步路径（不传输）
+DSH_REMOTE_HOST=<your-ssh-host> bash dsh-stack/server/scripts/sync-shell-config.sh --dry-run
+
+# 同步本机 ~/.config/starship.toml 到远端 /data/dsh-server/data/shell/starship.toml（权限 0600）
+DSH_REMOTE_HOST=<your-ssh-host> bash dsh-stack/server/scripts/sync-shell-config.sh
+
+# 如需附带 Linux 兼容别名/环境变量片段：
+DSH_REMOTE_HOST=<your-ssh-host> bash dsh-stack/server/scripts/sync-shell-config.sh \
+  --starship ~/.config/starship.toml \
+  --zshrc-local ~/path/to/zshrc.linux
+```

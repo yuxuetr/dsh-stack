@@ -49,8 +49,8 @@ flowchart LR
 
 | 目标端 | 产物 / 入口 | 核心能力 |
 | :--- | :--- | :--- |
-| **无前端服务端** | `server/Dockerfile` + `docker-compose.yml` | 剥离 60+ 浏览器 UI 插件的纯 Host 运行时、Linux `bubblewrap` + `Landlock` 沙箱、Rust/TS/Python 工具链 + Host LSP（`DSH_ENABLE_LSP=1`）、按需 Playwright 无头浏览器（`DSH_ENABLE_BROWSER=1`）、按需 Forge PR/MR 纯 Host 栈（`DSH_ENABLE_FORGE=1`，内置 `gh` + `glab` + 企业自签 CA 合并）、只读 `/api/git/*`、按需飞书/Telegram IM 遥控、在线 SQLite 备份与版本回滚 |
-| **macOS 桌面端** | `DSH Desktop.app` 与 `.dmg` | 透明一体化标题栏、双语 AppKit 原生菜单栏与系统托盘、关窗驻留托盘、Dock 角标与弹跳提醒、可选 macOS Keychain（`dev.dshstack.desktop`）、可拖拽三栏工作台、`⌘K` 全局命令面板 |
+| **无前端服务端** | `server/Dockerfile` + `docker-compose.yml` | 剥离 60+ 浏览器 UI 插件的纯 Host 运行时、Linux `bubblewrap` + `Landlock` 沙箱、Rust/TS/Python 工具链 + Host LSP（`DSH_ENABLE_LSP=1`）、持久化 Zsh + Starship（`INSTALL_ZSH_STARSHIP=1`、`sync-shell-config.sh`）、按需 Playwright 无头浏览器（`DSH_ENABLE_BROWSER=1`）、按需 Forge PR/MR 纯 Host 栈（`DSH_ENABLE_FORGE=1`，内置 `gh` + `glab` + 企业自签 CA 合并）、只读 `/api/git/*`、按需飞书/Telegram IM 遥控、在线 SQLite 备份与版本回滚 |
+| **macOS 桌面端** | `DSH Desktop.app` 与 `.dmg` | 透明一体化标题栏、双语 AppKit 原生菜单栏与系统托盘、关窗驻留托盘、Dock 角标与弹跳提醒、可选 macOS Keychain（`dev.dshstack.desktop`）、可拖拽三栏工作台、`⌘K` 全局命令面板、内嵌本机 PTY（直跑本地 `zsh`/Starship）、一键读取 iTerm2 / 系统 Terminal 配色与字体并支持外跳直连 |
 | **Web (WASM) PWA** | 由 `dsh-server` 同源托管 | 设备绑定 `HttpOnly; SameSite=Strict; Secure` 会话 Cookie、可安装全屏 PWA（`manifest.webmanifest` + `sw.js`）、零 `eval` `web-sys` `PushManager` 标准后台 Web Push |
 | **iOS** | Simulator（`run-ios-sim.sh`）与真机（`run-ios-device.sh`） | 适配新版 iOS SDK 的 `DshSceneDelegate` 桥接、`< 768px` 安全区底部导航栏、切回前台快连、`xcrun devicectl` 真机签名安装 |
 | **Android** | Arm64 Release APK（`build-android.sh`） | 纯命令行工具链（`cmdline-tools` + NDK 27 + Temurin JDK 17，免装 Android Studio）、统一包名 `dev.dshstack.desktop`、支持 `--install` 直接 `adb` 装机 |
@@ -65,7 +65,7 @@ flowchart LR
   - 多文件拖拽与剪贴板截图上传（单文件 20 MiB）、待发送消息队列（编辑/立即插队/取消）、`/` 斜杠指令与 `@` 文件/会话内联补全、用户消息凭证密文遮挡、统一 Diff 与交付物卡片、Plan Mode 与 Goal 状态栏、Subagent 子代理树、Agent Teams 任务看板与 Workflow 折叠卡片。
   - 纯 Rust 零 `eval` / 零 `innerHTML` 的统一文件富预览与 GFM Markdown 渲染引擎（`FilePreviewPane`）：支持 TOC 文档大纲、预览/分屏/源码三态切换、安全 HTTPS 与工作区相对路径图片预览、相对 `.md` 文档跳转、16 语言词法高亮、LaTeX → MathML 数学公式、Mermaid 结构化图表、CSV/TSV 表格、JSON 折叠树与 10 MiB 只读 PDF 内嵌预览。
   - 工作区三标签代码中心（**文件 | Git | PR / MR**）：纯 Rust 拓扑泳道算法与原生 `<svg>` 多分支提交图、工作区未提交变更、Unified / Split 双栏 Diff，以及按需挂载的上游 Forge PR / MR 审查中心（支持 GitHub、GHES、GitLab.com 与企业私有 HTTPS 自托管 GitLab，宿主机列表免重启热更新、企业 CA 证书信任、行级评审讨论与「引用到会话」）。
-  - 交互式 ANSI/VT100 24 位真彩色虚拟终端（`terminal/attach`）、后台任务实时流（`job/follow`）、自动化定时任务中心（`schedule/*`）以及扩展中心（Bundle、单插件、市场检索、Skills 与 MCP 监控）。
+  - 交互式 ANSI/VT100 24 位真彩色虚拟终端（`terminal/attach`）+ Desktop 内嵌本机 PTY（完整继承本地 `zsh` / Starship）、9 套内置终端配色 + Nerd Font 字体栈 + macOS 一键读取 iTerm2 / 系统 Terminal 配色字体与 `.itermcolors` XML 导入、双宽/组合字符对齐与 `CSI 6n`/`OSC 10/11` 自动应答、一键在 iTerm2 / Terminal 打开远端或本机目录、后台任务实时流（`job/follow`）、自动化定时任务中心（`schedule/*`）以及扩展中心（Bundle、单插件、市场检索、Skills 与 MCP 监控）。
 - **生产级自托管安全与运维**：
   - 容器仅映射宿主机回环 `127.0.0.1:23080->3080`，配合 Host/Origin 信任栅栏（`DSH_TRUSTED_HOSTS`），不暴露明文公网端口。
   - 多设备独立可吊销令牌（`auth-tokens.json` 仅存 SHA-256 摘要，绝不落盘明文），吊销单设备即刻同时失效其 Bearer 与 Web Cookie（免重启），附带脱敏 JSONL 认证审计日志（`auth-audit.jsonl`）。
@@ -106,7 +106,7 @@ dsh-stack/
 │   │       ├── api-server-runtime/ # 同源 PWA 托管、/api/git/*、/api/workspace.clone、/api/ops/status
 │   │       ├── static-token-auth/  # 多设备 SHA-256 鉴权 + HttpOnly Cookie + 审计日志
 │   │       └── notification-relay/ # 多通道 Webhook + 纯 Node RFC 8291 Web Push
-│   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh
+│   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh, sync-shell-config.sh
 │   └── tests/                      # 服务端单元测试（node --test）
 └── client/                         # Rust Workspace（Edition 2024，MSRV 1.88）
     ├── crates/dsh-client-rs/       # Native + WASM 通用 Typert HTTP & WS Mux 协议库

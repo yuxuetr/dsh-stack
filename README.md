@@ -49,8 +49,8 @@ flowchart LR
 
 | Target | Entry / Artifact | Key Capabilities |
 | :--- | :--- | :--- |
-| **Headless Server** | `server/Dockerfile` + `docker-compose.yml` | Clientless DSH Cordis Host (strips 60+ browser UI plugins), Linux `bubblewrap` + `Landlock` sandbox, Rust/TS/Python toolchains + Host LSP (`DSH_ENABLE_LSP=1`), opt-in Playwright Chromium (`DSH_ENABLE_BROWSER=1`), opt-in Forge PR/MR Host (`DSH_ENABLE_FORGE=1`, `gh` + `glab` + enterprise CA bundle), read-only `/api/git/*`, opt-in Feishu/Telegram IM overlay, online SQLite backup & rollback |
-| **macOS Desktop** | `DSH Desktop.app` & `.dmg` | Native fullsize unified titlebar, bilingual AppKit menu bar & tray icon, minimize-to-tray, Dock badge/bounce, optional macOS Keychain (`dev.dshstack.desktop`), resizable 3-pane workbench, `⌘K` command palette |
+| **Headless Server** | `server/Dockerfile` + `docker-compose.yml` | Clientless DSH Cordis Host (strips 60+ browser UI plugins), Linux `bubblewrap` + `Landlock` sandbox, Rust/TS/Python toolchains + Host LSP (`DSH_ENABLE_LSP=1`), persistent Zsh + Starship (`INSTALL_ZSH_STARSHIP=1`, `sync-shell-config.sh`), opt-in Playwright Chromium (`DSH_ENABLE_BROWSER=1`), opt-in Forge PR/MR Host (`DSH_ENABLE_FORGE=1`, `gh` + `glab` + enterprise CA bundle), read-only `/api/git/*`, opt-in Feishu/Telegram IM overlay, online SQLite backup & rollback |
+| **macOS Desktop** | `DSH Desktop.app` & `.dmg` | Native fullsize unified titlebar, bilingual AppKit menu bar & tray icon, minimize-to-tray, Dock badge/bounce, optional macOS Keychain (`dev.dshstack.desktop`), resizable 3-pane workbench, `⌘K` command palette, embedded local PTY (`zsh`/Starship), iTerm2 & macOS Terminal.app theme/font importer + one-click external launch |
 | **Web (WASM) PWA** | Same-origin hosted by `dsh-server` | `HttpOnly; SameSite=Strict; Secure` device-bound session cookies, installable standalone PWA (`manifest.webmanifest` + `sw.js`), zero-`eval` `web-sys` `PushManager` Web Push notifications |
 | **iOS** | Simulator (`run-ios-sim.sh`) & Physical (`run-ios-device.sh`) | Custom `DshSceneDelegate` bridge for modern iOS SDKs, safe-area `< 768px` bottom tab bar, foreground-resume fast reconnect, `xcrun devicectl` physical-device deployment |
 | **Android** | Arm64 Release APK (`build-android.sh`) | Pure CLI toolchain (`cmdline-tools` + NDK 27 + Temurin JDK 17, no Android Studio required), unified bundle ID `dev.dshstack.desktop`, `adb install -r` support |
@@ -65,7 +65,7 @@ flowchart LR
   - Multi-file & clipboard screenshot drag/drop upload (up to 20 MiB/file), pending message queue (edit/steer/cancel), `/` slash & `@` file/session inline completion, secret redaction in user bubbles, unified diffs & deliverables cards, Plan Mode & Goal bar, Subagent tree, Agent Teams board, and Workflow cards.
   - Pure-Rust zero-`eval` GFM Markdown & unified file preview (`FilePreviewPane`): TOC outline, Preview/Split/Source modes, safe HTTPS & workspace-relative image rendering, relative `.md` navigation, lexical syntax highlighting (16 languages), LaTeX-to-MathML math, structured Mermaid diagrams, CSV/TSV tables, collapsible JSON trees, and 10 MiB inline PDF preview.
   - Integrated Workspace Code Hub (**Files | Git | PR / MR**): pure-Rust topological lane algorithm with native inline `<svg>` multi-branch commit graphs, Unified/Split diffs, working-tree inspection, and opt-in upstream Forge PR/MR review for GitHub, GitHub Enterprise, GitLab.com, and self-managed HTTPS GitLab (live host editing + custom CA trust + inline review threads + "Cite to Chat").
-  - Interactive ANSI/VT100 24-bit color virtual terminal (`terminal/attach`) + background job live streaming (`job/follow`) + Schedule automation center (`schedule/*`) + Extensions hub (bundles, plugins, market, skills, MCP).
+  - Interactive ANSI/VT100 24-bit TrueColor virtual terminal (`terminal/attach`) + native Desktop local PTY (`openpty` inheriting local `zsh` & Starship), 9 built-in color palettes + Nerd Font stack + one-click macOS iTerm2 / Terminal.app profile sync & `.itermcolors` import, Unicode wide-char/combining alignment + `CSI 6n`/`OSC 10/11` replies, one-click handoff to iTerm2 / Terminal.app, background job live streaming (`job/follow`), Schedule automation center (`schedule/*`), and Extensions hub (bundles, plugins, market, skills, MCP).
 - **Hardened Self-Hosting & Security**:
   - Container binds strictly to loopback (`127.0.0.1:23080->3080`) behind a Host/Origin trust fence (`DSH_TRUSTED_HOSTS`).
   - Per-device revocable tokens stored as SHA-256 digests only (`auth-tokens.json`), immediate single-device revocation (both Bearer and Web Cookie, zero restart), and redacted JSONL auth audit logs (`auth-audit.jsonl`).
@@ -106,7 +106,7 @@ dsh-stack/
 │   │       ├── api-server-runtime/ # Same-origin PWA hosting, /api/git/*, /api/workspace.clone, /api/ops/status
 │   │       ├── static-token-auth/  # Multi-device SHA-256 auth + HttpOnly Cookie + audit log
 │   │       └── notification-relay/ # Multi-channel Webhooks + pure-Node RFC 8291 Web Push
-│   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh
+│   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh, sync-shell-config.sh
 │   └── tests/                      # Node built-in test suite (node --test)
 └── client/                         # Rust Workspace (Edition 2024, MSRV 1.88)
     ├── crates/dsh-client-rs/       # Native + WASM Typert HTTP & WS Mux protocol library

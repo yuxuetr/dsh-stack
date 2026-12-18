@@ -186,3 +186,4 @@ dsh-tui
 - **渲染与长会话性能**：纯 Rust 零 `eval` / 零 `innerHTML` 的 GFM Markdown、语法高亮、LaTeX → MathML 数学公式、Mermaid 结构化图表与源码切换、一键复制原始 Markdown、图片全屏灯箱放大及超长会话分段窗口渲染（默认 80 条按需展开 + 大纲跳转自动扩窗）。
 - **只读运维与工作站能力面板**：「服务器」页连接后自动展示 `GET /api/ops/status` 磁盘使用率、最近备份 SHA-256 状态、脱敏设备 Token 列表、近期认证审计摘要与云端工作站能力徽章（Rust/TS/Python LSP、Chromium、IM、工具链；所有凭证写操作严格保持 SSH-only）。
 - **移动端小屏深度适配（`< 768px`）**：提供 5 项固定底部安全区 Tab 导航栏（≥52px 触控高度、待审批数字角标、服务器连接状态点）、44px 触控友好的审批/提问底部操作按钮组、表格/代码块/Mermaid/Diff 横向滚动隔离、紧凑输入区与 `touch-action: manipulation` 零双击延迟；浏览器/PWA 端内置零 `eval` `PushManager` Web Push 订阅与 Service Worker 通知点击唤醒。
+- **终端增强（主题 / Nerd Font / 本机 PTY / 外部原生终端）**：「终端与任务」页内置 9 套终端配色预设、Nerd Font 字体栈与字号/行高调节（持久化至 `hosts.json`），`VtScreen` 支持双宽 CJK/Emoji 与组合字符对齐、ITU 冒号 TrueColor 及 `CSI 6n`/`OSC 10/11` 自动应答；macOS Desktop 支持一键扫描导入本机 **iTerm2** 与 **系统 Terminal.app** 配色/字体、应用内直开「本机终端 (Local)」完整继承本机 `zsh`/Starship，以及一键在 **iTerm2 / Terminal.app** 打开本地目录或 `ssh -t` 直连当前远端会话容器目录（Web 端同样支持粘贴导入 `.itermcolors` XML）。
