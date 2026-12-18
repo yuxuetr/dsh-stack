@@ -15,6 +15,12 @@ pub enum SyntaxLang {
   Rust,
   JsTs,
   Python,
+  Go,
+  Cpp,
+  Java,
+  Html,
+  Css,
+  Markdown,
   Json,
   Yaml,
   Toml,
@@ -33,6 +39,12 @@ impl SyntaxLang {
         Self::JsTs
       }
       "py" | "python" | "pyi" => Self::Python,
+      "go" | "golang" => Self::Go,
+      "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "c++" => Self::Cpp,
+      "java" | "kt" | "kts" | "kotlin" => Self::Java,
+      "html" | "htm" | "xml" | "svg" => Self::Html,
+      "css" | "scss" | "less" => Self::Css,
+      "md" | "markdown" | "mdx" | "mkd" => Self::Markdown,
       "json" | "jsonc" | "webmanifest" => Self::Json,
       "yml" | "yaml" => Self::Yaml,
       "toml" => Self::Toml,
@@ -45,6 +57,9 @@ impl SyntaxLang {
 
   /// Infer a syntax language from a workspace file path.
   pub fn from_path(path: &str) -> Self {
+    if is_markdown_path(path) {
+      return Self::Markdown;
+    }
     let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let lower_name = file_name.to_ascii_lowercase();
     if lower_name == "dockerfile" || lower_name == "makefile" || lower_name.ends_with(".env") {
@@ -61,6 +76,12 @@ impl SyntaxLang {
       Self::Rust => "rust",
       Self::JsTs => "ts/js",
       Self::Python => "python",
+      Self::Go => "go",
+      Self::Cpp => "c/c++",
+      Self::Java => "java",
+      Self::Html => "html/xml",
+      Self::Css => "css",
+      Self::Markdown => "markdown",
       Self::Json => "json",
       Self::Yaml => "yaml",
       Self::Toml => "toml",
@@ -155,9 +176,15 @@ pub fn highlight_code(lang: SyntaxLang, code: &str) -> Vec<Vec<HighlightSpan>> {
       SyntaxLang::Toml => highlight_toml_line(line),
       SyntaxLang::Bash => highlight_bash_line(line),
       SyntaxLang::Sql => highlight_sql_line(line, &mut in_block_comment),
-      SyntaxLang::Rust | SyntaxLang::JsTs | SyntaxLang::Python => {
-        highlight_c_like_line(lang, line, &mut in_block_comment)
-      }
+      SyntaxLang::Html => highlight_html_line(line, &mut in_block_comment),
+      SyntaxLang::Css => highlight_css_line(line, &mut in_block_comment),
+      SyntaxLang::Markdown => highlight_markdown_line(line),
+      SyntaxLang::Rust
+      | SyntaxLang::JsTs
+      | SyntaxLang::Python
+      | SyntaxLang::Go
+      | SyntaxLang::Cpp
+      | SyntaxLang::Java => highlight_c_like_line(lang, line, &mut in_block_comment),
       SyntaxLang::Plain => vec![HighlightSpan {
         kind: TokenKind::Plain,
         text: line.to_string(),
@@ -566,10 +593,40 @@ fn highlight_c_like_line(
     "yield", "async", "await", "and", "or", "not", "is", "None", "True", "False", "global",
     "nonlocal", "assert", "del",
   ];
+  const GO_KEYWORDS: &[&str] = &[
+    "package", "import", "func", "type", "struct", "interface", "map", "chan", "go", "defer",
+    "select", "case", "default", "switch", "if", "else", "for", "range", "return", "break",
+    "continue", "var", "const", "nil", "true", "false", "iota", "fallthrough", "goto", "make",
+    "new", "len", "cap", "append", "error",
+  ];
+  const CPP_KEYWORDS: &[&str] = &[
+    "int", "void", "char", "bool", "float", "double", "long", "short", "unsigned", "signed",
+    "auto", "const", "constexpr", "static", "extern", "struct", "class", "enum", "union",
+    "namespace", "using", "template", "typename", "public", "private", "protected", "virtual",
+    "override", "final", "return", "if", "else", "for", "while", "do", "switch", "case",
+    "default", "break", "continue", "new", "delete", "nullptr", "NULL", "true", "false",
+    "sizeof", "typedef", "inline", "noexcept", "try", "catch", "throw", "this",
+  ];
+  const JAVA_KEYWORDS: &[&str] = &[
+    "package", "import", "public", "private", "protected", "class", "interface", "enum", "record",
+    "extends", "implements", "static", "final", "abstract", "synchronized", "volatile",
+    "transient", "void", "boolean", "int", "long", "double", "float", "char", "byte", "short",
+    "var", "val", "fun", "object", "data", "sealed", "return", "if", "else", "for", "while",
+    "do", "switch", "case", "default", "break", "continue", "try", "catch", "finally", "throw",
+    "throws", "new", "this", "super", "null", "true", "false", "instanceof",
+  ];
 
   let mut out = Vec::new();
   let bytes = line.as_bytes();
   let mut i = 0;
+
+  // C/C++ preprocessor directives (`#include`, `#define`, `#pragma`, ...)
+  if lang == SyntaxLang::Cpp && !*in_block_comment && line.trim_start().starts_with('#') {
+    return vec![HighlightSpan {
+      kind: TokenKind::Attribute,
+      text: line.to_string(),
+    }];
+  }
 
   while i < bytes.len() {
     if *in_block_comment && lang != SyntaxLang::Python {
@@ -611,7 +668,7 @@ fn highlight_c_like_line(
       push_span(&mut out, TokenKind::Attribute, &line[i..]);
       break;
     }
-    if matches!(lang, SyntaxLang::Python | SyntaxLang::JsTs) && b == b'@' {
+    if matches!(lang, SyntaxLang::Python | SyntaxLang::JsTs | SyntaxLang::Java) && b == b'@' {
       let start = i;
       i += 1;
       while i < bytes.len()
@@ -625,7 +682,7 @@ fn highlight_c_like_line(
 
     // Strings (`"`, `'`, `` ` ``). For Rust skip single-quote lifetimes like `'a`.
     if b == b'"'
-      || (b == b'`' && lang == SyntaxLang::JsTs)
+      || (b == b'`' && matches!(lang, SyntaxLang::JsTs | SyntaxLang::Go))
       || (b == b'\'' && lang != SyntaxLang::Rust)
     {
       let q = b;
@@ -666,6 +723,9 @@ fn highlight_c_like_line(
         SyntaxLang::Rust => RUST_KEYWORDS.contains(&word),
         SyntaxLang::JsTs => JS_KEYWORDS.contains(&word),
         SyntaxLang::Python => PY_KEYWORDS.contains(&word),
+        SyntaxLang::Go => GO_KEYWORDS.contains(&word),
+        SyntaxLang::Cpp => CPP_KEYWORDS.contains(&word),
+        SyntaxLang::Java => JAVA_KEYWORDS.contains(&word),
         _ => false,
       };
       let kind = if is_kw {
@@ -681,6 +741,243 @@ fn highlight_c_like_line(
       continue;
     }
 
+    let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+    push_span(&mut out, TokenKind::Plain, &line[i..i + ch_len]);
+    i += ch_len;
+  }
+  out
+}
+
+fn highlight_html_line(line: &str, in_comment: &mut bool) -> Vec<HighlightSpan> {
+  let mut out = Vec::new();
+  let bytes = line.as_bytes();
+  let mut i = 0;
+
+  while i < bytes.len() {
+    if *in_comment {
+      if let Some(end_rel) = line[i..].find("-->") {
+        let end = i + end_rel + 3;
+        push_span(&mut out, TokenKind::Comment, &line[i..end]);
+        *in_comment = false;
+        i = end;
+        continue;
+      }
+      push_span(&mut out, TokenKind::Comment, &line[i..]);
+      break;
+    }
+    if line[i..].starts_with("<!--") {
+      *in_comment = true;
+      push_span(&mut out, TokenKind::Comment, "<!--");
+      i += 4;
+      continue;
+    }
+    if bytes[i] == b'<' {
+      let start = i;
+      i += 1;
+      if i < bytes.len() && matches!(bytes[i], b'/' | b'!' | b'?') {
+        i += 1;
+      }
+      while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+      {
+        i += 1;
+      }
+      push_span(&mut out, TokenKind::Keyword, &line[start..i]);
+      // Highlight attributes until closing `>`
+      while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'>' {
+          push_span(&mut out, TokenKind::Keyword, ">");
+          i += 1;
+          break;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+          push_span(&mut out, TokenKind::Keyword, "/>");
+          i += 2;
+          break;
+        }
+        if b == b'"' || b == b'\'' {
+          let q = b;
+          let s = i;
+          i += 1;
+          while i < bytes.len() && bytes[i] != q {
+            i += 1;
+          }
+          if i < bytes.len() {
+            i += 1;
+          }
+          push_span(&mut out, TokenKind::String, &line[s..i]);
+          continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'@' || b == b':' {
+          let s = i;
+          while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'@' | b'.'))
+          {
+            i += 1;
+          }
+          push_span(&mut out, TokenKind::Attribute, &line[s..i]);
+          continue;
+        }
+        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+        push_span(&mut out, TokenKind::Plain, &line[i..i + ch_len]);
+        i += ch_len;
+      }
+      continue;
+    }
+    let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+    push_span(&mut out, TokenKind::Plain, &line[i..i + ch_len]);
+    i += ch_len;
+  }
+  out
+}
+
+fn highlight_css_line(line: &str, in_block_comment: &mut bool) -> Vec<HighlightSpan> {
+  let mut out = Vec::new();
+  let bytes = line.as_bytes();
+  let mut i = 0;
+
+  while i < bytes.len() {
+    if *in_block_comment {
+      if let Some(end_rel) = line[i..].find("*/") {
+        let end = i + end_rel + 2;
+        push_span(&mut out, TokenKind::Comment, &line[i..end]);
+        *in_block_comment = false;
+        i = end;
+        continue;
+      }
+      push_span(&mut out, TokenKind::Comment, &line[i..]);
+      break;
+    }
+    let b = bytes[i];
+    if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+      *in_block_comment = true;
+      push_span(&mut out, TokenKind::Comment, "/*");
+      i += 2;
+      continue;
+    }
+    if b == b'@' {
+      let s = i;
+      i += 1;
+      while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+      }
+      push_span(&mut out, TokenKind::Attribute, &line[s..i]);
+      continue;
+    }
+    if b == b'"' || b == b'\'' {
+      let q = b;
+      let s = i;
+      i += 1;
+      while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+          i += 2;
+        } else if bytes[i] == q {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      push_span(&mut out, TokenKind::String, &line[s..i]);
+      continue;
+    }
+    if b == b'#' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() {
+      let s = i;
+      i += 1;
+      while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+        i += 1;
+      }
+      push_span(&mut out, TokenKind::Number, &line[s..i]);
+      continue;
+    }
+    if b.is_ascii_digit() {
+      let s = i;
+      while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'%'))
+      {
+        i += 1;
+      }
+      push_span(&mut out, TokenKind::Number, &line[s..i]);
+      continue;
+    }
+    if b.is_ascii_alphabetic() || b == b'-' || b == b'_' {
+      let s = i;
+      while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
+        i += 1;
+      }
+      let word = &line[s..i];
+      let mut j = i;
+      while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+      }
+      let kind = if word.starts_with("--") {
+        TokenKind::Variable
+      } else if j < bytes.len() && bytes[j] == b':' && (j + 1 >= bytes.len() || bytes[j + 1] != b':') {
+        TokenKind::Key
+      } else {
+        TokenKind::Plain
+      };
+      push_span(&mut out, kind, word);
+      continue;
+    }
+    let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+    push_span(&mut out, TokenKind::Plain, &line[i..i + ch_len]);
+    i += ch_len;
+  }
+  out
+}
+
+fn highlight_markdown_line(line: &str) -> Vec<HighlightSpan> {
+  let trimmed = line.trim_start();
+  if trimmed.starts_with('#') {
+    return vec![HighlightSpan {
+      kind: TokenKind::Keyword,
+      text: line.to_string(),
+    }];
+  }
+  if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+    return vec![HighlightSpan {
+      kind: TokenKind::Attribute,
+      text: line.to_string(),
+    }];
+  }
+  if trimmed.starts_with('>') {
+    return vec![HighlightSpan {
+      kind: TokenKind::Comment,
+      text: line.to_string(),
+    }];
+  }
+
+  let mut out = Vec::new();
+  let bytes = line.as_bytes();
+  let mut i = 0;
+
+  while i < bytes.len() {
+    if bytes[i] == b'`' {
+      let s = i;
+      i += 1;
+      while i < bytes.len() && bytes[i] != b'`' {
+        i += 1;
+      }
+      if i < bytes.len() {
+        i += 1;
+      }
+      push_span(&mut out, TokenKind::String, &line[s..i]);
+      continue;
+    }
+    if bytes[i] == b'['
+      && let Some(close_rel) = line[i + 1..].find("](")
+    {
+      let close_bracket = i + 1 + close_rel;
+      if let Some(paren_rel) = line[close_bracket + 2..].find(')') {
+        let end = close_bracket + 2 + paren_rel + 1;
+        push_span(&mut out, TokenKind::TypeName, &line[i..=close_bracket]);
+        push_span(&mut out, TokenKind::Key, &line[close_bracket + 1..end]);
+        i = end;
+        continue;
+      }
+    }
     let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
     push_span(&mut out, TokenKind::Plain, &line[i..i + ch_len]);
     i += ch_len;
@@ -950,5 +1247,44 @@ mod tests {
     assert!(encode_pdf_data_uri(b"not a pdf").is_err());
     assert!(encode_pdf_data_uri(&[]).is_err());
     assert!(encode_pdf_data_uri(&vec![0u8; MAX_PDF_PREVIEW_BYTES + 1]).is_err());
+  }
+
+  #[test]
+  fn highlights_go_cpp_java_html_css_and_markdown() {
+    assert_eq!(SyntaxLang::from_path("main.go"), SyntaxLang::Go);
+    assert_eq!(SyntaxLang::from_path("engine.cpp"), SyntaxLang::Cpp);
+    assert_eq!(SyntaxLang::from_path("App.java"), SyntaxLang::Java);
+    assert_eq!(SyntaxLang::from_path("index.html"), SyntaxLang::Html);
+    assert_eq!(SyntaxLang::from_path("styles.css"), SyntaxLang::Css);
+    assert_eq!(SyntaxLang::from_path("README"), SyntaxLang::Markdown);
+
+    let go = highlight_code(SyntaxLang::Go, "func main() { defer close(ch) }");
+    assert!(go[0].iter().any(|s| s.kind == TokenKind::Keyword && s.text == "func"));
+    assert!(go[0].iter().any(|s| s.kind == TokenKind::Keyword && s.text == "defer"));
+
+    let cpp = highlight_code(SyntaxLang::Cpp, "#include <vector>\nconstexpr int n = 42;");
+    assert_eq!(cpp[0][0].kind, TokenKind::Attribute);
+    assert!(cpp[1].iter().any(|s| s.kind == TokenKind::Keyword && s.text == "constexpr"));
+
+    let java = highlight_code(SyntaxLang::Java, "@Override\npublic class Service {}");
+    assert_eq!(java[0][0].kind, TokenKind::Attribute);
+    assert!(java[1].iter().any(|s| s.kind == TokenKind::Keyword && s.text == "class"));
+
+    let html = highlight_code(SyntaxLang::Html, "<div class=\"card\"><!-- ok --></div>");
+    assert!(html[0].iter().any(|s| s.kind == TokenKind::Keyword && s.text == "<div"));
+    assert!(html[0].iter().any(|s| s.kind == TokenKind::Attribute && s.text == "class"));
+    assert!(html[0].iter().any(|s| s.kind == TokenKind::String && s.text == "\"card\""));
+    assert!(html[0].iter().any(|s| s.kind == TokenKind::Comment));
+
+    let css = highlight_code(SyntaxLang::Css, "@media screen { color: #ff00aa; --gap: 8px; }");
+    assert!(css[0].iter().any(|s| s.kind == TokenKind::Attribute && s.text == "@media"));
+    assert!(css[0].iter().any(|s| s.kind == TokenKind::Key && s.text == "color"));
+    assert!(css[0].iter().any(|s| s.kind == TokenKind::Number && s.text == "#ff00aa"));
+    assert!(css[0].iter().any(|s| s.kind == TokenKind::Variable && s.text == "--gap"));
+
+    let md = highlight_code(SyntaxLang::Markdown, "## Title\nSee `code` and [Doc](docs/a.md)");
+    assert_eq!(md[0][0].kind, TokenKind::Keyword);
+    assert!(md[1].iter().any(|s| s.kind == TokenKind::String && s.text == "`code`"));
+    assert!(md[1].iter().any(|s| s.kind == TokenKind::Key && s.text == "(docs/a.md)"));
   }
 }

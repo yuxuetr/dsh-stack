@@ -20,7 +20,9 @@ use dsh_client_rs::{
 use crate::clipboard;
 use crate::download;
 use crate::i18n::{CopyKey, Locale};
-use crate::markdown::{HighlightedCodeView, MarkdownView};
+use crate::markdown::{
+  HighlightedCodeView, MarkdownView, extract_markdown_toc, parse_markdown,
+};
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::syntax::{
   MAX_PDF_PREVIEW_BYTES, SyntaxLang, delimited_table_kind, encode_pdf_data_uri_for, is_json_path,
@@ -224,6 +226,7 @@ pub fn FilePreviewPane(
   let mut reload_tick = use_signal(|| 0u64);
   let mut watch_seq = use_signal(|| 0u64);
   let mut text_mode = use_signal(|| TextPreviewMode::Structured);
+  let mut show_toc = use_signal(|| true);
   let mut lightbox_open = use_signal(|| false);
 
   let sid_load = session_id.clone();
@@ -759,7 +762,12 @@ pub fn FilePreviewPane(
               } else {
                 syntax_lang.label()
               };
-              let _ = &on_navigate_file;
+              let md_toc = if is_markdown {
+                extract_markdown_toc(&parse_markdown(&file.text))
+              } else {
+                Vec::new()
+              };
+              let has_toc = md_toc.len() >= 2;
 
               rsx! {
                 div { class: "space-y-2.5",
@@ -800,6 +808,19 @@ pub fn FilePreviewPane(
                           class: "whitespace-nowrap shrink-0",
                           onclick: move |_| text_mode.set(TextPreviewMode::Source),
                           {locale.pick("高亮源码", "Source")}
+                        }
+                      }
+                      if has_toc && active_mode != TextPreviewMode::Source {
+                        Button {
+                          variant: if show_toc() { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          onclick: move |_| show_toc.set(!show_toc()),
+                          if is_en {
+                            "TOC ({md_toc.len()})"
+                          } else {
+                            "目录 ({md_toc.len()})"
+                          }
                         }
                       }
                       if !file.eof {
@@ -843,6 +864,38 @@ pub fn FilePreviewPane(
                     }
                   }
 
+                  if has_toc && show_toc() && active_mode != TextPreviewMode::Source {
+                    div { class: "rounded-md border border-border bg-card/80 px-3 py-2",
+                      div { class: "mb-1.5 text-[11px] font-semibold text-muted-foreground",
+                        {locale.pick("文档大纲", "Table of Contents")}
+                      }
+                      div { class: "flex flex-wrap gap-x-3 gap-y-1 text-xs",
+                        for item in md_toc.iter() {
+                          {
+                            let level_cls = match item.level {
+                              1 => "font-semibold text-foreground hover:text-primary",
+                              2 => "text-foreground/90 hover:text-primary",
+                              _ => "text-muted-foreground hover:text-primary text-[11px]",
+                            };
+                            let prefix = match item.level {
+                              1 => "",
+                              2 => "• ",
+                              _ => "◦ ",
+                            };
+                            rsx! {
+                              a {
+                                key: "{item.id}",
+                                href: "#{item.id}",
+                                class: "truncate max-w-[260px] transition-colors {level_cls}",
+                                "{prefix}{item.text}"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+
                   match active_mode {
                     TextPreviewMode::Structured => {
                       if let Some((delim, lbl)) = csv_meta {
@@ -858,7 +911,12 @@ pub fn FilePreviewPane(
                       } else {
                         rsx! {
                           div { class: "rounded-md border border-border bg-background p-4",
-                            MarkdownView { content: file.text.clone() }
+                            MarkdownView {
+                              content: file.text.clone(),
+                              session_id: Some(session_id.clone()),
+                              base_path: Some(path.clone()),
+                              on_navigate_relative: on_navigate_file,
+                            }
                           }
                         }
                       }
@@ -873,7 +931,12 @@ pub fn FilePreviewPane(
                           }
                         }
                         div { class: "min-w-0 rounded-md border border-border bg-background p-4",
-                          MarkdownView { content: file.text.clone() }
+                          MarkdownView {
+                            content: file.text.clone(),
+                            session_id: Some(session_id.clone()),
+                            base_path: Some(path.clone()),
+                            on_navigate_relative: on_navigate_file,
+                          }
                         }
                       }
                     },

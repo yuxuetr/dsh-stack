@@ -3,11 +3,19 @@
 //! Renders native Dioxus elements with zero `dangerous_inner_html` so strict CSP and
 //! XSS invariants hold across Desktop, Mobile, and Web targets.
 
+use std::collections::HashMap;
+
 use dioxus::prelude::*;
+use dsh_client_rs::{WorkspaceByteRange, WorkspaceByteReadOptions};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::clipboard;
+use crate::i18n::Locale;
+use crate::state::AppState;
 use crate::syntax::{SyntaxLang, TokenKind, highlight_code};
+use crate::views::file_preview::{
+  MAX_IMAGE_PREVIEW_BYTES, encode_image_data_uri_for, image_mime_for_path,
+};
 
 /// Allowed link URL check rejecting `javascript:`, `data:`, `vbscript:`, etc.
 pub fn is_safe_url(raw: &str) -> bool {
@@ -22,6 +30,102 @@ pub fn is_safe_url(raw: &str) -> bool {
   lower.starts_with("https://")
     || lower.starts_with("http://")
     || lower.starts_with("mailto:")
+}
+
+/// Safe workspace-relative link check (blocks schemes like `javascript:`/`data:` and protocol-relative `//`).
+pub fn is_safe_relative_doc_link(raw: &str) -> bool {
+  let trimmed = raw.trim();
+  if trimmed.is_empty()
+    || trimmed.starts_with('#')
+    || trimmed.starts_with("//")
+    || trimmed.contains(['\0', '\r', '\n'])
+  {
+    return false;
+  }
+  let prefix_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+  let head = &trimmed[..prefix_end];
+  !head.contains(':')
+}
+
+/// Strip `#fragment` and `?query` suffixes from a relative link or image reference.
+fn strip_url_suffix(raw: &str) -> &str {
+  let no_hash = raw.split('#').next().unwrap_or(raw);
+  no_hash.split('?').next().unwrap_or(no_hash)
+}
+
+/// Resolve a relative Markdown target against `base_file`, rejecting any `..` traversal above workspace root.
+pub fn resolve_workspace_relative_path(base_file: &str, rel_target: &str) -> Option<String> {
+  let trimmed = rel_target.trim();
+  if !is_safe_relative_doc_link(trimmed) {
+    return None;
+  }
+  let clean_target = strip_url_suffix(trimmed).trim();
+  if clean_target.is_empty() || clean_target.contains('\\') {
+    return None;
+  }
+
+  let mut segments: Vec<&str> = Vec::new();
+  if !clean_target.starts_with('/') {
+    let base_clean = base_file.trim().trim_matches('/');
+    if let Some((parent, _)) = base_clean.rsplit_once('/') {
+      for seg in parent.split('/') {
+        if !seg.is_empty() && seg != "." && seg != ".." {
+          segments.push(seg);
+        }
+      }
+    }
+  }
+
+  for seg in clean_target.split('/') {
+    match seg {
+      "" | "." => {}
+      ".." => {
+        segments.pop()?;
+      }
+      other => segments.push(other),
+    }
+  }
+
+  if segments.is_empty() {
+    None
+  } else {
+    Some(segments.join("/"))
+  }
+}
+
+/// Classification of a Markdown image `src` attribute after security validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSrcKind {
+  External(String),
+  WorkspaceRelative(String),
+  Unsafe,
+}
+
+/// Validate a Markdown image source URL (allows `https://`/`http://` and safe raster workspace paths; blocks SVG/JS/data).
+pub fn classify_image_src(raw: &str) -> ImageSrcKind {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+    return ImageSrcKind::Unsafe;
+  }
+  let lower = trimmed.to_ascii_lowercase();
+  if lower.starts_with("https://") || lower.starts_with("http://") {
+    return ImageSrcKind::External(trimmed.to_string());
+  }
+  if is_safe_relative_doc_link(trimmed) {
+    let path_only = strip_url_suffix(trimmed);
+    if image_mime_for_path(path_only).is_some() {
+      return ImageSrcKind::WorkspaceRelative(trimmed.to_string());
+    }
+  }
+  ImageSrcKind::Unsafe
+}
+
+/// One table-of-contents heading entry extracted from a parsed Markdown document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdTocItem {
+  pub id: String,
+  pub level: u8,
+  pub text: String,
 }
 
 /// Inline rich-text segment inside a block.
@@ -39,6 +143,11 @@ pub enum MdInline {
   Link {
     href: String,
     children: Vec<MdInline>,
+  },
+  Image {
+    src: String,
+    alt: String,
+    title: String,
   },
 }
 
@@ -116,6 +225,11 @@ enum Container {
     href: String,
     children: Vec<MdInline>,
   },
+  Image {
+    src: String,
+    title: String,
+    alt_parts: Vec<String>,
+  },
 }
 
 fn heading_number(level: HeadingLevel) -> u8 {
@@ -148,6 +262,14 @@ fn push_inline(stack: &mut [Container], item: MdInline) {
         pending_inlines, ..
       } => {
         pending_inlines.push(item);
+        return;
+      }
+      Container::Image { alt_parts, .. } => {
+        match item {
+          MdInline::Text(t) | MdInline::Code(t) => alt_parts.push(t),
+          MdInline::SoftBreak | MdInline::HardBreak => alt_parts.push(" ".to_string()),
+          _ => {}
+        }
         return;
       }
       Container::CodeBlock { code, .. } => {
@@ -253,6 +375,13 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
         Tag::Link { dest_url, .. } => stack.push(Container::Link {
           href: dest_url.to_string(),
           children: Vec::new(),
+        }),
+        Tag::Image {
+          dest_url, title, ..
+        } => stack.push(Container::Image {
+          src: dest_url.to_string(),
+          title: title.to_string(),
+          alt_parts: Vec::new(),
         }),
         _ => {}
       },
@@ -367,13 +496,24 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
         }
         TagEnd::Link => {
           if let Some(Container::Link { href, children }) = stack.pop() {
-            if is_safe_url(&href) {
+            if is_safe_url(&href) || is_safe_relative_doc_link(&href) {
               push_inline(&mut stack, MdInline::Link { href, children });
             } else {
               for child in children {
                 push_inline(&mut stack, child);
               }
             }
+          }
+        }
+        TagEnd::Image => {
+          if let Some(Container::Image {
+            src,
+            title,
+            alt_parts,
+          }) = stack.pop()
+          {
+            let alt = alt_parts.concat();
+            push_inline(&mut stack, MdInline::Image { src, alt, title });
           }
         }
         _ => {}
@@ -460,6 +600,104 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
   }
 }
 
+/// Flatten inline segments to plain text (used for heading TOC labels and anchor slugs).
+pub fn inlines_plain_text(inlines: &[MdInline]) -> String {
+  let mut out = String::new();
+  for item in inlines {
+    match item {
+      MdInline::Text(t)
+      | MdInline::Code(t)
+      | MdInline::InlineMath(t)
+      | MdInline::DisplayMath(t) => out.push_str(t),
+      MdInline::SoftBreak | MdInline::HardBreak => out.push(' '),
+      MdInline::Strong(c)
+      | MdInline::Emphasis(c)
+      | MdInline::Strikethrough(c)
+      | MdInline::Link { children: c, .. } => out.push_str(&inlines_plain_text(c)),
+      MdInline::Image { alt, .. } => out.push_str(alt),
+    }
+  }
+  out.trim().to_string()
+}
+
+/// Convert a heading title into a deterministic HTML anchor id (`md-h-...`).
+pub fn slugify_heading(text: &str) -> String {
+  let mut slug = String::new();
+  let mut prev_dash = false;
+  for ch in text.trim().chars() {
+    if ch.is_alphanumeric() {
+      for low in ch.to_lowercase() {
+        slug.push(low);
+      }
+      prev_dash = false;
+    } else if (ch.is_whitespace() || matches!(ch, '-' | '_' | '/' | '.')) && !prev_dash && !slug.is_empty() {
+      slug.push('-');
+      prev_dash = true;
+    }
+  }
+  let trimmed = slug.trim_matches('-');
+  if trimmed.is_empty() {
+    "md-h-section".to_string()
+  } else {
+    format!("md-h-{trimmed}")
+  }
+}
+
+fn next_unique_heading_id(counts: &mut HashMap<String, usize>, inlines: &[MdInline]) -> String {
+  let base = slugify_heading(&inlines_plain_text(inlines));
+  let entry = counts.entry(base.clone()).or_insert(0);
+  *entry += 1;
+  if *entry == 1 {
+    base
+  } else {
+    format!("{base}-{}", *entry)
+  }
+}
+
+/// Extract ordered Table of Contents entries from parsed Markdown blocks.
+pub fn extract_markdown_toc(blocks: &[MdBlock]) -> Vec<MdTocItem> {
+  let mut out = Vec::new();
+  let mut counts = HashMap::new();
+  collect_toc_blocks(blocks, &mut counts, &mut out);
+  out
+}
+
+fn collect_toc_blocks(
+  blocks: &[MdBlock],
+  counts: &mut HashMap<String, usize>,
+  out: &mut Vec<MdTocItem>,
+) {
+  for block in blocks {
+    match block {
+      MdBlock::Heading { level, inlines } => {
+        let text = inlines_plain_text(inlines);
+        let id = next_unique_heading_id(counts, inlines);
+        if !text.is_empty() {
+          out.push(MdTocItem {
+            id,
+            level: *level,
+            text,
+          });
+        }
+      }
+      MdBlock::BlockQuote(children) => collect_toc_blocks(children, counts, out),
+      MdBlock::List { items, .. } => {
+        for item in items {
+          collect_toc_blocks(&item.blocks, counts, out);
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+#[derive(Clone, Default)]
+struct MarkdownRenderCtx {
+  session_id: Option<String>,
+  base_path: Option<String>,
+  on_navigate_relative: Option<EventHandler<String>>,
+}
+
 fn alignment_class(alignment: Alignment) -> &'static str {
   match alignment {
     Alignment::Center => "text-center",
@@ -468,7 +706,117 @@ fn alignment_class(alignment: Alignment) -> &'static str {
   }
 }
 
-fn render_inlines(inlines: &[MdInline]) -> Element {
+#[component]
+fn WorkspaceMarkdownImage(
+  session_id: String,
+  resolved_path: String,
+  alt: String,
+  title: String,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let mut data_uri = use_signal(|| None::<String>);
+  let mut failed = use_signal(|| None::<String>);
+  let mut loading = use_signal(|| true);
+
+  let sid_eff = session_id.clone();
+  let path_eff = resolved_path.clone();
+  use_effect(use_reactive((&sid_eff, &path_eff), move |(sid, path)| {
+    loading.set(true);
+    failed.set(None);
+    data_uri.set(None);
+    spawn(async move {
+      let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
+        loading.set(false);
+        return;
+      };
+      let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+      let Some(mime) = image_mime_for_path(&path) else {
+        failed.set(Some(
+          loc
+            .pick("不支持内联渲染此图片格式", "Unsupported inline image format")
+            .to_string(),
+        ));
+        loading.set(false);
+        return;
+      };
+      let opts = WorkspaceByteReadOptions {
+        range: Some(WorkspaceByteRange {
+          offset: Some(0),
+          length: Some((MAX_IMAGE_PREVIEW_BYTES + 1) as u64),
+        }),
+        base_file: None,
+      };
+      match client.read_workspace_file_bytes(sid, path, opts).await {
+        Ok(bin) => {
+          if !bin.eof || bin.data.len() > MAX_IMAGE_PREVIEW_BYTES {
+            failed.set(Some(
+              loc
+                .pick("图片超过 5 MiB 预览上限", "Image exceeds 5 MiB preview limit")
+                .to_string(),
+            ));
+          } else {
+            match encode_image_data_uri_for(mime, &bin.data, loc) {
+              Ok(uri) => data_uri.set(Some(uri)),
+              Err(err) => failed.set(Some(err)),
+            }
+          }
+        }
+        Err(_) => {
+          failed.set(Some(
+            loc
+              .pick("无法加载工作区图片", "Unable to load workspace image")
+              .to_string(),
+          ));
+        }
+      }
+      loading.set(false);
+    });
+  }));
+
+  if let Some(uri) = data_uri.read().clone() {
+    let caption = if alt.is_empty() {
+      resolved_path.clone()
+    } else {
+      alt.clone()
+    };
+    rsx! {
+      img {
+        src: "{uri}",
+        alt: "{caption}",
+        title: "{title}",
+        loading: "lazy",
+        class: "my-1.5 max-h-[420px] max-w-full rounded-md border border-border object-contain bg-background",
+      }
+    }
+  } else if let Some(err) = failed.read().clone() {
+    let label = if alt.is_empty() {
+      resolved_path.clone()
+    } else {
+      alt.clone()
+    };
+    rsx! {
+      span { class: "inline-flex items-center gap-1 rounded border border-border bg-muted/60 px-2 py-0.5 text-xs text-muted-foreground",
+        "🖼 {label} ({err})"
+      }
+    }
+  } else if loading() {
+    rsx! {
+      span { class: "inline-flex items-center gap-1 rounded border border-border/70 bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground",
+        "🖼 {resolved_path}..."
+      }
+    }
+  } else {
+    let label = if alt.is_empty() { resolved_path } else { alt };
+    rsx! {
+      span { class: "inline-flex items-center gap-1 rounded border border-border bg-muted/50 px-2 py-0.5 text-xs text-muted-foreground",
+        "🖼 {label} · {locale.pick(\"需连接工作区加载\", \"Connect workspace to load\")}"
+      }
+    }
+  }
+}
+
+fn render_inlines(inlines: &[MdInline], ctx: &MarkdownRenderCtx) -> Element {
   rsx! {
     for (idx, item) in inlines.iter().enumerate() {
       match item {
@@ -489,34 +837,120 @@ fn render_inlines(inlines: &[MdInline]) -> Element {
         MdInline::SoftBreak => rsx! { "\n" },
         MdInline::HardBreak => rsx! { br { key: "{idx}" } },
         MdInline::Strong(children) => rsx! {
-          strong { key: "{idx}", class: "font-semibold text-foreground", {render_inlines(children)} }
+          strong { key: "{idx}", class: "font-semibold text-foreground", {render_inlines(children, ctx)} }
         },
         MdInline::Emphasis(children) => rsx! {
-          em { key: "{idx}", class: "italic", {render_inlines(children)} }
+          em { key: "{idx}", class: "italic", {render_inlines(children, ctx)} }
         },
         MdInline::Strikethrough(children) => rsx! {
-          del { key: "{idx}", class: "line-through opacity-75", {render_inlines(children)} }
+          del { key: "{idx}", class: "line-through opacity-75", {render_inlines(children, ctx)} }
+        },
+        MdInline::Image { src, alt, title } => match classify_image_src(src) {
+          ImageSrcKind::External(url) => rsx! {
+            img {
+              key: "{idx}",
+              src: "{url}",
+              alt: "{alt}",
+              title: "{title}",
+              loading: "lazy",
+              referrerpolicy: "no-referrer",
+              class: "my-1.5 max-h-[420px] max-w-full rounded-md border border-border object-contain bg-background",
+            }
+          },
+          ImageSrcKind::WorkspaceRelative(rel) => {
+            if let (Some(sid), Some(base)) = (&ctx.session_id, &ctx.base_path)
+              && let Some(resolved) = resolve_workspace_relative_path(base, &rel)
+            {
+              rsx! {
+                WorkspaceMarkdownImage {
+                  key: "{idx}:{resolved}",
+                  session_id: sid.clone(),
+                  resolved_path: resolved,
+                  alt: alt.clone(),
+                  title: title.clone(),
+                }
+              }
+            } else {
+              let label = if alt.is_empty() { rel } else { alt.clone() };
+              rsx! {
+                span {
+                  key: "{idx}",
+                  class: "inline-flex items-center gap-1 rounded border border-border bg-muted/50 px-2 py-0.5 text-xs text-muted-foreground",
+                  "🖼 {label}"
+                }
+              }
+            }
+          }
+          ImageSrcKind::Unsafe => {
+            let label = if alt.is_empty() {
+              "image".to_string()
+            } else {
+              alt.clone()
+            };
+            rsx! {
+              span {
+                key: "{idx}",
+                class: "inline-flex items-center rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 text-xs text-muted-foreground",
+                "[{label}]"
+              }
+            }
+          }
         },
         MdInline::Link { href, children } => {
-          let href_click = href.clone();
-          rsx! {
-            a {
-              key: "{idx}",
-              href: "{href}",
-              target: "_blank",
-              rel: "noopener noreferrer",
-              class: "text-primary underline decoration-primary/40 underline-offset-2 hover:decoration-primary break-all",
-              onclick: move |evt: MouseEvent| {
-                if cfg!(all(
-                  feature = "desktop",
-                  not(target_os = "ios"),
-                  not(target_os = "android")
-                )) {
-                  evt.prevent_default();
-                  crate::desktop::open_external_url(&href_click);
-                }
-              },
-              {render_inlines(children)}
+          if href.starts_with('#') {
+            rsx! {
+              a {
+                key: "{idx}",
+                href: "{href}",
+                class: "text-primary underline decoration-primary/40 underline-offset-2 hover:decoration-primary break-all",
+                {render_inlines(children, ctx)}
+              }
+            }
+          } else if is_safe_relative_doc_link(href)
+            && let Some(base) = &ctx.base_path
+            && let Some(handler) = ctx.on_navigate_relative
+            && let Some(resolved) = resolve_workspace_relative_path(base, href)
+          {
+            rsx! {
+              button {
+                key: "{idx}",
+                r#type: "button",
+                title: "{resolved}",
+                class: "inline text-left text-primary underline decoration-primary/40 underline-offset-2 hover:decoration-primary break-all cursor-pointer",
+                onclick: move |_| handler.call(resolved.clone()),
+                {render_inlines(children, ctx)}
+              }
+            }
+          } else if is_safe_url(href) {
+            let href_click = href.clone();
+            rsx! {
+              a {
+                key: "{idx}",
+                href: "{href}",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                class: "text-primary underline decoration-primary/40 underline-offset-2 hover:decoration-primary break-all",
+                onclick: move |evt: MouseEvent| {
+                  if cfg!(all(
+                    feature = "desktop",
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                  )) {
+                    evt.prevent_default();
+                    crate::desktop::open_external_url(&href_click);
+                  }
+                },
+                {render_inlines(children, ctx)}
+              }
+            }
+          } else {
+            rsx! {
+              span {
+                key: "{idx}",
+                class: "text-primary/80 underline decoration-dotted underline-offset-2 break-all",
+                title: "{href}",
+                {render_inlines(children, ctx)}
+              }
             }
           }
         }
@@ -525,42 +959,49 @@ fn render_inlines(inlines: &[MdInline]) -> Element {
   }
 }
 
-fn render_blocks(blocks: &[MdBlock]) -> Element {
+fn render_blocks(
+  blocks: &[MdBlock],
+  ctx: &MarkdownRenderCtx,
+  heading_counts: &mut HashMap<String, usize>,
+) -> Element {
   rsx! {
     for (idx, block) in blocks.iter().enumerate() {
       match block {
-        MdBlock::Heading { level, inlines } => match level {
-          1 => rsx! {
-            h1 { key: "{idx}", class: "text-base font-bold tracking-tight text-foreground pt-1",
-              {render_inlines(inlines)}
-            }
-          },
-          2 => rsx! {
-            h2 { key: "{idx}", class: "text-[15px] font-semibold tracking-tight text-foreground pt-1",
-              {render_inlines(inlines)}
-            }
-          },
-          3 => rsx! {
-            h3 { key: "{idx}", class: "text-sm font-semibold text-foreground pt-0.5",
-              {render_inlines(inlines)}
-            }
-          },
-          _ => rsx! {
-            h4 { key: "{idx}", class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground pt-0.5",
-              {render_inlines(inlines)}
-            }
-          },
-        },
+        MdBlock::Heading { level, inlines } => {
+          let heading_id = next_unique_heading_id(heading_counts, inlines);
+          match level {
+            1 => rsx! {
+              h1 { key: "{idx}", id: "{heading_id}", class: "scroll-mt-3 text-base font-bold tracking-tight text-foreground pt-1",
+                {render_inlines(inlines, ctx)}
+              }
+            },
+            2 => rsx! {
+              h2 { key: "{idx}", id: "{heading_id}", class: "scroll-mt-3 text-[15px] font-semibold tracking-tight text-foreground pt-1",
+                {render_inlines(inlines, ctx)}
+              }
+            },
+            3 => rsx! {
+              h3 { key: "{idx}", id: "{heading_id}", class: "scroll-mt-3 text-sm font-semibold text-foreground pt-0.5",
+                {render_inlines(inlines, ctx)}
+              }
+            },
+            _ => rsx! {
+              h4 { key: "{idx}", id: "{heading_id}", class: "scroll-mt-3 text-xs font-semibold uppercase tracking-wide text-muted-foreground pt-0.5",
+                {render_inlines(inlines, ctx)}
+              }
+            },
+          }
+        }
         MdBlock::Paragraph(inlines) => rsx! {
           p { key: "{idx}", class: "leading-relaxed whitespace-pre-wrap break-words",
-            {render_inlines(inlines)}
+            {render_inlines(inlines, ctx)}
           }
         },
         MdBlock::BlockQuote(children) => rsx! {
           blockquote {
             key: "{idx}",
             class: "border-l-2 border-primary/50 bg-muted/35 pl-3 pr-2 py-1.5 rounded-r-md text-muted-foreground space-y-1.5",
-            {render_blocks(children)}
+            {render_blocks(children, ctx, heading_counts)}
           }
         },
         MdBlock::CodeBlock { lang, code } => {
@@ -589,7 +1030,7 @@ fn render_blocks(blocks: &[MdBlock]) -> Element {
                 class: "list-decimal pl-5 space-y-1",
                 for (i, item) in items.iter().enumerate() {
                   li { key: "{i}", class: "space-y-1",
-                    {render_blocks(&item.blocks)}
+                    {render_blocks(&item.blocks, ctx, heading_counts)}
                   }
                 }
               }
@@ -615,10 +1056,10 @@ fn render_blocks(blocks: &[MdBlock]) -> Element {
                           },
                           if done { "✓" } else { "" }
                         }
-                        div { class: "min-w-0 flex-1 space-y-1", {render_blocks(&item.blocks)} }
+                        div { class: "min-w-0 flex-1 space-y-1", {render_blocks(&item.blocks, ctx, heading_counts)} }
                       }
                     } else {
-                      {render_blocks(&item.blocks)}
+                      {render_blocks(&item.blocks, ctx, heading_counts)}
                     }
                   }
                 }
@@ -640,7 +1081,7 @@ fn render_blocks(blocks: &[MdBlock]) -> Element {
                           alignment_class(align)
                         );
                         rsx! {
-                          th { key: "{ci}", class: "{cls}", {render_inlines(cell)} }
+                          th { key: "{ci}", class: "{cls}", {render_inlines(cell, ctx)} }
                         }
                       }
                     }
@@ -655,7 +1096,7 @@ fn render_blocks(blocks: &[MdBlock]) -> Element {
                         let align = table.alignments.get(ci).copied().unwrap_or(Alignment::None);
                         let cls = format!("px-2.5 py-1.5 align-top {}", alignment_class(align));
                         rsx! {
-                          td { key: "{ci}", class: "{cls}", {render_inlines(cell)} }
+                          td { key: "{ci}", class: "{cls}", {render_inlines(cell, ctx)} }
                         }
                       }
                     }
@@ -1610,13 +2051,25 @@ fn MermaidBlockCard(code: String) -> Element {
   }
 }
 
-/// Safe GFM Markdown component for Assistant messages and streaming drafts.
+/// Safe GFM Markdown component for Assistant messages, streaming drafts, and workspace documents.
 #[component]
-pub fn MarkdownView(content: String, #[props(default = false)] streaming: bool) -> Element {
+pub fn MarkdownView(
+  content: String,
+  #[props(default = false)] streaming: bool,
+  #[props(default)] session_id: Option<String>,
+  #[props(default)] base_path: Option<String>,
+  #[props(default)] on_navigate_relative: Option<EventHandler<String>>,
+) -> Element {
   let blocks = parse_markdown(&content);
+  let ctx = MarkdownRenderCtx {
+    session_id,
+    base_path,
+    on_navigate_relative,
+  };
+  let mut heading_counts = HashMap::new();
   rsx! {
     div { class: "min-w-0 max-w-full space-y-2 text-sm text-foreground",
-      {render_blocks(&blocks)}
+      {render_blocks(&blocks, &ctx, &mut heading_counts)}
       if streaming {
         span { class: "inline-block animate-pulse text-primary", "▍" }
       }
@@ -1722,5 +2175,68 @@ fn main() {
     assert_eq!(parsed_seq.kind, "sequenceDiagram");
     assert_eq!(parsed_seq.edges.len(), 2);
     assert_eq!(parsed_seq.edges[0].label.as_deref(), Some("Prompt"));
+  }
+
+  #[test]
+  fn parses_images_classifies_safety_and_resolves_relative_paths() {
+    let md = "![Arch](https://example.com/arch.png \"System\") ![Local](./img/shot.webp) ![Svg](icon.svg) ![Evil](javascript:alert(1))";
+    let blocks = parse_markdown(md);
+    let debug = format!("{blocks:?}");
+    assert!(debug.contains("Image { src: \"https://example.com/arch.png\""));
+    assert!(debug.contains("alt: \"Arch\""));
+    assert!(debug.contains("alt: \"Local\""));
+
+    assert_eq!(
+      classify_image_src("https://example.com/a.png"),
+      ImageSrcKind::External("https://example.com/a.png".to_string())
+    );
+    assert_eq!(
+      classify_image_src("./img/shot.webp"),
+      ImageSrcKind::WorkspaceRelative("./img/shot.webp".to_string())
+    );
+    // SVG, javascript:, data:, and protocol-relative URLs are blocked.
+    assert_eq!(classify_image_src("icon.svg"), ImageSrcKind::Unsafe);
+    assert_eq!(classify_image_src("javascript:alert(1)"), ImageSrcKind::Unsafe);
+    assert_eq!(
+      classify_image_src("data:image/svg+xml,<svg/>"),
+      ImageSrcKind::Unsafe
+    );
+    assert_eq!(classify_image_src("//evil.example.com/a.png"), ImageSrcKind::Unsafe);
+
+    assert_eq!(
+      resolve_workspace_relative_path("docs/guide/intro.md", "../img/pic.png"),
+      Some("docs/img/pic.png".to_string())
+    );
+    assert_eq!(
+      resolve_workspace_relative_path("docs/guide/intro.md", "./next.md#section"),
+      Some("docs/guide/next.md".to_string())
+    );
+    assert_eq!(
+      resolve_workspace_relative_path("README.md", "/docs/arch.md"),
+      Some("docs/arch.md".to_string())
+    );
+    // Traversal above workspace root must be rejected.
+    assert_eq!(
+      resolve_workspace_relative_path("docs/intro.md", "../../etc/passwd"),
+      None
+    );
+    assert_eq!(
+      resolve_workspace_relative_path("README.md", "javascript:alert(1)"),
+      None
+    );
+  }
+
+  #[test]
+  fn extracts_unique_toc_items_including_cjk_and_duplicate_headings() {
+    let md = "# 项目架构\n\n## 快速开始\n\n### 配置项\n\n## 快速开始\n";
+    let blocks = parse_markdown(md);
+    let toc = extract_markdown_toc(&blocks);
+    assert_eq!(toc.len(), 4);
+    assert_eq!(toc[0].level, 1);
+    assert_eq!(toc[0].text, "项目架构");
+    assert_eq!(toc[0].id, "md-h-项目架构");
+    assert_eq!(toc[1].id, "md-h-快速开始");
+    assert_eq!(toc[2].level, 3);
+    assert_eq!(toc[3].id, "md-h-快速开始-2");
   }
 }
