@@ -694,3 +694,172 @@ async fn clone_workspace_posts_json_with_bearer_and_maps_errors() {
   client.close();
   server.abort();
 }
+
+#[tokio::test]
+async fn git_read_endpoints_roundtrip_status_branches_graph_commit_and_diff() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let addr = listener.local_addr().expect("local addr");
+  let base_url = format!("http://{addr}");
+
+  let server = tokio::spawn(async move {
+    for _ in 0..5 {
+      let (mut socket, _) = listener.accept().await.expect("accept");
+      let mut buf = vec![0u8; 8192];
+      let n = socket.read(&mut buf).await.expect("read");
+      let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+      let req_line = raw.lines().next().unwrap_or("");
+      assert!(raw.to_ascii_lowercase().contains("authorization: bearer git-tok"));
+
+      let body = if req_line.starts_with("GET /api/git/status?") {
+        json!({
+          "isGitRepo": true,
+          "repoRoot": "/workspaces/demo",
+          "branch": "main",
+          "oid": "abcdef1234567890",
+          "upstream": "origin/main",
+          "ahead": 1,
+          "behind": 0,
+          "detached": false,
+          "clean": false,
+          "staged": [{ "path": "src/a.rs", "origPath": null, "status": "M" }],
+          "unstaged": [],
+          "untracked": ["notes.md"],
+          "truncated": false
+        })
+      } else if req_line.starts_with("GET /api/git/branches?") {
+        json!({
+          "isGitRepo": true,
+          "repoRoot": "/workspaces/demo",
+          "current": "main",
+          "locals": [{ "name": "main", "oid": "abcdef1234567890", "upstream": "origin/main", "subject": "init", "date": 1734500000, "isCurrent": true }],
+          "remotes": [{ "name": "origin/main", "oid": "abcdef1234567890", "subject": "init", "date": 1734500000 }],
+          "tags": [{ "name": "v0.1.0", "oid": "abcdef1234567890", "subject": "release", "date": 1734500000 }]
+        })
+      } else if req_line.starts_with("GET /api/git/graph?") {
+        assert!(req_line.contains("branch=main"));
+        assert!(req_line.contains("limit=50"));
+        json!({
+          "isGitRepo": true,
+          "repoRoot": "/workspaces/demo",
+          "headOid": "abcdef1234567890",
+          "commits": [{
+            "oid": "abcdef1234567890",
+            "shortOid": "abcdef1",
+            "parents": ["1111111111111111", "2222222222222222"],
+            "authorName": "Alice",
+            "authorEmail": "alice@example.com",
+            "timestamp": 1734500000,
+            "subject": "Merge branch feat into main",
+            "refs": [{ "kind": "local", "name": "main", "isHead": true }]
+          }],
+          "hasMore": false
+        })
+      } else if req_line.starts_with("GET /api/git/commit?") {
+        assert!(req_line.contains("sha=abcdef1234567890"));
+        json!({
+          "repoRoot": "/workspaces/demo",
+          "commit": {
+            "oid": "abcdef1234567890",
+            "shortOid": "abcdef1",
+            "parents": ["1111111111111111"],
+            "authorName": "Alice",
+            "authorEmail": "alice@example.com",
+            "timestamp": 1734500000,
+            "committerName": "Alice",
+            "committerTimestamp": 1734500000,
+            "subject": "feat: add graph",
+            "body": "Body details",
+            "refs": []
+          },
+          "files": [{ "path": "src/graph.rs", "oldPath": null, "status": "A", "additions": 42, "deletions": 0, "binary": false }],
+          "totalFiles": 1,
+          "truncated": false
+        })
+      } else if req_line.starts_with("GET /api/git/diff?") {
+        assert!(req_line.contains("scope=commit"));
+        assert!(req_line.contains("sha=abcdef1234567890"));
+        json!({
+          "repoRoot": "/workspaces/demo",
+          "scope": "commit",
+          "sha": "abcdef1234567890",
+          "truncated": false,
+          "files": [{
+            "path": "src/graph.rs",
+            "oldPath": null,
+            "status": "A",
+            "binary": false,
+            "additions": 1,
+            "deletions": 0,
+            "hunks": [{
+              "header": "@@ -0,0 +1,1 @@",
+              "oldStart": 0,
+              "oldLines": 0,
+              "newStart": 1,
+              "newLines": 1,
+              "lines": ["+pub fn layout() {}"]
+            }]
+          }]
+        })
+      } else {
+        panic!("unexpected request line: {req_line}");
+      };
+
+      write_http_response(
+        &mut socket,
+        "200 OK",
+        "application/json",
+        body.to_string().as_bytes(),
+      )
+      .await;
+    }
+  });
+
+  let cfg = ConnectionConfig::new(&base_url, Some("git-tok".to_string())).expect("cfg");
+  let client = DshClient::with_http_client(cfg, test_http_client());
+
+  let status = client.git_status("/workspaces/demo").await.expect("status");
+  assert!(status.is_git_repo);
+  assert_eq!(status.branch.as_deref(), Some("main"));
+  assert_eq!(status.staged.len(), 1);
+  assert_eq!(status.untracked, vec!["notes.md".to_string()]);
+
+  let branches = client.git_branches("/workspaces/demo").await.expect("branches");
+  assert_eq!(branches.current.as_deref(), Some("main"));
+  assert_eq!(branches.tags.len(), 1);
+
+  let graph = client
+    .git_graph(&dsh_client_rs::GitGraphQuery {
+      path: "/workspaces/demo".to_string(),
+      branch: Some("main".to_string()),
+      limit: Some(50),
+      skip: Some(0),
+      search: None,
+    })
+    .await
+    .expect("graph");
+  assert_eq!(graph.commits.len(), 1);
+  assert_eq!(graph.commits[0].parents.len(), 2);
+
+  let commit = client
+    .git_commit("/workspaces/demo", "abcdef1234567890")
+    .await
+    .expect("commit");
+  assert_eq!(commit.files.len(), 1);
+  assert_eq!(commit.files[0].additions, 42);
+
+  let diff = client
+    .git_diff(&dsh_client_rs::GitDiffQuery {
+      path: "/workspaces/demo".to_string(),
+      scope: dsh_client_rs::GitDiffScope::Commit,
+      sha: Some("abcdef1234567890".to_string()),
+      file: Some("src/graph.rs".to_string()),
+      context: Some(3),
+    })
+    .await
+    .expect("diff");
+  assert_eq!(diff.files.len(), 1);
+  assert_eq!(diff.files[0].hunks[0].lines, vec!["+pub fn layout() {}".to_string()]);
+
+  client.close();
+  server.abort();
+}

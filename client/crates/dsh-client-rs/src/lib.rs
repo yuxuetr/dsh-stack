@@ -1734,4 +1734,85 @@ impl DshClient {
       )
       .await
   }
+
+  // -------------------------------------------------------------------------
+  // Read-only Git Inspection API (`/api/git/*`)
+  // -------------------------------------------------------------------------
+
+  /// Inspect Git branch & working-tree status (`GET /api/git/status`).
+  pub async fn git_status(&self, path: &str) -> Result<GitStatusResponse> {
+    let mut url = self.config.path_url("/api/git/status");
+    if !path.trim().is_empty() {
+      url.query_pairs_mut().append_pair("path", path.trim());
+    }
+    self.http.get_json(url).await
+  }
+
+  /// List local branches, remote branches, and tags (`GET /api/git/branches`).
+  pub async fn git_branches(&self, path: &str) -> Result<GitBranchesResponse> {
+    let mut url = self.config.path_url("/api/git/branches");
+    if !path.trim().is_empty() {
+      url.query_pairs_mut().append_pair("path", path.trim());
+    }
+    self.http.get_json(url).await
+  }
+
+  /// Read one topological commit graph page (`GET /api/git/graph`).
+  pub async fn git_graph(&self, query: &GitGraphQuery) -> Result<GitGraphResponse> {
+    let mut url = self.config.path_url("/api/git/graph");
+    {
+      let mut pairs = url.query_pairs_mut();
+      if !query.path.trim().is_empty() {
+        pairs.append_pair("path", query.path.trim());
+      }
+      if let Some(branch) = query.branch.as_deref().filter(|b| !b.trim().is_empty()) {
+        pairs.append_pair("branch", branch.trim());
+      }
+      if let Some(limit) = query.limit {
+        pairs.append_pair("limit", &limit.to_string());
+      }
+      if let Some(skip) = query.skip {
+        pairs.append_pair("skip", &skip.to_string());
+      }
+      if let Some(search) = query.search.as_deref().filter(|s| !s.trim().is_empty()) {
+        pairs.append_pair("search", search.trim());
+      }
+    }
+    self.http.get_json(url).await
+  }
+
+  /// Read commit metadata and changed file list (`GET /api/git/commit`).
+  pub async fn git_commit(&self, path: &str, sha: &str) -> Result<GitCommitDetailResponse> {
+    let mut url = self.config.path_url("/api/git/commit");
+    {
+      let mut pairs = url.query_pairs_mut();
+      if !path.trim().is_empty() {
+        pairs.append_pair("path", path.trim());
+      }
+      pairs.append_pair("sha", sha.trim());
+    }
+    self.http.get_json(url).await
+  }
+
+  /// Read structured unified diff for a commit, staged, or unstaged working-tree changes (`GET /api/git/diff`).
+  pub async fn git_diff(&self, query: &GitDiffQuery) -> Result<GitDiffResponse> {
+    let mut url = self.config.path_url("/api/git/diff");
+    {
+      let mut pairs = url.query_pairs_mut();
+      if !query.path.trim().is_empty() {
+        pairs.append_pair("path", query.path.trim());
+      }
+      pairs.append_pair("scope", query.scope.as_query_str());
+      if let Some(sha) = query.sha.as_deref().filter(|s| !s.trim().is_empty()) {
+        pairs.append_pair("sha", sha.trim());
+      }
+      if let Some(file) = query.file.as_deref().filter(|f| !f.trim().is_empty()) {
+        pairs.append_pair("file", file.trim());
+      }
+      if let Some(context) = query.context {
+        pairs.append_pair("context", &context.to_string());
+      }
+    }
+    self.http.get_json(url).await
+  }
 }

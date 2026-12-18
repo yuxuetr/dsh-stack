@@ -2854,3 +2854,261 @@ pub struct WebPushTestResponse {
   #[serde(default)]
   pub results: Vec<NotificationDeliveryOutcome>,
 }
+
+// ---------------------------------------------------------------------------
+// Read-only Git Inspection API (`/api/git/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusEntry {
+  pub path: String,
+  #[serde(default)]
+  pub orig_path: Option<String>,
+  pub status: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusResponse {
+  pub is_git_repo: bool,
+  #[serde(default)]
+  pub repo_root: Option<String>,
+  #[serde(default)]
+  pub branch: Option<String>,
+  #[serde(default)]
+  pub oid: Option<String>,
+  #[serde(default)]
+  pub upstream: Option<String>,
+  #[serde(default)]
+  pub ahead: u32,
+  #[serde(default)]
+  pub behind: u32,
+  #[serde(default)]
+  pub detached: bool,
+  #[serde(default)]
+  pub clean: bool,
+  #[serde(default)]
+  pub staged: Vec<GitStatusEntry>,
+  #[serde(default)]
+  pub unstaged: Vec<GitStatusEntry>,
+  #[serde(default)]
+  pub untracked: Vec<String>,
+  #[serde(default)]
+  pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLocalBranch {
+  pub name: String,
+  pub oid: String,
+  #[serde(default)]
+  pub upstream: Option<String>,
+  #[serde(default)]
+  pub subject: String,
+  #[serde(default)]
+  pub date: i64,
+  #[serde(default)]
+  pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRefEntry {
+  pub name: String,
+  pub oid: String,
+  #[serde(default)]
+  pub subject: String,
+  #[serde(default)]
+  pub date: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchesResponse {
+  pub is_git_repo: bool,
+  #[serde(default)]
+  pub repo_root: Option<String>,
+  #[serde(default)]
+  pub current: Option<String>,
+  #[serde(default)]
+  pub locals: Vec<GitLocalBranch>,
+  #[serde(default)]
+  pub remotes: Vec<GitRefEntry>,
+  #[serde(default)]
+  pub tags: Vec<GitRefEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitRefBadge {
+  /// `"local" | "remote" | "tag" | "head"`
+  pub kind: String,
+  pub name: String,
+  #[serde(default)]
+  pub is_head: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitGraphCommit {
+  pub oid: String,
+  pub short_oid: String,
+  #[serde(default)]
+  pub parents: Vec<String>,
+  #[serde(default)]
+  pub author_name: String,
+  #[serde(default)]
+  pub author_email: String,
+  #[serde(default)]
+  pub timestamp: i64,
+  #[serde(default)]
+  pub subject: String,
+  #[serde(default)]
+  pub refs: Vec<GitCommitRefBadge>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitGraphResponse {
+  pub is_git_repo: bool,
+  #[serde(default)]
+  pub repo_root: Option<String>,
+  #[serde(default)]
+  pub head_oid: Option<String>,
+  #[serde(default)]
+  pub commits: Vec<GitGraphCommit>,
+  #[serde(default)]
+  pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitGraphQuery {
+  pub path: String,
+  pub branch: Option<String>,
+  pub limit: Option<u32>,
+  pub skip: Option<u32>,
+  pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitMetadata {
+  pub oid: String,
+  pub short_oid: String,
+  #[serde(default)]
+  pub parents: Vec<String>,
+  #[serde(default)]
+  pub author_name: String,
+  #[serde(default)]
+  pub author_email: String,
+  #[serde(default)]
+  pub timestamp: i64,
+  #[serde(default)]
+  pub committer_name: String,
+  #[serde(default)]
+  pub committer_timestamp: i64,
+  #[serde(default)]
+  pub subject: String,
+  #[serde(default)]
+  pub body: String,
+  #[serde(default)]
+  pub refs: Vec<GitCommitRefBadge>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitFileStat {
+  pub path: String,
+  #[serde(default)]
+  pub old_path: Option<String>,
+  pub status: String,
+  #[serde(default)]
+  pub additions: u32,
+  #[serde(default)]
+  pub deletions: u32,
+  #[serde(default)]
+  pub binary: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitDetailResponse {
+  pub repo_root: String,
+  pub commit: GitCommitMetadata,
+  #[serde(default)]
+  pub files: Vec<GitCommitFileStat>,
+  #[serde(default)]
+  pub total_files: usize,
+  #[serde(default)]
+  pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitDiffScope {
+  Commit,
+  Staged,
+  Unstaged,
+}
+
+impl GitDiffScope {
+  pub const fn as_query_str(self) -> &'static str {
+    match self {
+      Self::Commit => "commit",
+      Self::Staged => "staged",
+      Self::Unstaged => "unstaged",
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDiffQuery {
+  pub path: String,
+  pub scope: GitDiffScope,
+  pub sha: Option<String>,
+  pub file: Option<String>,
+  pub context: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffHunk {
+  pub header: String,
+  pub old_start: u32,
+  pub old_lines: u32,
+  pub new_start: u32,
+  pub new_lines: u32,
+  #[serde(default)]
+  pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffFile {
+  pub path: String,
+  #[serde(default)]
+  pub old_path: Option<String>,
+  pub status: String,
+  #[serde(default)]
+  pub binary: bool,
+  #[serde(default)]
+  pub additions: u32,
+  #[serde(default)]
+  pub deletions: u32,
+  #[serde(default)]
+  pub hunks: Vec<GitDiffHunk>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffResponse {
+  pub repo_root: String,
+  pub scope: String,
+  #[serde(default)]
+  pub sha: Option<String>,
+  #[serde(default)]
+  pub truncated: bool,
+  #[serde(default)]
+  pub files: Vec<GitDiffFile>,
+}
