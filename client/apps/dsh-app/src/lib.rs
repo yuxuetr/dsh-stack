@@ -9,6 +9,7 @@ pub mod download;
 pub mod hosts;
 pub mod i18n;
 pub mod ios_scene;
+pub mod local_pty;
 pub mod markdown;
 pub mod state;
 pub mod syntax;
