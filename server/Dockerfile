@@ -67,24 +67,7 @@ ARG GH_VERSION=2.99.0
 ARG GLAB_VERSION=1.122.0
 ARG STARSHIP_VERSION=1.28.0
 
-ENV NODE_ENV=production \
-    DSH_HOME=/var/lib/dsh \
-    DSH_PORT=3080 \
-    DSH_PROFILE=api-server \
-    DSH_WORKSPACE_ROOT=/workspaces \
-    DSH_TELEMETRY_DISABLED=1 \
-    DSH_ENABLE_LSP=1 \
-    DSH_ENABLE_FORGE=0 \
-    DSH_CHROMIUM_PATH=/usr/local/bin/chromium-headless \
-    GH_CONFIG_DIR=/var/lib/dsh/gh \
-    GLAB_CONFIG_DIR=/var/lib/dsh/glab \
-    SSL_CERT_FILE=/var/lib/dsh/certs/combined-ca.crt \
-    GIT_SSL_CAINFO=/var/lib/dsh/certs/combined-ca.crt \
-    NODE_EXTRA_CA_CERTS=/var/lib/dsh/certs/combined-ca.crt \
-    ZDOTDIR=/var/lib/dsh/shell \
-    STARSHIP_CONFIG=/var/lib/dsh/shell/starship.toml \
-    COLORTERM=truecolor \
-    RUSTUP_HOME=/usr/local/rustup \
+ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:/opt/py-tools/bin:$PATH"
 
@@ -121,9 +104,10 @@ RUN if [ "${INSTALL_RUST_TOOLCHAIN}" = "1" ]; then \
       apt-get update \
       && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev \
       && rm -rf /var/lib/apt/lists/* \
-      && curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
-        | sh -s -- -y --profile minimal --default-toolchain stable --component clippy,rustfmt,rust-analyzer \
-      && rm -rf /usr/local/rustup/downloads /usr/local/rustup/tmp; \
+      && TMP_DIR="$(mktemp -d)" \
+      && curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "${TMP_DIR}/rustup-init.sh" \
+      && sh "${TMP_DIR}/rustup-init.sh" -y --profile minimal --default-toolchain stable --component clippy,rustfmt,rust-analyzer \
+      && rm -rf "${TMP_DIR}" /usr/local/rustup/downloads /usr/local/rustup/tmp; \
     fi
 
 # Optional headless Chromium + container-safe wrapper for Playwright MCP browser-use
@@ -139,11 +123,11 @@ RUN if [ "${INSTALL_PLAYWRIGHT_BROWSER}" = "1" ]; then \
 RUN if [ "${INSTALL_FORGE_CLIS}" = "1" ]; then \
       ARCH="$(dpkg --print-architecture)"; \
       TMP_DIR="$(mktemp -d)"; \
-      curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.tar.gz" \
-        | tar -xz -C "${TMP_DIR}" \
+      curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.tar.gz" -o "${TMP_DIR}/gh.tar.gz" \
+      && tar -xzf "${TMP_DIR}/gh.tar.gz" -C "${TMP_DIR}" \
       && install -m 0755 "${TMP_DIR}/gh_${GH_VERSION}_linux_${ARCH}/bin/gh" /usr/local/bin/gh \
-      && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${ARCH}.tar.gz" \
-        | tar -xz -C "${TMP_DIR}" \
+      && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${ARCH}.tar.gz" -o "${TMP_DIR}/glab.tar.gz" \
+      && tar -xzf "${TMP_DIR}/glab.tar.gz" -C "${TMP_DIR}" \
       && install -m 0755 "${TMP_DIR}/bin/glab" /usr/local/bin/glab \
       && rm -rf "${TMP_DIR}"; \
     fi
@@ -163,8 +147,8 @@ RUN if [ "${INSTALL_ZSH_STARSHIP}" = "1" ]; then \
            *) echo "Unsupported architecture for starship: ${ARCH}" >&2; exit 1 ;; \
          esac \
       && TMP_DIR="$(mktemp -d)" \
-      && curl -fsSL "https://github.com/starship/starship/releases/download/v${STARSHIP_VERSION}/starship-${STARSHIP_ARCH}-unknown-linux-musl.tar.gz" \
-        | tar -xz -C "${TMP_DIR}" \
+      && curl -fsSL "https://github.com/starship/starship/releases/download/v${STARSHIP_VERSION}/starship-${STARSHIP_ARCH}-unknown-linux-musl.tar.gz" -o "${TMP_DIR}/starship.tar.gz" \
+      && tar -xzf "${TMP_DIR}/starship.tar.gz" -C "${TMP_DIR}" \
       && install -m 0755 "${TMP_DIR}/starship" /usr/local/bin/starship \
       && rm -rf "${TMP_DIR}"; \
     fi
@@ -178,6 +162,26 @@ RUN chmod +x \
     /app/dsh-stack/server/entrypoint.sh \
     /app/dsh-stack/server/profile/init-profile.mjs \
   && mkdir -p /var/lib/dsh /workspaces
+
+# Runtime-only environment variables declared after build-time downloads so curl/npm/pip
+# always use system CAs during image builds while runtime processes inherit custom CAs.
+ENV NODE_ENV=production \
+    DSH_HOME=/var/lib/dsh \
+    DSH_PORT=3080 \
+    DSH_PROFILE=api-server \
+    DSH_WORKSPACE_ROOT=/workspaces \
+    DSH_TELEMETRY_DISABLED=1 \
+    DSH_ENABLE_LSP=1 \
+    DSH_ENABLE_FORGE=0 \
+    DSH_CHROMIUM_PATH=/usr/local/bin/chromium-headless \
+    GH_CONFIG_DIR=/var/lib/dsh/gh \
+    GLAB_CONFIG_DIR=/var/lib/dsh/glab \
+    SSL_CERT_FILE=/var/lib/dsh/certs/combined-ca.crt \
+    GIT_SSL_CAINFO=/var/lib/dsh/certs/combined-ca.crt \
+    NODE_EXTRA_CA_CERTS=/var/lib/dsh/certs/combined-ca.crt \
+    ZDOTDIR=/var/lib/dsh/shell \
+    STARSHIP_CONFIG=/var/lib/dsh/shell/starship.toml \
+    COLORTERM=truecolor
 
 EXPOSE 3080
 

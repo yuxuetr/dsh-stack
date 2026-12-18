@@ -102,6 +102,19 @@ test('docker-compose.yml and Dockerfile expose persistent Forge CLI & CA env var
     assert.match(compose, new RegExp(`\\b${key}:\\s*/var/lib/dsh/`), `docker-compose.yml must export ${key}`)
     assert.match(dockerfile, new RegExp(`\\b${key}=/var/lib/dsh/`), `Dockerfile must export ${key}`)
   }
+
+  // Runtime CA env vars point at /var/lib/dsh/certs/combined-ca.crt, which is materialized
+  // by entrypoint.sh at container boot. They must appear strictly after all build-time curl
+  // downloads (rustup, gh, glab, starship) so Docker builds never fail with curl(77).
+  const lastDownloadCurlIdx = dockerfile.lastIndexOf('curl ')
+  const healthcheckIdx = dockerfile.indexOf('HEALTHCHECK ')
+  const lastBuildCurlIdx = dockerfile.slice(0, healthcheckIdx).lastIndexOf('curl ')
+  assert.ok(lastBuildCurlIdx > 0 && lastDownloadCurlIdx > lastBuildCurlIdx, 'Dockerfile should contain build-time and healthcheck curl calls')
+  for (const caKey of ['SSL_CERT_FILE=/var/lib/dsh/certs/combined-ca.crt', 'GIT_SSL_CAINFO=/var/lib/dsh/certs/combined-ca.crt', 'NODE_EXTRA_CA_CERTS=/var/lib/dsh/certs/combined-ca.crt']) {
+    const idx = dockerfile.indexOf(caKey)
+    assert.ok(idx > lastBuildCurlIdx, `${caKey} must be declared after build-time curl layers`)
+  }
+  assert.equal(/curl\s+[^\n]*\n?\s*\|\s*(sh|tar)\b/.test(dockerfile), false, 'Dockerfile must download via -o instead of piping curl in /bin/sh')
 })
 
 test('docker-compose.yml, Dockerfile, and entrypoint.sh configure persistent Zsh + Starship', () => {
