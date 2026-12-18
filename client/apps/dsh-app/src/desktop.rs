@@ -2,6 +2,7 @@
 //! and cross-target launcher bridge.
 
 use crate::i18n::Locale;
+use crate::terminal_theme::ExternalTerminalApp;
 
 /// Whether the current build uses the unified transparent macOS desktop titlebar.
 pub const fn has_macos_unified_titlebar() -> bool {
@@ -99,6 +100,208 @@ pub fn is_allowed_webview_navigation(url: &str) -> bool {
 pub fn is_safe_local_reveal_path(path: &str) -> bool {
   let trimmed = path.trim();
   !trimmed.is_empty() && !trimmed.chars().any(char::is_control)
+}
+
+/// Strictly quote a string for POSIX sh/zsh/bash single-quoted argument safety.
+pub fn shell_single_quote(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len() + 2);
+  out.push('\'');
+  for ch in raw.chars() {
+    if ch == '\'' {
+      out.push_str("'\\''");
+    } else {
+      out.push(ch);
+    }
+  }
+  out.push('\'');
+  out
+}
+
+/// Validate an SSH host alias / `user@host` target (prevents OpenSSH option & shell injection).
+pub fn validate_ssh_target(raw: &str) -> Result<&str, String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || trimmed.len() > 128 {
+    return Err("SSH host target must be 1..=128 characters".to_string());
+  }
+  if trimmed.starts_with('-') {
+    return Err("SSH host target must not start with '-'".to_string());
+  }
+  if !trimmed
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
+  {
+    return Err("SSH host target contains disallowed characters".to_string());
+  }
+  Ok(trimmed)
+}
+
+/// Validate a Docker container name (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`).
+pub fn validate_container_name(raw: &str) -> Result<&str, String> {
+  let trimmed = raw.trim();
+  let mut bytes = trimmed.bytes();
+  let Some(first) = bytes.next() else {
+    return Err("Docker container name cannot be empty".to_string());
+  };
+  if trimmed.len() > 128
+    || !first.is_ascii_alphanumeric()
+    || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+  {
+    return Err("Docker container name contains disallowed characters".to_string());
+  }
+  Ok(trimmed)
+}
+
+/// Validate a terminal working directory path (non-empty, bounded, no control chars).
+pub fn validate_shell_cwd(raw: &str) -> Result<&str, String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+    return Err("Working directory path is empty or contains control characters".to_string());
+  }
+  Ok(trimmed)
+}
+
+/// Build a POSIX shell command to enter a local directory cleanly in an external terminal.
+pub fn build_local_terminal_command(cwd: &str) -> Result<String, String> {
+  let valid = validate_shell_cwd(cwd)?;
+  Ok(format!("cd {} && clear", shell_single_quote(valid)))
+}
+
+/// Build an injection-safe `ssh -t` command to open a remote session directory in an external terminal.
+/// When `docker_container` is `Some(non_empty)`, attaches into the container preferring `zsh -i` then `bash -i`.
+pub fn build_remote_terminal_command(
+  ssh_target: &str,
+  docker_container: Option<&str>,
+  remote_cwd: &str,
+) -> Result<String, String> {
+  let target = validate_ssh_target(ssh_target)?;
+  let cwd = validate_shell_cwd(remote_cwd)?;
+  let container_opt = docker_container.map(str::trim).filter(|s| !s.is_empty());
+
+  let remote_inner = if let Some(container_raw) = container_opt {
+    let container = validate_container_name(container_raw)?;
+    format!(
+      "docker exec -it -w {} {} sh -c 'if command -v zsh >/dev/null 2>&1; then exec zsh -i; else exec bash -i; fi'",
+      shell_single_quote(cwd),
+      shell_single_quote(container),
+    )
+  } else {
+    format!(
+      "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+      shell_single_quote(cwd)
+    )
+  };
+
+  Ok(format!(
+    "ssh -t -- {} {}",
+    shell_single_quote(target),
+    shell_single_quote(&remote_inner),
+  ))
+}
+
+/// Whether external native macOS terminal launch (iTerm2 / Terminal.app) is supported on this build.
+pub const fn can_open_external_terminal() -> bool {
+  cfg!(all(feature = "desktop", target_os = "macos"))
+}
+
+/// Detect whether iTerm2 is installed in `/Applications` or `~/Applications` on macOS.
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub fn is_iterm2_installed() -> bool {
+  use std::path::Path;
+  if Path::new("/Applications/iTerm.app").is_dir() {
+    return true;
+  }
+  if let Some(home) = std::env::var_os("HOME") {
+    let user_app = std::path::PathBuf::from(home).join("Applications/iTerm.app");
+    if user_app.is_dir() {
+      return true;
+    }
+  }
+  false
+}
+
+#[cfg(not(all(feature = "desktop", target_os = "macos")))]
+pub fn is_iterm2_installed() -> bool {
+  false
+}
+
+/// Resolve `ExternalTerminalApp::Auto` to iTerm2 (when installed) or macOS Terminal.app.
+pub fn resolve_external_terminal(pref: ExternalTerminalApp) -> ExternalTerminalApp {
+  match pref {
+    ExternalTerminalApp::Auto => {
+      if is_iterm2_installed() {
+        ExternalTerminalApp::ITerm2
+      } else {
+        ExternalTerminalApp::AppleTerminal
+      }
+    }
+    other => other,
+  }
+}
+
+/// Launch iTerm2 or macOS Terminal.app with `command` passed safely through AppleScript `on run argv`
+/// (zero string interpolation into AppleScript source).
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub fn open_in_external_terminal(
+  pref: ExternalTerminalApp,
+  command: &str,
+) -> Result<ExternalTerminalApp, String> {
+  let trimmed = command.trim();
+  if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+    return Err("External terminal command is empty or contains invalid line breaks".to_string());
+  }
+  let target = resolve_external_terminal(pref);
+  if cfg!(test) {
+    return Ok(target);
+  }
+
+  let script = match target {
+    ExternalTerminalApp::ITerm2 => {
+      "on run argv\n\
+         set cmd to item 1 of argv\n\
+         tell application id \"com.googlecode.iterm2\"\n\
+           activate\n\
+           set newWin to (create window with default profile)\n\
+           tell current session of newWin\n\
+             write text cmd\n\
+           end tell\n\
+         end tell\n\
+       end run"
+    }
+    ExternalTerminalApp::AppleTerminal | ExternalTerminalApp::Auto => {
+      "on run argv\n\
+         set cmd to item 1 of argv\n\
+         tell application id \"com.apple.Terminal\"\n\
+           activate\n\
+           do script cmd\n\
+         end tell\n\
+       end run"
+    }
+  };
+
+  let cmd_owned = trimmed.to_string();
+  let output = std::process::Command::new("/usr/bin/osascript")
+    .args(["-e", script, "--", &cmd_owned])
+    .stdin(std::process::Stdio::null())
+    .output()
+    .map_err(|err| format!("Failed to invoke osascript: {err}"))?;
+
+  if !output.status.success() {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    return Err(if stderr.is_empty() {
+      format!("External terminal launch exited with {}", output.status)
+    } else {
+      stderr
+    });
+  }
+  Ok(target)
+}
+
+#[cfg(not(all(feature = "desktop", target_os = "macos")))]
+pub fn open_in_external_terminal(
+  _pref: ExternalTerminalApp,
+  _command: &str,
+) -> Result<ExternalTerminalApp, String> {
+  Err("External terminal launch is only supported on macOS Desktop".to_string())
 }
 
 /// Format an AppleScript `display notification` snippet with strict string escaping.
@@ -1104,5 +1307,40 @@ mod tests {
     assert!(is_safe_local_reveal_path("/Users/alice/Downloads/session.md"));
     assert!(!is_safe_local_reveal_path(""));
     assert!(!is_safe_local_reveal_path("/tmp/bad\npath"));
+  }
+
+  #[test]
+  fn builds_injection_safe_external_terminal_commands() {
+    assert_eq!(shell_single_quote("/tmp/a'b"), "'/tmp/a'\\''b'");
+    assert_eq!(
+      build_local_terminal_command("/Users/alice/my project").expect("local cmd"),
+      "cd '/Users/alice/my project' && clear"
+    );
+    assert!(build_local_terminal_command("/tmp/bad\nrm -rf /").is_err());
+
+    assert!(validate_ssh_target("-oProxyCommand=id").is_err());
+    assert!(validate_ssh_target("host;id").is_err());
+    assert!(validate_ssh_target("user@box.example.com").is_ok());
+
+    assert!(validate_container_name("dsh-server").is_ok());
+    assert!(validate_container_name("-bad").is_err());
+    assert!(validate_container_name("bad;id").is_err());
+
+    let remote_docker = build_remote_terminal_command(
+      "dev-box",
+      Some("dsh-server"),
+      "/workspaces/app's dir",
+    )
+    .expect("remote docker cmd");
+    assert!(remote_docker.starts_with("ssh -t -- 'dev-box' "));
+    assert!(remote_docker.contains("docker exec -it -w"));
+    assert!(remote_docker.contains("dsh-server"));
+    assert!(remote_docker.contains("exec zsh -i"));
+
+    let remote_direct =
+      build_remote_terminal_command("dev-box", None, "/srv/app").expect("remote direct cmd");
+    assert!(remote_direct.starts_with("ssh -t -- 'dev-box' "));
+    assert!(!remote_direct.contains("docker exec"));
+    assert!(remote_direct.contains("cd '\\''/srv/app'\\''"));
   }
 }

@@ -964,6 +964,8 @@ flowchart LR
         bypass_proxy: false,
         auto_connect: false,
         notes: "Primary test node".into(),
+        ssh_target: String::new(),
+        docker_container: String::new(),
       };
       state.hosts.set(HostsStore {
         version: 1,

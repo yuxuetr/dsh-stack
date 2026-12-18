@@ -23,6 +23,10 @@ pub struct HostProfile {
   pub auto_connect: bool,
   #[serde(default)]
   pub notes: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub ssh_target: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub docker_container: String,
 }
 
 fn default_true() -> bool {
@@ -46,6 +50,8 @@ impl HostProfile {
       bypass_proxy,
       auto_connect: true,
       notes: String::new(),
+      ssh_target: String::new(),
+      docker_container: String::new(),
     }
   }
 
@@ -213,6 +219,8 @@ impl Default for HostsStore {
       bypass_proxy: false,
       auto_connect: true,
       notes: "公网 HTTPS/WSS 直连（经 TLS 反向代理）".to_string(),
+      ssh_target: String::new(),
+      docker_container: String::new(),
     };
     let remote_tunnel = HostProfile {
       id: "remote-tunnel".to_string(),
@@ -222,6 +230,8 @@ impl Default for HostsStore {
       bypass_proxy: true,
       auto_connect: false,
       notes: "ssh -N -L 23080:127.0.0.1:23080 <your-server>".to_string(),
+      ssh_target: String::new(),
+      docker_container: String::new(),
     };
     let local_dev = HostProfile {
       id: "local-dev".to_string(),
@@ -231,6 +241,8 @@ impl Default for HostsStore {
       bypass_proxy: true,
       auto_connect: false,
       notes: "本机直接启动的纯 API Server".to_string(),
+      ssh_target: String::new(),
+      docker_container: String::new(),
     };
     Self {
       version: 1,
@@ -392,6 +404,8 @@ impl HostsStore {
       bearer_token: token.unwrap_or_default(),
       auto_connect: true,
       notes: "由启动环境变量注入".to_string(),
+      ssh_target: String::new(),
+      docker_container: String::new(),
     };
     let id = profile.id.clone();
     self.upsert(profile);
@@ -811,6 +825,8 @@ mod storage {
       bearer_token: String::new(),
       auto_connect: true,
       notes: "同源浏览器托管（通过 HttpOnly SameSite=Strict Cookie 鉴权 HTTP 与 WSS）".to_string(),
+      ssh_target: String::new(),
+      docker_container: String::new(),
     };
     HostsStore {
       version: 1,
@@ -825,6 +841,7 @@ mod storage {
       session_rail_pct: None,
       workbench_pct: None,
       window_geometry: None,
+      terminal_appearance: crate::terminal_theme::TerminalAppearance::default(),
       hosts: vec![same_origin],
     }
   }

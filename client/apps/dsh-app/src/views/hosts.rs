@@ -30,6 +30,8 @@ struct HostFormState {
   base_url: String,
   bearer_token: String,
   notes: String,
+  ssh_target: String,
+  docker_container: String,
   bypass_proxy: bool,
   auto_connect: bool,
   show_token: bool,
@@ -44,6 +46,8 @@ impl HostFormState {
       base_url: "https://dsh.example.com".to_string(),
       bearer_token: String::new(),
       notes: String::new(),
+      ssh_target: String::new(),
+      docker_container: String::new(),
       bypass_proxy: false,
       auto_connect: true,
       show_token: false,
@@ -58,6 +62,8 @@ impl HostFormState {
       base_url: profile.base_url.clone(),
       bearer_token: profile.bearer_token.clone(),
       notes: profile.notes.clone(),
+      ssh_target: profile.ssh_target.clone(),
+      docker_container: profile.docker_container.clone(),
       bypass_proxy: profile.bypass_proxy,
       auto_connect: profile.auto_connect,
       show_token: false,
@@ -172,6 +178,8 @@ pub fn HostsView() -> Element {
         bypass_proxy: current.bypass_proxy,
         auto_connect: current.auto_connect,
         notes: current.notes.trim().to_string(),
+        ssh_target: current.ssh_target.trim().to_string(),
+        docker_container: current.docker_container.trim().to_string(),
       },
       None => {
         let mut created = HostProfile::new(
@@ -182,6 +190,8 @@ pub fn HostsView() -> Element {
         created.bypass_proxy = current.bypass_proxy;
         created.auto_connect = current.auto_connect;
         created.notes = current.notes.trim().to_string();
+        created.ssh_target = current.ssh_target.trim().to_string();
+        created.docker_container = current.docker_container.trim().to_string();
         created
       }
     };
@@ -1193,13 +1203,60 @@ pub fn HostsView() -> Element {
                 id: "host-notes",
                 size: InputSize::Sm,
                 placeholder: locale.pick(
-                  "例如：ssh -N -L 23080:127.0.0.1:23080 cu",
-                  "e.g. ssh -N -L 23080:127.0.0.1:23080 cu",
+                  "例如：ssh -N -L 23080:127.0.0.1:23080 <server>",
+                  "e.g. ssh -N -L 23080:127.0.0.1:23080 <server>",
                 ),
                 value: form.read().notes.clone(),
                 on_value_change: move |v| {
                   form.write().notes = v;
                 },
+              }
+            }
+
+            div { class: "grid gap-3 sm:grid-cols-2",
+              div { class: "grid gap-1.5",
+                Label { r#for: "host-ssh-target",
+                  if is_en {
+                    "SSH Host Alias (optional)"
+                  } else {
+                    "SSH 宿主机别名（可选）"
+                  }
+                }
+                Input {
+                  id: "host-ssh-target",
+                  size: InputSize::Sm,
+                  class: "dsh-mono",
+                  placeholder: locale.pick(
+                    "例如：my-server 或 user@host（外部终端直连用）",
+                    "e.g. my-server or user@host (for external terminal)",
+                  ),
+                  value: form.read().ssh_target.clone(),
+                  on_value_change: move |v| {
+                    form.write().ssh_target = v;
+                  },
+                }
+              }
+              div { class: "grid gap-1.5",
+                Label { r#for: "host-docker-container",
+                  if is_en {
+                    "Docker Container (optional)"
+                  } else {
+                    "Docker 容器名（可选）"
+                  }
+                }
+                Input {
+                  id: "host-docker-container",
+                  size: InputSize::Sm,
+                  class: "dsh-mono",
+                  placeholder: locale.pick(
+                    "默认 dsh-server；直连宿主机留空",
+                    "Default dsh-server; leave empty for bare host",
+                  ),
+                  value: form.read().docker_container.clone(),
+                  on_value_change: move |v| {
+                    form.write().docker_container = v;
+                  },
+                }
               }
             }
 
