@@ -302,6 +302,31 @@ pub fn App() -> Element {
   let mut last_menu_locale = use_signal(|| *state.locale.peek());
   let mut last_pending_count = use_signal(|| 0usize);
 
+  // macOS Desktop first-run auto-sync: adopt the user's active iTerm2 / Terminal.app
+  // color palette & Nerd Font once when `terminalAppearance` is still at untouched defaults.
+  #[cfg(all(feature = "desktop", target_os = "macos", not(test)))]
+  use_effect(move || {
+    if !state.terminal_appearance.peek().needs_macos_auto_sync() {
+      return;
+    }
+    spawn(async move {
+      let (tx, rx) = tokio::sync::oneshot::channel();
+      let _ = std::thread::Builder::new()
+        .name("dsh-autosync-term-theme".to_string())
+        .spawn(move || {
+          let _ = tx.send(crate::terminal_theme::detect_macos_terminal_themes());
+        });
+      if let Ok(found) = rx.await
+        && let Some(best) = found.first()
+        && state.terminal_appearance.peek().needs_macos_auto_sync()
+      {
+        let mut next = state.terminal_appearance.peek().clone();
+        next.apply_imported(best);
+        state.set_terminal_appearance(next);
+      }
+    });
+  });
+
   // Register the PWA Service Worker once on Web (WASM) over HTTPS / localhost.
   // Pure WebIDL binding via `web-sys`; zero inline JS / zero `eval`.
   #[cfg(target_arch = "wasm32")]

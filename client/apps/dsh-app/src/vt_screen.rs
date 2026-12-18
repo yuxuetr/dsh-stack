@@ -88,18 +88,17 @@ impl CellStyle {
     self.to_inline_css_with_palette(cursor_cell, &TerminalPalette::github_dark())
   }
 
-  /// Build a compact inline CSS string using `palette` (safe static tokens + hex values only).
+  /// Build a complete inline CSS string using `palette` (safe static tokens + hex values only).
+  ///
+  /// Always emits all 6 managed properties (`color`, `background-color`, `font-weight`,
+  /// `opacity`, `font-style`, `text-decoration`) so Dioxus's `style` attribute patching never
+  /// retains stale cursor/background/attribute properties when reusing keyed `<span>` nodes.
   pub fn to_inline_css_with_palette(self, cursor_cell: bool, palette: &TerminalPalette) -> String {
     let mut fg = self.fg;
     let bg = self.bg;
-    let mut css = String::new();
 
-    if cursor_cell && !self.inverse {
-      css.push_str("color:");
-      css.push_str(&palette.cursor_text);
-      css.push_str(";background-color:");
-      css.push_str(&palette.cursor);
-      css.push(';');
+    let (fg_css, bg_css) = if cursor_cell && !self.inverse {
+      (palette.cursor_text.clone(), palette.cursor.clone())
     } else if self.inverse ^ cursor_cell {
       let fg_hex = bg
         .to_css_hex_with_palette(palette)
@@ -107,43 +106,33 @@ impl CellStyle {
       let bg_hex = fg
         .to_css_hex_with_palette(palette)
         .unwrap_or_else(|| palette.fg.clone());
-      css.push_str("color:");
-      css.push_str(&fg_hex);
-      css.push_str(";background-color:");
-      css.push_str(&bg_hex);
-      css.push(';');
+      (fg_hex, bg_hex)
     } else {
       if self.bold && let TermColor::Indexed(i) = fg && i < 8 {
         fg = TermColor::Indexed(i + 8);
       }
-      if let Some(hex) = fg.to_css_hex_with_palette(palette) {
-        css.push_str("color:");
-        css.push_str(&hex);
-        css.push(';');
-      }
-      if let Some(hex) = bg.to_css_hex_with_palette(palette) {
-        css.push_str("background-color:");
-        css.push_str(&hex);
-        css.push(';');
-      }
-    }
+      let fg_hex = fg
+        .to_css_hex_with_palette(palette)
+        .unwrap_or_else(|| "inherit".to_string());
+      let bg_hex = bg
+        .to_css_hex_with_palette(palette)
+        .unwrap_or_else(|| "transparent".to_string());
+      (fg_hex, bg_hex)
+    };
 
-    if self.bold {
-      css.push_str("font-weight:700;");
-    }
-    if self.dim {
-      css.push_str("opacity:0.7;");
-    }
-    if self.italic {
-      css.push_str("font-style:italic;");
-    }
-    match (self.underline, self.strike) {
-      (true, true) => css.push_str("text-decoration:underline line-through;"),
-      (true, false) => css.push_str("text-decoration:underline;"),
-      (false, true) => css.push_str("text-decoration:line-through;"),
-      (false, false) => {}
-    }
-    css
+    let weight = if self.bold { "700" } else { "400" };
+    let opacity = if self.dim { "0.72" } else { "1" };
+    let font_style = if self.italic { "italic" } else { "normal" };
+    let decoration = match (self.underline, self.strike) {
+      (true, true) => "underline line-through",
+      (true, false) => "underline",
+      (false, true) => "line-through",
+      (false, false) => "none",
+    };
+
+    format!(
+      "color:{fg_css};background-color:{bg_css};font-weight:{weight};opacity:{opacity};font-style:{font_style};text-decoration:{decoration};"
+    )
   }
 }
 
@@ -1452,7 +1441,29 @@ mod tests {
     };
     let css = style.to_inline_css_with_palette(false, &pal);
     assert!(css.contains("color:#f7768e;"));
+    assert!(css.contains("background-color:transparent;"));
     let cursor_css = style.to_inline_css_with_palette(true, &pal);
     assert!(cursor_css.contains("background-color:#c0caf5;"));
+  }
+
+  #[test]
+  fn emits_explicit_reset_css_properties_to_prevent_dioxus_style_bleed() {
+    let pal = TerminalPalette::github_dark();
+    let plain = CellStyle::default().to_inline_css_with_palette(false, &pal);
+    assert!(plain.contains("color:inherit;"));
+    assert!(plain.contains("background-color:transparent;"));
+    assert!(plain.contains("font-weight:400;"));
+    assert!(plain.contains("opacity:1;"));
+    assert!(plain.contains("font-style:normal;"));
+    assert!(plain.contains("text-decoration:none;"));
+
+    let green_cmd = CellStyle {
+      fg: TermColor::Indexed(2),
+      ..CellStyle::default()
+    }
+    .to_inline_css_with_palette(false, &pal);
+    assert!(green_cmd.contains("color:#3fb950;"));
+    assert!(green_cmd.contains("background-color:transparent;"));
+    assert!(!green_cmd.contains(&pal.cursor));
   }
 }

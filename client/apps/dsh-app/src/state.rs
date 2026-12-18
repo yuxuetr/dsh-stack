@@ -425,7 +425,8 @@ impl AppState {
   }
 
   /// Apply and persist terminal palette, Nerd Font stack, font size, line height, and external terminal app.
-  pub fn set_terminal_appearance(mut self, next: TerminalAppearance) {
+  pub fn set_terminal_appearance(mut self, mut next: TerminalAppearance) {
+    next.user_configured = true;
     let clean = next.sanitized();
     self.terminal_appearance.set(clean.clone());
     self.hosts.write().terminal_appearance = clean;

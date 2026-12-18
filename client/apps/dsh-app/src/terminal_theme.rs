@@ -12,17 +12,18 @@ pub const DEFAULT_TERMINAL_THEME_ID: &str = "github-dark";
 pub const CUSTOM_TERMINAL_THEME_ID: &str = "custom";
 pub const DEFAULT_TERMINAL_FONT_SIZE_PX: u8 = 13;
 pub const MIN_TERMINAL_FONT_SIZE_PX: u8 = 10;
-pub const MAX_TERMINAL_FONT_SIZE_PX: u8 = 22;
+pub const MAX_TERMINAL_FONT_SIZE_PX: u8 = 24;
 pub const DEFAULT_TERMINAL_LINE_HEIGHT_PCT: u8 = 120;
 pub const MIN_TERMINAL_LINE_HEIGHT_PCT: u8 = 100;
 pub const MAX_TERMINAL_LINE_HEIGHT_PCT: u8 = 160;
 
 /// Nerd-Font-first monospace fallback stack so Starship Powerline glyphs and dev icons render cleanly.
-pub const NERD_FONT_FALLBACK_STACK: &str = "\"JetBrainsMono Nerd Font\", \"JetBrainsMono Nerd Font Mono\", \"MesloLGS NF\", \"FiraCode Nerd Font\", \"Hack Nerd Font\", \"Symbols Nerd Font Mono\", \"JetBrains Mono\", \"SF Mono\", ui-monospace, Menlo, Monaco, Consolas, monospace";
+pub const NERD_FONT_FALLBACK_STACK: &str = "\"Monaco Nerd Font\", \"Monaco Nerd Font Mono\", \"JetBrainsMono Nerd Font\", \"JetBrainsMono Nerd Font Mono\", \"MesloLGS NF\", \"FiraCode Nerd Font\", \"Hack Nerd Font\", \"Symbols Nerd Font Mono\", \"JetBrains Mono\", \"SF Mono\", ui-monospace, Menlo, Monaco, Consolas, monospace";
 
 /// Curated quick-select font presets for the terminal appearance panel.
-pub const TERMINAL_FONT_PRESETS: [(&str, &str); 6] = [
+pub const TERMINAL_FONT_PRESETS: [(&str, &str); 7] = [
   ("Auto (Nerd Font)", ""),
+  ("Monaco Nerd Font", "Monaco Nerd Font"),
   ("JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font"),
   ("MesloLGS NF", "MesloLGS NF"),
   ("FiraCode Nerd Font", "FiraCode Nerd Font"),
@@ -354,6 +355,12 @@ pub struct ImportedTerminalTheme {
   pub font_family: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub font_size_px: Option<u8>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub line_height_pct: Option<u8>,
+}
+
+fn is_false(v: &bool) -> bool {
+  !*v
 }
 
 /// Persisted client terminal appearance preferences (stored inside `HostsStore`).
@@ -374,6 +381,8 @@ pub struct TerminalAppearance {
   pub line_height_pct: u8,
   #[serde(default)]
   pub external_terminal: ExternalTerminalApp,
+  #[serde(default, skip_serializing_if = "is_false")]
+  pub user_configured: bool,
 }
 
 fn default_theme_id() -> String {
@@ -398,11 +407,22 @@ impl Default for TerminalAppearance {
       font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
       line_height_pct: DEFAULT_TERMINAL_LINE_HEIGHT_PCT,
       external_terminal: ExternalTerminalApp::Auto,
+      user_configured: false,
     }
   }
 }
 
 impl TerminalAppearance {
+  /// Returns `true` when the appearance is still the untouched initial default,
+  /// allowing macOS Desktop to auto-sync the user's default iTerm2 / Terminal.app profile once.
+  pub fn needs_macos_auto_sync(&self) -> bool {
+    !self.user_configured
+      && self.theme_id == DEFAULT_TERMINAL_THEME_ID
+      && self.custom_palette.is_none()
+      && self.font_family.is_empty()
+      && self.font_size_px == DEFAULT_TERMINAL_FONT_SIZE_PX
+      && self.line_height_pct == DEFAULT_TERMINAL_LINE_HEIGHT_PCT
+  }
   /// Clamp numeric knobs and scrub unsafe CSS characters.
   pub fn sanitized(mut self) -> Self {
     let tid = self.theme_id.trim().to_ascii_lowercase();
@@ -465,7 +485,7 @@ impl TerminalAppearance {
     }
   }
 
-  /// Inline CSS for the terminal canvas container (`background-color`, `color`, `font-family`, `font-size`, `line-height`).
+  /// Inline CSS for the terminal canvas container (palette, Nerd Font stack, crisp macOS antialiasing).
   pub fn canvas_style_css(&self) -> String {
     let pal = self.effective_palette();
     let font = self.effective_font_family_css();
@@ -478,7 +498,7 @@ impl TerminalAppearance {
         .clamp(MIN_TERMINAL_LINE_HEIGHT_PCT, MAX_TERMINAL_LINE_HEIGHT_PCT),
     ) / 100.0;
     format!(
-      "background-color:{};color:{};font-family:{};font-size:{}px;line-height:{:.2};",
+      "background-color:{};color:{};font-family:{};font-size:{}px;line-height:{:.2};-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;font-variant-ligatures:contextual;font-feature-settings:\"liga\" 1,\"calt\" 1;font-kerning:none;tab-size:8;",
       pal.bg, pal.fg, font, size, lh
     )
   }
@@ -489,7 +509,7 @@ impl TerminalAppearance {
     format!("background-color:{};color:{};", pal.header_bg_hex(), pal.fg)
   }
 
-  /// Apply an imported iTerm2 / Terminal.app / `.itermcolors` theme (including font if detected).
+  /// Apply an imported iTerm2 / Terminal.app / `.itermcolors` theme (including font & line height if detected).
   pub fn apply_imported(&mut self, imported: &ImportedTerminalTheme) {
     self.theme_id = CUSTOM_TERMINAL_THEME_ID.to_string();
     self.custom_name = Some(format!("{} · {}", imported.source, imported.name));
@@ -503,6 +523,10 @@ impl TerminalAppearance {
     if let Some(size) = imported.font_size_px {
       self.font_size_px = size.clamp(MIN_TERMINAL_FONT_SIZE_PX, MAX_TERMINAL_FONT_SIZE_PX);
     }
+    if let Some(lh) = imported.line_height_pct {
+      self.line_height_pct = lh.clamp(MIN_TERMINAL_LINE_HEIGHT_PCT, MAX_TERMINAL_LINE_HEIGHT_PCT);
+    }
+    self.user_configured = true;
   }
 
   /// Estimate character cell dimensions `(char_width_px, line_height_px)` for auto-fit PTY resizing.
@@ -566,26 +590,40 @@ pub fn sanitize_font_name(raw: &str) -> String {
     .to_string()
 }
 
-/// Parse an iTerm2 font string like `"JetBrainsMonoNFM-Regular 13"` or `"MesloLGS NF 14"`
-/// into `(font_family, font_size_px)`.
-pub fn parse_iterm_font_spec(raw: &str) -> (Option<String>, Option<u8>) {
+/// Split an iTerm2 font string (`"MonacoNF 18"`, `"JetBrainsMonoNFM-Regular 14"`)
+/// into `(raw_postscript_name, font_size_px)`.
+fn split_iterm_font_spec(raw: &str) -> (Option<&str>, Option<u8>) {
   let trimmed = raw.trim();
   if trimmed.is_empty() {
     return (None, None);
   }
   let (name_part, size_part) = match trimmed.rsplit_once(' ') {
     Some((head, tail)) => match tail.parse::<f64>() {
-      Ok(sz) if sz.is_finite() && (6.0..=48.0).contains(&sz) => {
-        (head.trim(), Some(sz.round().clamp(10.0, 22.0) as u8))
-      }
+      Ok(sz) if sz.is_finite() && (6.0..=48.0).contains(&sz) => (
+        head.trim(),
+        Some(
+          sz.round()
+            .clamp(f64::from(MIN_TERMINAL_FONT_SIZE_PX), f64::from(MAX_TERMINAL_FONT_SIZE_PX))
+            as u8,
+        ),
+      ),
       _ => (trimmed, None),
     },
     None => (trimmed, None),
   };
+  let name = (!name_part.is_empty()).then_some(name_part);
+  (name, size_part)
+}
 
-  let normalized = normalize_macos_postscript_font(name_part);
-  let clean = sanitize_font_name(&normalized);
-  (if clean.is_empty() { None } else { Some(clean) }, size_part)
+/// Parse an iTerm2 font string like `"JetBrainsMonoNFM-Regular 13"` or `"MonacoNF 18"`
+/// into `(font_family, font_size_px)`.
+pub fn parse_iterm_font_spec(raw: &str) -> (Option<String>, Option<u8>) {
+  let (name_opt, size_part) = split_iterm_font_spec(raw);
+  let family = name_opt
+    .map(normalize_macos_postscript_font)
+    .map(|n| sanitize_font_name(&n))
+    .filter(|s| !s.is_empty());
+  (family, size_part)
 }
 
 /// Map common macOS PostScript font names stored in iTerm2 plists to CSS-friendly font families.
@@ -598,6 +636,8 @@ fn normalize_macos_postscript_font(ps_name: &str) -> String {
     .trim_end_matches("-Roman");
 
   match stripped {
+    "MonacoNFM" | "MonacoNerdFontMono" => "Monaco Nerd Font Mono".to_string(),
+    "MonacoNF" | "MonacoNerdFont" => "Monaco Nerd Font".to_string(),
     "JetBrainsMonoNFM" | "JetBrainsMonoNerdFontMono" => "JetBrainsMono Nerd Font Mono".to_string(),
     "JetBrainsMonoNF" | "JetBrainsMonoNerdFont" => "JetBrainsMono Nerd Font".to_string(),
     "MesloLGS-NF" | "MesloLGSNF" | "MesloLGSNerdFont" => "MesloLGS NF".to_string(),
@@ -608,7 +648,23 @@ fn normalize_macos_postscript_font(ps_name: &str) -> String {
     "CaskaydiaCoveNFM" | "CaskaydiaCoveNerdFontMono" => "CaskaydiaCove Nerd Font Mono".to_string(),
     "CaskaydiaCoveNF" | "CaskaydiaCoveNerdFont" => "CaskaydiaCove Nerd Font".to_string(),
     "SFMono" => "SF Mono".to_string(),
-    other => other.replace("NerdFontMono", " Nerd Font Mono").replace("NerdFont", " Nerd Font"),
+    other => {
+      if let Some(base) = other.strip_suffix("NFM")
+        && !base.is_empty()
+        && !base.ends_with(' ')
+      {
+        format!("{base} Nerd Font Mono")
+      } else if let Some(base) = other.strip_suffix("NF")
+        && !base.is_empty()
+        && !base.ends_with(' ')
+      {
+        format!("{base} Nerd Font")
+      } else {
+        other
+          .replace("NerdFontMono", " Nerd Font Mono")
+          .replace("NerdFont", " Nerd Font")
+      }
+    }
   }
 }
 
@@ -968,12 +1024,20 @@ pub fn parse_itermcolors_xml(
     palette,
     font_family: None,
     font_size_px: None,
+    line_height_pct: None,
   })
 }
 
 /// Parse an XML1-converted `com.googlecode.iterm2.plist`, returning all profiles (default first)
 /// and any saved `Custom Color Presets`.
 pub fn parse_iterm2_plist_xml(xml: &str) -> Result<Vec<ImportedTerminalTheme>, String> {
+  parse_iterm2_plist_xml_with_fonts(xml, &BTreeMap::new())
+}
+
+fn parse_iterm2_plist_xml_with_fonts(
+  xml: &str,
+  coretext_families: &BTreeMap<String, String>,
+) -> Result<Vec<ImportedTerminalTheme>, String> {
   let mut parser = XmlPlistParser::new(xml);
   let root = parser.parse_root()?;
   let dict = root
@@ -1004,11 +1068,29 @@ pub fn parse_iterm2_plist_xml(xml: &str) -> Result<Vec<ImportedTerminalTheme>, S
       let is_default = default_guid
         .as_deref()
         .is_some_and(|dg| guid == Some(dg));
-      let (font_family, font_size_px) = bm
+      let (raw_ps, font_size_px) = bm
         .get("Normal Font")
         .and_then(PlistValue::as_str)
-        .map(parse_iterm_font_spec)
+        .map(split_iterm_font_spec)
         .unwrap_or((None, None));
+      let font_family = raw_ps.and_then(|ps| {
+        let resolved = coretext_families
+          .get(ps)
+          .cloned()
+          .unwrap_or_else(|| normalize_macos_postscript_font(ps));
+        let clean = sanitize_font_name(&resolved);
+        (!clean.is_empty()).then_some(clean)
+      });
+      let line_height_pct = bm
+        .get("Vertical Spacing")
+        .and_then(PlistValue::as_f64)
+        .filter(|v| v.is_finite() && (0.7..=2.0).contains(v))
+        .map(|vs| {
+          (vs * 125.0).round().clamp(
+            f64::from(MIN_TERMINAL_LINE_HEIGHT_PCT),
+            f64::from(MAX_TERMINAL_LINE_HEIGHT_PCT),
+          ) as u8
+        });
       out.push(ImportedTerminalTheme {
         source: "iTerm2".to_string(),
         name: if name.is_empty() {
@@ -1020,6 +1102,7 @@ pub fn parse_iterm2_plist_xml(xml: &str) -> Result<Vec<ImportedTerminalTheme>, S
         palette,
         font_family,
         font_size_px,
+        line_height_pct,
       });
     }
   }
@@ -1039,6 +1122,7 @@ pub fn parse_iterm2_plist_xml(xml: &str) -> Result<Vec<ImportedTerminalTheme>, S
           palette,
           font_family: None,
           font_size_px: None,
+          line_height_pct: None,
         });
       }
     }
@@ -1047,6 +1131,70 @@ pub fn parse_iterm2_plist_xml(xml: &str) -> Result<Vec<ImportedTerminalTheme>, S
   // Sort default bookmark first, preserving remaining order.
   out.sort_by_key(|t| (!t.is_default, t.source != "iTerm2"));
   Ok(out)
+}
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+fn collect_iterm2_postscript_fonts(xml: &str) -> Vec<String> {
+  let mut parser = XmlPlistParser::new(xml);
+  let Ok(root) = parser.parse_root() else {
+    return Vec::new();
+  };
+  let Some(dict) = root.as_dict() else {
+    return Vec::new();
+  };
+  let Some(bookmarks) = dict.get("New Bookmarks").and_then(PlistValue::as_array) else {
+    return Vec::new();
+  };
+  let mut unique = Vec::new();
+  for item in bookmarks {
+    if let Some(bm) = item.as_dict()
+      && let Some(spec) = bm.get("Normal Font").and_then(PlistValue::as_str)
+      && let (Some(ps), _) = split_iterm_font_spec(spec)
+      && !unique.iter().any(|existing: &String| existing == ps)
+    {
+      unique.push(ps.to_string());
+    }
+  }
+  unique
+}
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+fn resolve_macos_postscript_font_families(ps_names: &[String]) -> BTreeMap<String, String> {
+  use std::process::Command;
+
+  if ps_names.is_empty() {
+    return BTreeMap::new();
+  }
+  const FONT_JXA: &str = r#"
+ObjC.import("AppKit");
+function run(argv) {
+  var out = {};
+  for (var i = 0; i < argv.length; i++) {
+    var ps = argv[i];
+    if (!ps) continue;
+    var f = $.NSFont.fontWithNameSize(ps, 14);
+    if (f && !f.isNil()) {
+      var fam = ObjC.unwrap(f.familyName);
+      if (fam) out[ps] = fam;
+    }
+  }
+  return JSON.stringify(out);
+}
+"#;
+  let Ok(output) = Command::new("/usr/bin/osascript")
+    .args(["-l", "JavaScript", "-e", FONT_JXA, "--"])
+    .args(ps_names)
+    .output()
+  else {
+    return BTreeMap::new();
+  };
+  if !output.status.success() {
+    return BTreeMap::new();
+  }
+  let Ok(json) = String::from_utf8(output.stdout) else {
+    return BTreeMap::new();
+  };
+  serde_json::from_str::<BTreeMap<String, String>>(&json).unwrap_or_default()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1120,7 +1268,12 @@ pub fn parse_terminal_app_json(json: &str) -> Result<Vec<ImportedTerminalTheme>,
     let font_size_px = item
       .font_size
       .filter(|v| v.is_finite() && (6.0..=48.0).contains(v))
-      .map(|v| v.round().clamp(10.0, 22.0) as u8);
+      .map(|v| {
+        v.round().clamp(
+          f64::from(MIN_TERMINAL_FONT_SIZE_PX),
+          f64::from(MAX_TERMINAL_FONT_SIZE_PX),
+        ) as u8
+      });
     out.push(ImportedTerminalTheme {
       source: "Terminal.app".to_string(),
       name: item.name,
@@ -1136,6 +1289,7 @@ pub fn parse_terminal_app_json(json: &str) -> Result<Vec<ImportedTerminalTheme>,
       .sanitized(),
       font_family,
       font_size_px,
+      line_height_pct: None,
     });
   }
   out.sort_by_key(|t| !t.is_default);
@@ -1159,7 +1313,8 @@ pub fn detect_macos_terminal_themes() -> Vec<ImportedTerminalTheme> {
   };
   let prefs = home.join("Library/Preferences");
 
-  // 1. iTerm2 (`com.googlecode.iterm2.plist`) converted to XML1 via Apple's built-in `plutil`.
+  // 1. iTerm2 (`com.googlecode.iterm2.plist`) converted to XML1 via Apple's built-in `plutil`,
+  //    resolving PostScript font names (e.g. `MonacoNF`) via CoreText `NSFont.familyName`.
   let iterm_plist = prefs.join("com.googlecode.iterm2.plist");
   if iterm_plist.is_file()
     && let Ok(output) = Command::new("/usr/bin/plutil")
@@ -1168,9 +1323,12 @@ pub fn detect_macos_terminal_themes() -> Vec<ImportedTerminalTheme> {
       .output()
     && output.status.success()
     && let Ok(xml) = String::from_utf8(output.stdout)
-    && let Ok(mut parsed) = parse_iterm2_plist_xml(&xml)
   {
-    results.append(&mut parsed);
+    let ps_fonts = collect_iterm2_postscript_fonts(&xml);
+    let resolved = resolve_macos_postscript_font_families(&ps_fonts);
+    if let Ok(mut parsed) = parse_iterm2_plist_xml_with_fonts(&xml, &resolved) {
+      results.append(&mut parsed);
+    }
   }
 
   // 2. macOS Terminal.app (`com.apple.Terminal.plist`) decoded via AppKit `NSKeyedUnarchiver`.
@@ -1391,7 +1549,9 @@ mod tests {
     let css = app.canvas_style_css();
     assert!(css.contains("background-color:#1a1b26;"));
     assert!(css.contains("color:#c0caf5;"));
+    assert!(css.contains("Monaco Nerd Font"));
     assert!(css.contains("JetBrainsMono Nerd Font"));
+    assert!(css.contains("-webkit-font-smoothing:antialiased;"));
     assert_eq!(TerminalPalette::osc_rgb_spec("#1a1b26"), "rgb:1a1a/1b1b/2626");
 
     let custom = ImportedTerminalTheme {
@@ -1400,12 +1560,34 @@ mod tests {
       is_default: true,
       palette: TerminalPalette::dracula(),
       font_family: Some("FiraCode Nerd Font".to_string()),
-      font_size_px: Some(14),
+      font_size_px: Some(18),
+      line_height_pct: Some(125),
     };
     app.apply_imported(&custom);
     assert_eq!(app.theme_id, CUSTOM_TERMINAL_THEME_ID);
     assert_eq!(app.effective_palette().bg, "#282a36");
     assert_eq!(app.font_family, "FiraCode Nerd Font");
-    assert_eq!(app.font_size_px, 14);
+    assert_eq!(app.font_size_px, 18);
+    assert_eq!(app.line_height_pct, 125);
+    assert!(app.user_configured);
+    assert!(!app.needs_macos_auto_sync());
+  }
+
+  #[test]
+  fn maps_monaconf_and_generic_nf_postscript_fonts_and_auto_sync_gate() {
+    assert_eq!(
+      parse_iterm_font_spec("MonacoNF 18"),
+      (Some("Monaco Nerd Font".to_string()), Some(18))
+    );
+    assert_eq!(
+      parse_iterm_font_spec("IosevkaTermNFM-Regular 15"),
+      (Some("IosevkaTerm Nerd Font Mono".to_string()), Some(15))
+    );
+    assert!(TerminalAppearance::default().needs_macos_auto_sync());
+    let manual = TerminalAppearance {
+      user_configured: true,
+      ..TerminalAppearance::default()
+    };
+    assert!(!manual.needs_macos_auto_sync());
   }
 }

@@ -572,8 +572,8 @@ pub fn TerminalAppearancePanel() -> Element {
             }
             p { class: "text-[11px] text-muted-foreground",
               {locale.pick(
-                "推荐 1.15–1.20 保持 Starship Powerline 紧凑无缝。",
-                "1.15–1.20 keeps Starship Powerline glyphs crisp.",
+                "推荐 1.20–1.25 保持 Starship 图标与行距舒适。",
+                "1.20–1.25 keeps Starship glyphs and vertical rhythm crisp.",
               )}
             }
           }
@@ -842,6 +842,8 @@ fn TerminalPanel(session_id: String) -> Element {
   let mut show_ssh_prompt = use_signal(|| false);
   let mut ssh_target_draft = use_signal(String::new);
   let mut ssh_container_draft = use_signal(|| "dsh-server".to_string());
+  let mut show_extra_keys = use_signal(|| false);
+  let mut show_cmd_bar = use_signal(|| false);
 
   let send_terminal_bytes = move |data: String| {
     let mut err_sig = error_msg;
@@ -1185,11 +1187,12 @@ fn TerminalPanel(session_id: String) -> Element {
   let canvas_css = appearance.canvas_style_css();
   let header_css = appearance.header_style_css();
   let ext_btn_label = external_terminal_button_label(appearance.external_terminal, locale);
+  let theme_meta_label = format!("{} · {}px", appearance.active_theme_label(), appearance.font_size_px);
 
   rsx! {
     div { class: "grid gap-4 lg:grid-cols-12",
       // Left terminal list + create controls
-      div { class: "lg:col-span-4 space-y-3",
+      div { class: "lg:col-span-3 space-y-3",
         Card { class: "shadow-none",
           CardHeader { class: "p-4 pb-2",
             CardTitle { class: "text-sm",
@@ -1318,8 +1321,8 @@ fn TerminalPanel(session_id: String) -> Element {
         }
       }
 
-      // Right terminal viewport + interactive command bar
-      div { class: "lg:col-span-8 space-y-3",
+      // Right terminal viewport + compact native-style chrome
+      div { class: "lg:col-span-9 space-y-3",
         if let Some(err) = error_msg.read().clone() {
           Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-3",
             AlertDescription { class: "text-xs", "{err}" }
@@ -1327,7 +1330,7 @@ fn TerminalPanel(session_id: String) -> Element {
         }
 
         Card { class: "shadow-none overflow-hidden",
-          CardHeader { class: "p-3 sm:p-4 border-b border-border",
+          CardHeader { class: "px-3 py-2.5 border-b border-border",
             div { class: "flex flex-wrap items-center justify-between gap-2",
               div { class: "min-w-0 flex items-center gap-2",
                 if let Some(info) = &current_info {
@@ -1338,10 +1341,8 @@ fn TerminalPanel(session_id: String) -> Element {
                     size: BadgeSize::Xs,
                     "{info.state}"
                   }
-                  Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
-                    if writable() {
-                      {locale.pick("可写", "Writable")}
-                    } else {
+                  if !writable() {
+                    Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
                       "{locale.pick(\"只读\", \"Read-only\")} ({info.control})"
                     }
                   }
@@ -1353,8 +1354,6 @@ fn TerminalPanel(session_id: String) -> Element {
               }
               if let Some(tid) = selected_tid.clone() {
                 {
-                  let (cur_cols, cur_rows) = term_dims();
-                  let size_key = format!("{cur_cols}x{cur_rows}");
                   let ext_cwd = current_info
                     .as_ref()
                     .map(|i| i.cwd.clone())
@@ -1398,32 +1397,6 @@ fn TerminalPanel(session_id: String) -> Element {
                           "{ext_btn_label}"
                         }
                       }
-                      div { class: "w-24",
-                        NativeSelect {
-                          size: NativeSelectSize::Sm,
-                          "aria-label": locale.pick("终端尺寸", "Terminal size"),
-                          on_value_change: move |val: String| {
-                            if let Some((c_s, r_s)) = val.split_once('x')
-                              && let (Ok(c), Ok(r)) = (c_s.parse::<u16>(), r_s.parse::<u16>())
-                            {
-                              send_terminal_resize(c, r);
-                            }
-                          },
-                          for (label, cols, rows) in TERMINAL_SIZE_PRESETS.iter() {
-                            {
-                              let opt = format!("{cols}x{rows}");
-                              rsx! {
-                                NativeSelectOption {
-                                  key: "{opt}",
-                                  value: opt.clone(),
-                                  selected: size_key == opt,
-                                  "{label}"
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
                       Button {
                         variant: ButtonVariant::Outline,
                         size: ButtonSize::Xs,
@@ -1457,36 +1430,6 @@ fn TerminalPanel(session_id: String) -> Element {
                         "Ctrl+C"
                       }
                       Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Xs,
-                        class: "whitespace-nowrap shrink-0",
-                        disabled: !is_attached || !writable(),
-                        onclick: move |_| send_terminal_bytes("\x04".to_string()),
-                        "Ctrl+D"
-                      }
-                      Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Xs,
-                        class: "whitespace-nowrap shrink-0",
-                        disabled: !is_attached || !writable(),
-                        onclick: move |_| send_terminal_bytes("\t".to_string()),
-                        "Tab"
-                      }
-                      Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Xs,
-                        disabled: !is_attached || !writable(),
-                        onclick: move |_| send_terminal_bytes("\x1b[A".to_string()),
-                        "↑"
-                      }
-                      Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Xs,
-                        disabled: !is_attached || !writable(),
-                        onclick: move |_| send_terminal_bytes("\x1b[B".to_string()),
-                        "↓"
-                      }
-                      Button {
                         variant: ButtonVariant::Ghost,
                         size: ButtonSize::Xs,
                         class: "whitespace-nowrap shrink-0",
@@ -1518,6 +1461,16 @@ fn TerminalPanel(session_id: String) -> Element {
                         {locale.pick("清屏", "Clear")}
                       }
                       Button {
+                        variant: if show_extra_keys() { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                        size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
+                        onclick: move |_| {
+                          let cur = *show_extra_keys.peek();
+                          show_extra_keys.set(!cur);
+                        },
+                        {locale.pick("按键/尺寸", "Keys/Size")}
+                      }
+                      Button {
                         variant: ButtonVariant::Destructive,
                         size: ButtonSize::Xs,
                         class: "whitespace-nowrap shrink-0",
@@ -1540,7 +1493,86 @@ fn TerminalPanel(session_id: String) -> Element {
                             }
                           });
                         },
-                        {locale.pick("关闭终端", "Close")}
+                        {locale.pick("关闭", "Close")}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            if show_extra_keys() && selected_tid.is_some() {
+              {
+                let (cur_cols, cur_rows) = term_dims();
+                let size_key = format!("{cur_cols}x{cur_rows}");
+                rsx! {
+                  div { class: "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2",
+                    div { class: "w-24",
+                      NativeSelect {
+                        size: NativeSelectSize::Sm,
+                        "aria-label": locale.pick("终端尺寸", "Terminal size"),
+                        on_value_change: move |val: String| {
+                          if let Some((c_s, r_s)) = val.split_once('x')
+                            && let (Ok(c), Ok(r)) = (c_s.parse::<u16>(), r_s.parse::<u16>())
+                          {
+                            send_terminal_resize(c, r);
+                          }
+                        },
+                        for (label, cols, rows) in TERMINAL_SIZE_PRESETS.iter() {
+                          {
+                            let opt = format!("{cols}x{rows}");
+                            rsx! {
+                              NativeSelectOption {
+                                key: "{opt}",
+                                value: opt.clone(),
+                                selected: size_key == opt,
+                                "{label}"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      disabled: !is_attached || !writable(),
+                      onclick: move |_| send_terminal_bytes("\x04".to_string()),
+                      "Ctrl+D"
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      disabled: !is_attached || !writable(),
+                      onclick: move |_| send_terminal_bytes("\t".to_string()),
+                      "Tab"
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      disabled: !is_attached || !writable(),
+                      onclick: move |_| send_terminal_bytes("\x1b[A".to_string()),
+                      "↑"
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      disabled: !is_attached || !writable(),
+                      onclick: move |_| send_terminal_bytes("\x1b[B".to_string()),
+                      "↓"
+                    }
+                    Button {
+                      variant: if show_cmd_bar() { ButtonVariant::Secondary } else { ButtonVariant::Outline },
+                      size: ButtonSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      onclick: move |_| {
+                        let cur = *show_cmd_bar.peek();
+                        show_cmd_bar.set(!cur);
+                      },
+                      if show_cmd_bar() {
+                        {locale.pick("隐藏命令输入栏", "Hide Command Bar")}
+                      } else {
+                        {locale.pick("显示命令输入栏", "Show Command Bar")}
                       }
                     }
                   }
@@ -1630,22 +1662,23 @@ fn TerminalPanel(session_id: String) -> Element {
               let lines = sc.rendered_lines(is_attached);
               rsx! {
                 div {
-                  class: "flex items-center justify-between border-b border-border/50 px-3 py-1 text-[10px] opacity-85",
+                  class: "flex items-center justify-between border-b border-white/10 px-4 py-1 text-[11px] opacity-80",
                   style: "{header_css}",
-                  span {
+                  span { class: "truncate",
                     if let Some(t) = osc_title {
-                      "ANSI VT100 · {t}"
+                      "{t}"
                     } else {
                       {locale.pick(
-                        "ANSI VT100 · 点击下方画布直接实时输入（Ctrl+C / Tab / 方向键）",
-                        "ANSI VT100 · Click canvas below to type live (Ctrl+C / Tab / Arrow keys)",
+                        "点击画布直接键入 · 支持 Ctrl+C / Tab / 方向键 / ⌘V 粘贴",
+                        "Click canvas to type live · Ctrl+C / Tab / Arrows / ⌘V Paste",
                       )}
                     }
                   }
-                  div { class: "flex items-center gap-2 dsh-mono",
+                  div { class: "flex shrink-0 items-center gap-2 dsh-mono text-[10px]",
                     if alt_mode {
                       span { class: "rounded bg-sky-500/20 px-1.5 py-0.5 text-sky-300", "ALT-SCREEN" }
                     }
+                    span { class: "hidden sm:inline opacity-75", "{theme_meta_label}" }
                     span { "{sc.cols()}×{sc.rows()}" }
                   }
                 }
@@ -1653,7 +1686,7 @@ fn TerminalPanel(session_id: String) -> Element {
                   tabindex: "0",
                   role: "textbox",
                   "aria-label": locale.pick("交互式 ANSI 虚拟终端", "Interactive ANSI virtual terminal"),
-                  class: "h-80 sm:h-[26rem] overflow-auto p-3.5 outline-none focus:ring-2 focus:ring-primary/60 focus:ring-inset select-text",
+                  class: "h-[30rem] sm:h-[36rem] xl:h-[42rem] overflow-auto p-4 outline-none focus:ring-1 focus:ring-primary/50 focus:ring-inset select-text",
                   style: "{canvas_css}",
                   onmounted: move |evt: MountedEvent| {
                     term_viewport.set(Some(evt.data()));
@@ -1724,7 +1757,7 @@ fn TerminalPanel(session_id: String) -> Element {
                     for (line_idx, line) in lines.iter().enumerate() {
                       div {
                         key: "{line_idx}",
-                        class: "min-h-[1.1em] whitespace-pre",
+                        class: "min-h-[1.2em] whitespace-pre",
                         if line.runs.is_empty() {
                           " "
                         } else {
@@ -1755,31 +1788,33 @@ fn TerminalPanel(session_id: String) -> Element {
               }
             }
 
-            div { class: "flex items-center gap-2 border-t border-border bg-card p-3",
-              Input {
-                size: InputSize::Sm,
-                class: "dsh-mono flex-1",
-                placeholder: locale.pick(
-                  "输入 Shell 命令并按 Enter 发送到远端 PTY...",
-                  "Enter a shell command and press Enter to send to remote PTY...",
-                ),
-                disabled: !is_attached || !writable(),
-                value: cmd_input(),
-                on_value_change: move |v: String| cmd_input.set(v),
-                onkeydown: move |evt: KeyboardEvent| {
-                  if evt.key() == Key::Enter {
-                    evt.prevent_default();
-                    submit_command();
-                  }
-                },
-              }
-              Button {
-                variant: ButtonVariant::Primary,
-                size: ButtonSize::Sm,
-                class: "whitespace-nowrap shrink-0",
-                disabled: !is_attached || !writable(),
-                onclick: move |_| submit_command(),
-                {locale.pick("执行", "Run")}
+            if show_cmd_bar() {
+              div { class: "flex items-center gap-2 border-t border-border bg-card p-2.5",
+                Input {
+                  size: InputSize::Sm,
+                  class: "dsh-mono flex-1",
+                  placeholder: locale.pick(
+                    "输入 Shell 命令并按 Enter 发送到远端 PTY...",
+                    "Enter a shell command and press Enter to send to remote PTY...",
+                  ),
+                  disabled: !is_attached || !writable(),
+                  value: cmd_input(),
+                  on_value_change: move |v: String| cmd_input.set(v),
+                  onkeydown: move |evt: KeyboardEvent| {
+                    if evt.key() == Key::Enter {
+                      evt.prevent_default();
+                      submit_command();
+                    }
+                  },
+                }
+                Button {
+                  variant: ButtonVariant::Primary,
+                  size: ButtonSize::Sm,
+                  class: "whitespace-nowrap shrink-0",
+                  disabled: !is_attached || !writable(),
+                  onclick: move |_| submit_command(),
+                  {locale.pick("执行", "Run")}
+                }
               }
             }
           }
@@ -1830,6 +1865,8 @@ pub fn LocalTerminalPanel() -> Element {
   let mut output_tick = use_signal(|| 0u64);
   let mut cmd_input = use_signal(String::new);
   let mut error_msg = use_signal(|| None::<String>);
+  let mut show_extra_keys = use_signal(|| false);
+  let mut show_cmd_bar = use_signal(|| false);
 
   let send_local_bytes = move |data: String| {
     let mut err_sig = error_msg;
@@ -1984,11 +2021,12 @@ pub fn LocalTerminalPanel() -> Element {
       )
     })
     .collect();
+  let theme_meta_label = format!("{} · {}px", appearance.active_theme_label(), appearance.font_size_px);
 
   rsx! {
     div { class: "grid gap-4 lg:grid-cols-12",
       // Left local shell launcher & session list
-      div { class: "lg:col-span-4 space-y-3",
+      div { class: "lg:col-span-3 space-y-3",
         Card { class: "shadow-none",
           CardHeader { class: "p-4 pb-2",
             CardTitle { class: "text-sm",
@@ -2169,7 +2207,7 @@ pub fn LocalTerminalPanel() -> Element {
       }
 
       // Right local PTY viewport
-      div { class: "lg:col-span-8 space-y-3",
+      div { class: "lg:col-span-9 space-y-3",
         if let Some(err) = error_msg.read().clone() {
           Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-3",
             AlertDescription { class: "text-xs", "{err}" }
@@ -2177,7 +2215,7 @@ pub fn LocalTerminalPanel() -> Element {
         }
 
         Card { class: "shadow-none overflow-hidden",
-          CardHeader { class: "p-3 sm:p-4 border-b border-border",
+          CardHeader { class: "px-3 py-2.5 border-b border-border",
             div { class: "flex flex-wrap items-center justify-between gap-2",
               div { class: "min-w-0 flex items-center gap-2",
                 if let Some((_id, title, cwd, exited)) = &active_meta {
@@ -2208,8 +2246,6 @@ pub fn LocalTerminalPanel() -> Element {
 
               if let Some((cur_id, _title, cur_cwd, _exited)) = active_meta.clone() {
                 {
-                  let (cur_cols, cur_rows) = term_dims();
-                  let size_key = format!("{cur_cols}x{cur_rows}");
                   let close_id = cur_id.clone();
                   let clear_id = cur_id.clone();
                   let copy_id = cur_id.clone();
@@ -2230,35 +2266,10 @@ pub fn LocalTerminalPanel() -> Element {
                           "{ext_btn_label}"
                         }
                       }
-                      div { class: "w-24",
-                        NativeSelect {
-                          size: NativeSelectSize::Sm,
-                          "aria-label": locale.pick("终端尺寸", "Terminal size"),
-                          on_value_change: move |val: String| {
-                            if let Some((c_s, r_s)) = val.split_once('x')
-                              && let (Ok(c), Ok(r)) = (c_s.parse::<u16>(), r_s.parse::<u16>())
-                            {
-                              resize_active_local(c, r);
-                            }
-                          },
-                          for (label, cols, rows) in TERMINAL_SIZE_PRESETS.iter() {
-                            {
-                              let opt = format!("{cols}x{rows}");
-                              rsx! {
-                                NativeSelectOption {
-                                  key: "{opt}",
-                                  value: opt.clone(),
-                                  selected: size_key == opt,
-                                  "{label}"
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
                       Button {
                         variant: ButtonVariant::Outline,
                         size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
                         disabled: !active_running,
                         onclick: move |_| fit_local_to_viewport(),
                         {locale.pick("适配窗口", "Fit")}
@@ -2266,6 +2277,7 @@ pub fn LocalTerminalPanel() -> Element {
                       Button {
                         variant: ButtonVariant::Outline,
                         size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
                         disabled: !active_running,
                         onclick: move |_| paste_local_clipboard(),
                         {locale.pick("粘贴", "Paste")}
@@ -2273,27 +2285,15 @@ pub fn LocalTerminalPanel() -> Element {
                       Button {
                         variant: ButtonVariant::Outline,
                         size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
                         disabled: !active_running,
                         onclick: move |_| send_local_bytes("\x03".to_string()),
                         "Ctrl+C"
                       }
                       Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Xs,
-                        disabled: !active_running,
-                        onclick: move |_| send_local_bytes("\x04".to_string()),
-                        "Ctrl+D"
-                      }
-                      Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Xs,
-                        disabled: !active_running,
-                        onclick: move |_| send_local_bytes("\t".to_string()),
-                        "Tab"
-                      }
-                      Button {
                         variant: ButtonVariant::Ghost,
                         size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
                         onclick: move |_| {
                           let text = sessions
                             .peek()
@@ -2322,6 +2322,7 @@ pub fn LocalTerminalPanel() -> Element {
                       Button {
                         variant: ButtonVariant::Ghost,
                         size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
                         onclick: move |_| {
                           let mut list = sessions.write();
                           if let Some(s) = list.iter_mut().find(|s| s.id == clear_id) {
@@ -2331,8 +2332,19 @@ pub fn LocalTerminalPanel() -> Element {
                         {locale.pick("清屏", "Clear")}
                       }
                       Button {
+                        variant: if show_extra_keys() { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                        size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
+                        onclick: move |_| {
+                          let cur = *show_extra_keys.peek();
+                          show_extra_keys.set(!cur);
+                        },
+                        {locale.pick("按键/尺寸", "Keys/Size")}
+                      }
+                      Button {
                         variant: ButtonVariant::Destructive,
                         size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
                         onclick: move |_| {
                           let next_sel = {
                             let mut list = sessions.write();
@@ -2344,7 +2356,86 @@ pub fn LocalTerminalPanel() -> Element {
                           };
                           active_id.set(next_sel);
                         },
-                        {locale.pick("关闭终端", "Close")}
+                        {locale.pick("关闭", "Close")}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            if show_extra_keys() && active_meta.is_some() {
+              {
+                let (cur_cols, cur_rows) = term_dims();
+                let size_key = format!("{cur_cols}x{cur_rows}");
+                rsx! {
+                  div { class: "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2",
+                    div { class: "w-24",
+                      NativeSelect {
+                        size: NativeSelectSize::Sm,
+                        "aria-label": locale.pick("终端尺寸", "Terminal size"),
+                        on_value_change: move |val: String| {
+                          if let Some((c_s, r_s)) = val.split_once('x')
+                            && let (Ok(c), Ok(r)) = (c_s.parse::<u16>(), r_s.parse::<u16>())
+                          {
+                            resize_active_local(c, r);
+                          }
+                        },
+                        for (label, cols, rows) in TERMINAL_SIZE_PRESETS.iter() {
+                          {
+                            let opt = format!("{cols}x{rows}");
+                            rsx! {
+                              NativeSelectOption {
+                                key: "{opt}",
+                                value: opt.clone(),
+                                selected: size_key == opt,
+                                "{label}"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      disabled: !active_running,
+                      onclick: move |_| send_local_bytes("\x04".to_string()),
+                      "Ctrl+D"
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      disabled: !active_running,
+                      onclick: move |_| send_local_bytes("\t".to_string()),
+                      "Tab"
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      disabled: !active_running,
+                      onclick: move |_| send_local_bytes("\x1b[A".to_string()),
+                      "↑"
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      disabled: !active_running,
+                      onclick: move |_| send_local_bytes("\x1b[B".to_string()),
+                      "↓"
+                    }
+                    Button {
+                      variant: if show_cmd_bar() { ButtonVariant::Secondary } else { ButtonVariant::Outline },
+                      size: ButtonSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      onclick: move |_| {
+                        let cur = *show_cmd_bar.peek();
+                        show_cmd_bar.set(!cur);
+                      },
+                      if show_cmd_bar() {
+                        {locale.pick("隐藏命令输入栏", "Hide Command Bar")}
+                      } else {
+                        {locale.pick("显示命令输入栏", "Show Command Bar")}
                       }
                     }
                   }
@@ -2355,22 +2446,23 @@ pub fn LocalTerminalPanel() -> Element {
 
           CardContent { class: "p-0",
             div {
-              class: "flex items-center justify-between border-b border-border/50 px-3 py-1 text-[10px] opacity-85",
+              class: "flex items-center justify-between border-b border-white/10 px-4 py-1 text-[11px] opacity-80",
               style: "{header_css}",
-              span {
+              span { class: "truncate",
                 if let Some(t) = active_title {
-                  "Local PTY · {t}"
+                  "{t}"
                 } else {
                   {locale.pick(
-                    "Local PTY · 本机登录 Shell，点击画布直接键入（支持 Starship / TrueColor / 宽字符）",
-                    "Local PTY · Native login shell — click canvas to type live (Starship / TrueColor / Wide chars)",
+                    "本机登录 Shell · 点击画布直接键入（完整继承 ~/.zshrc 与 Starship）",
+                    "Local login shell · Click canvas to type live (inherits ~/.zshrc & Starship)",
                   )}
                 }
               }
-              div { class: "flex items-center gap-2 dsh-mono",
+              div { class: "flex shrink-0 items-center gap-2 dsh-mono text-[10px]",
                 if active_alt {
                   span { class: "rounded bg-sky-500/20 px-1.5 py-0.5 text-sky-300", "ALT-SCREEN" }
                 }
+                span { class: "hidden sm:inline opacity-75", "{theme_meta_label}" }
                 span { "{active_cols}×{active_rows}" }
               }
             }
@@ -2379,7 +2471,7 @@ pub fn LocalTerminalPanel() -> Element {
               tabindex: "0",
               role: "textbox",
               "aria-label": locale.pick("交互式本机 PTY 终端", "Interactive local PTY terminal"),
-              class: "h-80 sm:h-[26rem] overflow-auto p-3.5 outline-none focus:ring-2 focus:ring-primary/60 focus:ring-inset select-text",
+              class: "h-[30rem] sm:h-[36rem] xl:h-[42rem] overflow-auto p-4 outline-none focus:ring-1 focus:ring-primary/50 focus:ring-inset select-text",
               style: "{canvas_css}",
               onmounted: move |evt: MountedEvent| {
                 term_viewport.set(Some(evt.data()));
@@ -2450,7 +2542,7 @@ pub fn LocalTerminalPanel() -> Element {
                 for (line_idx, line) in active_lines.iter().enumerate() {
                   div {
                     key: "local-line-{line_idx}",
-                    class: "min-h-[1.1em] whitespace-pre",
+                    class: "min-h-[1.2em] whitespace-pre",
                     if line.runs.is_empty() {
                       " "
                     } else {
@@ -2479,31 +2571,33 @@ pub fn LocalTerminalPanel() -> Element {
               }
             }
 
-            div { class: "flex items-center gap-2 border-t border-border bg-card p-3",
-              Input {
-                size: InputSize::Sm,
-                class: "dsh-mono flex-1",
-                placeholder: locale.pick(
-                  "输入本机 Shell 命令并按 Enter 执行...",
-                  "Enter a local shell command and press Enter...",
-                ),
-                disabled: !active_running,
-                value: cmd_input(),
-                on_value_change: move |v: String| cmd_input.set(v),
-                onkeydown: move |evt: KeyboardEvent| {
-                  if evt.key() == Key::Enter {
-                    evt.prevent_default();
-                    submit_local_command();
-                  }
-                },
-              }
-              Button {
-                variant: ButtonVariant::Primary,
-                size: ButtonSize::Sm,
-                class: "whitespace-nowrap shrink-0",
-                disabled: !active_running,
-                onclick: move |_| submit_local_command(),
-                {locale.pick("执行", "Run")}
+            if show_cmd_bar() {
+              div { class: "flex items-center gap-2 border-t border-border bg-card p-2.5",
+                Input {
+                  size: InputSize::Sm,
+                  class: "dsh-mono flex-1",
+                  placeholder: locale.pick(
+                    "输入本机 Shell 命令并按 Enter 执行...",
+                    "Enter a local shell command and press Enter...",
+                  ),
+                  disabled: !active_running,
+                  value: cmd_input(),
+                  on_value_change: move |v: String| cmd_input.set(v),
+                  onkeydown: move |evt: KeyboardEvent| {
+                    if evt.key() == Key::Enter {
+                      evt.prevent_default();
+                      submit_local_command();
+                    }
+                  },
+                }
+                Button {
+                  variant: ButtonVariant::Primary,
+                  size: ButtonSize::Sm,
+                  class: "whitespace-nowrap shrink-0",
+                  disabled: !active_running,
+                  onclick: move |_| submit_local_command(),
+                  {locale.pick("执行", "Run")}
+                }
               }
             }
           }

@@ -124,9 +124,11 @@ test('docker-compose.yml, Dockerfile, and entrypoint.sh configure persistent Zsh
   const entrypoint = readFileSync(join(serverDir, 'entrypoint.sh'), 'utf8')
 
   assert.match(dockerfile, /ARG INSTALL_ZSH_STARSHIP=1/)
+  assert.match(dockerfile, /ARG EZA_VERSION=/)
   assert.match(dockerfile, /zsh-autosuggestions/)
   assert.match(dockerfile, /zsh-syntax-highlighting/)
   assert.match(dockerfile, /starship-\$\{STARSHIP_ARCH\}-unknown-linux-musl\.tar\.gz/)
+  assert.match(dockerfile, /eza-community\/eza\/releases\/download/)
   assert.match(dockerfile, /ZDOTDIR=\/var\/lib\/dsh\/shell/)
   assert.match(dockerfile, /STARSHIP_CONFIG=\/var\/lib\/dsh\/shell\/starship\.toml/)
 
@@ -135,6 +137,8 @@ test('docker-compose.yml, Dockerfile, and entrypoint.sh configure persistent Zsh
   assert.match(compose, /COLORTERM:\s*truecolor/)
 
   assert.match(entrypoint, /starship init zsh/)
+  assert.match(entrypoint, /eza --color=auto/)
+  assert.match(entrypoint, /ls --color=auto/)
   assert.match(entrypoint, /\.zshrc\.local/)
   assert.match(entrypoint, /command -v zsh/)
 })

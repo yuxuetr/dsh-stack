@@ -66,6 +66,7 @@ ARG INSTALL_ZSH_STARSHIP=1
 ARG GH_VERSION=2.99.0
 ARG GLAB_VERSION=1.122.0
 ARG STARSHIP_VERSION=1.28.0
+ARG EZA_VERSION=0.23.5
 
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
@@ -142,14 +143,17 @@ RUN if [ "${INSTALL_ZSH_STARSHIP}" = "1" ]; then \
       && rm -rf /var/lib/apt/lists/* \
       && ARCH="$(dpkg --print-architecture)" \
       && case "${ARCH}" in \
-           amd64) STARSHIP_ARCH="x86_64" ;; \
-           arm64) STARSHIP_ARCH="aarch64" ;; \
-           *) echo "Unsupported architecture for starship: ${ARCH}" >&2; exit 1 ;; \
+           amd64) STARSHIP_ARCH="x86_64"; EZA_ASSET="eza_x86_64-unknown-linux-musl.tar.gz" ;; \
+           arm64) STARSHIP_ARCH="aarch64"; EZA_ASSET="eza_aarch64-unknown-linux-gnu.tar.gz" ;; \
+           *) echo "Unsupported architecture for starship/eza: ${ARCH}" >&2; exit 1 ;; \
          esac \
       && TMP_DIR="$(mktemp -d)" \
       && curl -fsSL "https://github.com/starship/starship/releases/download/v${STARSHIP_VERSION}/starship-${STARSHIP_ARCH}-unknown-linux-musl.tar.gz" -o "${TMP_DIR}/starship.tar.gz" \
       && tar -xzf "${TMP_DIR}/starship.tar.gz" -C "${TMP_DIR}" \
       && install -m 0755 "${TMP_DIR}/starship" /usr/local/bin/starship \
+      && curl -fsSL "https://github.com/eza-community/eza/releases/download/v${EZA_VERSION}/${EZA_ASSET}" -o "${TMP_DIR}/eza.tar.gz" \
+      && tar -xzf "${TMP_DIR}/eza.tar.gz" -C "${TMP_DIR}" \
+      && install -m 0755 "${TMP_DIR}/eza" /usr/local/bin/eza \
       && rm -rf "${TMP_DIR}"; \
     fi
 

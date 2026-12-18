@@ -741,6 +741,9 @@
   .h-\[14px\] {
     height: 14px;
   }
+  .h-\[30rem\] {
+    height: 30rem;
+  }
   .h-\[100dvh\] {
     height: 100dvh;
   }
@@ -888,8 +891,8 @@
   .min-h-80 {
     min-height: calc(var(--spacing) * 80);
   }
-  .min-h-\[1\.1em\] {
-    min-height: 1.1em;
+  .min-h-\[1\.2em\] {
+    min-height: 1.2em;
   }
   .min-h-\[38px\] {
     min-height: 38px;
@@ -1886,6 +1889,12 @@
     border-color: var(--warning);
     @supports (color: color-mix(in lab, red, red)) {
       border-color: color-mix(in oklab, var(--warning) 50%, transparent);
+    }
+  }
+  .border-white\/10 {
+    border-color: color-mix(in srgb, #fff 10%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      border-color: color-mix(in oklab, var(--color-white) 10%, transparent);
     }
   }
   .border-t-current {
@@ -3019,9 +3028,6 @@
   .opacity-80 {
     opacity: 80%;
   }
-  .opacity-85 {
-    opacity: 85%;
-  }
   .opacity-100 {
     opacity: 100%;
   }
@@ -3889,6 +3895,10 @@
   .focus\:text-destructive:focus {
     color: var(--destructive);
   }
+  .focus\:ring-1:focus {
+    --tw-ring-shadow: var(--tw-ring-inset,) 0 0 0 calc(1px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor);
+    box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
+  }
   .focus\:ring-2:focus {
     --tw-ring-shadow: var(--tw-ring-inset,) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor);
     box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
@@ -3897,12 +3907,6 @@
     --tw-ring-color: var(--primary);
     @supports (color: color-mix(in lab, red, red)) {
       --tw-ring-color: color-mix(in oklab, var(--primary) 50%, transparent);
-    }
-  }
-  .focus\:ring-primary\/60:focus {
-    --tw-ring-color: var(--primary);
-    @supports (color: color-mix(in lab, red, red)) {
-      --tw-ring-color: color-mix(in oklab, var(--primary) 60%, transparent);
     }
   }
   .focus\:outline-none:focus {
@@ -4227,8 +4231,8 @@
     .sm\:h-96 {
       height: calc(var(--spacing) * 96);
     }
-    .sm\:h-\[26rem\] {
-      height: 26rem;
+    .sm\:h-\[36rem\] {
+      height: 36rem;
     }
     .sm\:min-h-0 {
       min-height: 0px;
@@ -4379,6 +4383,9 @@
     }
   }
   @media (width >= 64rem) {
+    .lg\:col-span-3 {
+      grid-column: span 3 / span 3;
+    }
     .lg\:col-span-4 {
       grid-column: span 4 / span 4;
     }
@@ -4390,6 +4397,9 @@
     }
     .lg\:col-span-8 {
       grid-column: span 8 / span 8;
+    }
+    .lg\:col-span-9 {
+      grid-column: span 9 / span 9;
     }
     .lg\:flex {
       display: flex;
@@ -4416,6 +4426,9 @@
     }
     .xl\:inline-flex {
       display: inline-flex;
+    }
+    .xl\:h-\[42rem\] {
+      height: 42rem;
     }
     .xl\:grid-cols-2 {
       grid-template-columns: repeat(2, minmax(0, 1fr));

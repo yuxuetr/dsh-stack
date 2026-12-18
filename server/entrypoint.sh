@@ -107,6 +107,18 @@ if [[ -r /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
   source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 fi
 
+if command -v eza >/dev/null 2>&1; then
+  alias ls='eza --color=auto'
+  alias ll='eza -lah --color=auto'
+else
+  if command -v dircolors >/dev/null 2>&1; then
+    eval "$(dircolors -b)"
+  fi
+  alias ls='ls --color=auto'
+  alias ll='ls -lah --color=auto'
+fi
+alias grep='grep --color=auto'
+
 if [[ -r "${ZDOTDIR:-$HOME}/.zshrc.local" ]]; then
   source "${ZDOTDIR:-$HOME}/.zshrc.local"
 fi
