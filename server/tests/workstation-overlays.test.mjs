@@ -93,3 +93,13 @@ test('init-profile.mjs conditionally links Forge Host packages when DSH_ENABLE_F
     rmSync(homeOn, { recursive: true, force: true })
   }
 })
+
+test('docker-compose.yml and Dockerfile expose persistent Forge CLI & CA env vars for docker exec', () => {
+  const serverDir = resolve(profileDir, '..')
+  const compose = readFileSync(join(serverDir, 'docker-compose.yml'), 'utf8')
+  const dockerfile = readFileSync(join(serverDir, 'Dockerfile'), 'utf8')
+  for (const key of ['GH_CONFIG_DIR', 'GLAB_CONFIG_DIR', 'SSL_CERT_FILE', 'GIT_SSL_CAINFO', 'NODE_EXTRA_CA_CERTS']) {
+    assert.match(compose, new RegExp(`\\b${key}:\\s*/var/lib/dsh/`), `docker-compose.yml must export ${key}`)
+    assert.match(dockerfile, new RegExp(`\\b${key}=/var/lib/dsh/`), `Dockerfile must export ${key}`)
+  }
+})

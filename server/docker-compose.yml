@@ -20,6 +20,11 @@ services:
       DSH_ENABLE_FORGE: "${DSH_ENABLE_FORGE:-0}"
       DSH_FORGE_GITHUB_HOSTS: "${DSH_FORGE_GITHUB_HOSTS:-}"
       DSH_FORGE_GITLAB_HOSTS: "${DSH_FORGE_GITLAB_HOSTS:-}"
+      GH_CONFIG_DIR: /var/lib/dsh/gh
+      GLAB_CONFIG_DIR: /var/lib/dsh/glab
+      SSL_CERT_FILE: /var/lib/dsh/certs/combined-ca.crt
+      GIT_SSL_CAINFO: /var/lib/dsh/certs/combined-ca.crt
+      NODE_EXTRA_CA_CERTS: /var/lib/dsh/certs/combined-ca.crt
     ports:
       - "127.0.0.1:23080:3080"
     volumes:

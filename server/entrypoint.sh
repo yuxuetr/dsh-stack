@@ -70,11 +70,13 @@ export GLAB_CONFIG_DIR="${GLAB_CONFIG_DIR:-${DSH_HOME}/glab}"
 mkdir -p "${GH_CONFIG_DIR}" "${GLAB_CONFIG_DIR}"
 chmod 700 "${GH_CONFIG_DIR}" "${GLAB_CONFIG_DIR}"
 
-# Merge optional enterprise private HTTPS CA certificates (`$DSH_HOME/certs/*.crt|*.pem`)
-# with the system trust store so `glab`, `gh`, `git`, and Node verify internal HTTPS hosts cleanly.
+# Materialize combined CA bundle (`$DSH_HOME/certs/combined-ca.crt`) from the system trust store
+# plus any optional enterprise private HTTPS CA certificates (`$DSH_HOME/certs/*.crt|*.pem`),
+# so both the server and interactive `docker exec` (`glab`, `gh`, `git`, Node) always have a valid bundle.
 PERSISTENT_CERTS_DIR="${DSH_HOME}/certs"
 mkdir -p "${PERSISTENT_CERTS_DIR}"
 COMBINED_CA_BUNDLE="${PERSISTENT_CERTS_DIR}/combined-ca.crt"
+SYS_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
 shopt -s nullglob
 RAW_CUSTOM_CERTS=("${PERSISTENT_CERTS_DIR}"/*.crt "${PERSISTENT_CERTS_DIR}"/*.pem)
 shopt -u nullglob
@@ -86,22 +88,27 @@ if [[ "${#RAW_CUSTOM_CERTS[@]}" -gt 0 ]]; then
     fi
   done
 fi
-if [[ "${#CUSTOM_CERTS[@]}" -gt 0 ]]; then
-  SYS_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
+if [[ -f "${SYS_CA_BUNDLE}" || "${#CUSTOM_CERTS[@]}" -gt 0 ]]; then
+  TMP_CA_BUNDLE="${COMBINED_CA_BUNDLE}.tmp.$$"
   {
     if [[ -f "${SYS_CA_BUNDLE}" ]]; then
       cat "${SYS_CA_BUNDLE}"
     fi
-    for cert_file in "${CUSTOM_CERTS[@]}"; do
-      printf '\n'
-      cat "${cert_file}"
-    done
-  } > "${COMBINED_CA_BUNDLE}"
-  chmod 644 "${COMBINED_CA_BUNDLE}"
+    if [[ "${#CUSTOM_CERTS[@]}" -gt 0 ]]; then
+      for cert_file in "${CUSTOM_CERTS[@]}"; do
+        printf '\n'
+        cat "${cert_file}"
+      done
+    fi
+  } > "${TMP_CA_BUNDLE}"
+  chmod 644 "${TMP_CA_BUNDLE}"
+  mv -f "${TMP_CA_BUNDLE}" "${COMBINED_CA_BUNDLE}"
   export SSL_CERT_FILE="${SSL_CERT_FILE:-${COMBINED_CA_BUNDLE}}"
   export GIT_SSL_CAINFO="${GIT_SSL_CAINFO:-${COMBINED_CA_BUNDLE}}"
   export NODE_EXTRA_CA_CERTS="${NODE_EXTRA_CA_CERTS:-${COMBINED_CA_BUNDLE}}"
-  echo "[dsh-api-server] Loaded ${#CUSTOM_CERTS[@]} custom CA certificate(s) into ${COMBINED_CA_BUNDLE}"
+  if [[ "${#CUSTOM_CERTS[@]}" -gt 0 ]]; then
+    echo "[dsh-api-server] Loaded ${#CUSTOM_CERTS[@]} custom CA certificate(s) into ${COMBINED_CA_BUNDLE}"
+  fi
 fi
 
 # Idempotently initialize $DSH_HOME/profiles/<profile> without touching installed plugins.
