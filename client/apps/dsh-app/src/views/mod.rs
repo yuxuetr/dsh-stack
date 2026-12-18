@@ -3,6 +3,8 @@ pub mod command_palette;
 pub mod extensions;
 pub mod file_preview;
 pub mod files;
+pub mod git;
+pub mod git_graph;
 pub mod hosts;
 pub mod modals;
 pub mod notifications;

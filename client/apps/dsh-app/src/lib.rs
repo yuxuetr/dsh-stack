@@ -1225,6 +1225,11 @@ flowchart LR
             },
           )),
         }
+        crate::views::git::GitExplorerPanel {
+          session_id: "sess-1".to_string(),
+          repo_path: "/workspaces/demo".to_string(),
+          initial_seed: Some(sample_git_seed()),
+        }
         crate::views::notifications::NotificationsTab {
           initial_data: Some(dsh_client_rs::NotificationsStateResponse {
             config: dsh_client_rs::NotificationConfigView {
@@ -1446,5 +1451,176 @@ flowchart LR
     assert!(en.contains("Source"), "missing en source mode");
     assert!(en.contains("Table of Contents"), "missing en TOC panel");
     assert!(en.contains("TOC (2)"), "missing en TOC button count");
+  }
+
+  fn sample_git_seed() -> crate::views::git::GitExplorerSeed {
+    crate::views::git::GitExplorerSeed {
+      status: dsh_client_rs::GitStatusResponse {
+        is_git_repo: true,
+        repo_root: Some("/workspaces/demo".to_string()),
+        branch: Some("main".to_string()),
+        oid: Some("aaaa111122223333".to_string()),
+        upstream: Some("origin/main".to_string()),
+        ahead: 1,
+        behind: 0,
+        detached: false,
+        clean: false,
+        staged: vec![],
+        unstaged: vec![dsh_client_rs::GitStatusEntry {
+          path: "src/app.rs".to_string(),
+          orig_path: None,
+          status: "M".to_string(),
+        }],
+        untracked: vec!["notes.md".to_string()],
+        truncated: false,
+      },
+      branches: dsh_client_rs::GitBranchesResponse {
+        is_git_repo: true,
+        repo_root: Some("/workspaces/demo".to_string()),
+        current: Some("main".to_string()),
+        locals: vec![dsh_client_rs::GitLocalBranch {
+          name: "main".to_string(),
+          oid: "aaaa111122223333".to_string(),
+          upstream: Some("origin/main".to_string()),
+          subject: "Merge branch feat/svg".to_string(),
+          date: 1734500000,
+          is_current: true,
+        }],
+        remotes: vec![],
+        tags: vec![dsh_client_rs::GitRefEntry {
+          name: "v0.1.0".to_string(),
+          oid: "aaaa111122223333".to_string(),
+          subject: "Release".to_string(),
+          date: 1734500000,
+        }],
+      },
+      graph: dsh_client_rs::GitGraphResponse {
+        is_git_repo: true,
+        repo_root: Some("/workspaces/demo".to_string()),
+        head_oid: Some("aaaa111122223333".to_string()),
+        commits: vec![
+          dsh_client_rs::GitGraphCommit {
+            oid: "aaaa111122223333".to_string(),
+            short_oid: "aaaa111".to_string(),
+            parents: vec![
+              "bbbb111122223333".to_string(),
+              "cccc111122223333".to_string(),
+            ],
+            author_name: "Alice".to_string(),
+            author_email: "alice@example.com".to_string(),
+            timestamp: 1734500000,
+            subject: "Merge branch feat/svg".to_string(),
+            refs: vec![dsh_client_rs::GitCommitRefBadge {
+              kind: "local".to_string(),
+              name: "main".to_string(),
+              is_head: true,
+            }],
+          },
+          dsh_client_rs::GitGraphCommit {
+            oid: "bbbb111122223333".to_string(),
+            short_oid: "bbbb111".to_string(),
+            parents: vec![],
+            author_name: "Bob".to_string(),
+            author_email: "bob@example.com".to_string(),
+            timestamp: 1734490000,
+            subject: "Initial commit".to_string(),
+            refs: vec![],
+          },
+        ],
+        has_more: false,
+      },
+      commit_detail: Some(dsh_client_rs::GitCommitDetailResponse {
+        repo_root: "/workspaces/demo".to_string(),
+        commit: dsh_client_rs::GitCommitMetadata {
+          oid: "aaaa111122223333".to_string(),
+          short_oid: "aaaa111".to_string(),
+          parents: vec![
+            "bbbb111122223333".to_string(),
+            "cccc111122223333".to_string(),
+          ],
+          author_name: "Alice".to_string(),
+          author_email: "alice@example.com".to_string(),
+          timestamp: 1734500000,
+          committer_name: "Alice".to_string(),
+          committer_timestamp: 1734500000,
+          subject: "Merge branch feat/svg".to_string(),
+          body: "Adds pure-Rust SVG graph.".to_string(),
+          refs: vec![],
+        },
+        files: vec![dsh_client_rs::GitCommitFileStat {
+          path: "src/git_graph.rs".to_string(),
+          old_path: None,
+          status: "A".to_string(),
+          additions: 15,
+          deletions: 0,
+          binary: false,
+        }],
+        total_files: 1,
+        truncated: false,
+      }),
+      diff: Some(dsh_client_rs::GitDiffResponse {
+        repo_root: "/workspaces/demo".to_string(),
+        scope: "commit".to_string(),
+        sha: Some("aaaa111122223333".to_string()),
+        truncated: false,
+        files: vec![dsh_client_rs::GitDiffFile {
+          path: "src/git_graph.rs".to_string(),
+          old_path: None,
+          status: "A".to_string(),
+          binary: false,
+          additions: 1,
+          deletions: 0,
+          hunks: vec![dsh_client_rs::GitDiffHunk {
+            header: "@@ -0,0 +1,1 @@".to_string(),
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: 1,
+            lines: vec!["+pub fn compute_graph_layout() {}".to_string()],
+          }],
+        }],
+      }),
+    }
+  }
+
+  #[test]
+  fn ssr_renders_git_explorer_svg_graph_and_diff_in_both_locales() {
+    use crate::i18n::Locale;
+    use crate::views::git::GitExplorerPanel;
+
+    fn render_git(loc: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |target: Locale| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            GitExplorerPanel {
+              session_id: "sess-1".to_string(),
+              repo_path: "/workspaces/demo".to_string(),
+              initial_seed: Some(sample_git_seed()),
+            }
+          }
+        },
+        loc,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_git(Locale::ZhCn);
+    assert!(zh.contains("<svg"), "expected native inline SVG commit graph");
+    assert!(zh.contains("<path"), "expected cubic bezier branch-out curve for merge commit");
+    assert!(zh.contains("工作区未提交变更"), "missing zh dirty working-tree entry");
+    assert!(zh.contains("双栏对比"), "missing zh split diff button");
+    assert!(zh.contains("引用到会话"), "missing zh cite commit action");
+    assert!(zh.contains("+pub fn compute_graph_layout() {}"), "missing diff hunk line");
+
+    let en = render_git(Locale::EnUs);
+    assert!(en.contains("Uncommitted Working Tree Changes"), "missing en dirty working-tree entry");
+    assert!(en.contains("Branch Graph") && en.contains("Commits"), "missing en branch graph header");
+    assert!(en.contains("Unified"), "missing en unified diff mode");
+    assert!(en.contains("Split"), "missing en split diff mode");
+    assert!(en.contains("Cite to Chat"), "missing en cite commit action");
   }
 }

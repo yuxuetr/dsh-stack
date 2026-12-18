@@ -14,6 +14,15 @@ use crate::i18n::{CopyKey, Locale};
 use crate::state::{AppState, NavSection};
 use crate::transcript::session_display_title;
 use crate::views::file_preview::FilePreviewPane;
+use crate::views::git::GitExplorerPanel;
+
+/// Top-level tab active inside the Workspace Code Center (`NavSection::Files`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeHubTab {
+  Files,
+  Git,
+  Pr,
+}
 
 /// Directory entries hidden by default to keep workspace trees clean (`.git` & OS metadata).
 pub fn is_default_hidden_entry(name: &str) -> bool {
@@ -136,16 +145,81 @@ pub fn FilesView() -> Element {
     .clone()
     .or_else(|| snap.sessions.first().map(|s| s.session_id.clone()));
 
+  let active_session_cwd = active_sid
+    .as_deref()
+    .and_then(|sid| snap.sessions.iter().find(|s| s.session_id == sid))
+    .and_then(|s| s.cwd.clone())
+    .or_else(|| snap.workspaces.first().map(|w| w.path.clone()))
+    .unwrap_or_else(|| ".".to_string());
+
+  let mut active_tab = use_signal(|| CodeHubTab::Files);
+  let mut browsed_subdir = use_signal(|| ".".to_string());
+
+  let effective_repo_path = {
+    let sub = browsed_subdir();
+    let sub_clean = sub.trim().trim_matches('/');
+    if sub_clean.is_empty() || sub_clean == "." {
+      active_session_cwd.clone()
+    } else if active_session_cwd == "." || active_session_cwd.is_empty() {
+      sub_clean.to_string()
+    } else {
+      format!("{}/{sub_clean}", active_session_cwd.trim_end_matches('/'))
+    }
+  };
+
   rsx! {
     div { class: "flex h-full flex-col gap-3 p-4 sm:p-5 overflow-hidden",
       div { class: "flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between shrink-0",
-        div {
-          h1 { class: "text-lg font-semibold text-foreground", "{locale.t(CopyKey::FilesHeading)}" }
+        div { class: "space-y-1",
+          div { class: "flex flex-wrap items-center gap-2",
+            h1 { class: "text-lg font-semibold text-foreground", "{locale.t(CopyKey::FilesHeading)}" }
+            div { class: "dsh-tabs-scroll inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5",
+              Button {
+                variant: if active_tab() == CodeHubTab::Files { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| active_tab.set(CodeHubTab::Files),
+                {locale.pick("文件", "Files")}
+              }
+              Button {
+                variant: if active_tab() == CodeHubTab::Git { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| active_tab.set(CodeHubTab::Git),
+                "Git"
+              }
+              Button {
+                variant: if active_tab() == CodeHubTab::Pr { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| active_tab.set(CodeHubTab::Pr),
+                "PR / MR"
+              }
+            }
+          }
           p { class: "text-xs text-muted-foreground",
-            if is_en {
-              "Browse and search remote workspace files on demand via workspaceFiles/*."
-            } else {
-              "通过 workspaceFiles/* 远端按需读取与搜索目录内容。"
+            match active_tab() {
+              CodeHubTab::Files => {
+                if is_en {
+                  "Browse, search, and rich-preview workspace files (Markdown, images, PDF, JSON, CSV, code)."
+                } else {
+                  "按需浏览、搜索并富预览工作区文件（Markdown、图片、PDF、JSON、CSV 与源码高亮）。"
+                }
+              }
+              CodeHubTab::Git => {
+                if is_en {
+                  "Inspect multi-branch SVG commit graphs, working-tree changes, and Unified / Split diffs."
+                } else {
+                  "查看多分支 SVG 提交拓扑图、工作区未提交变更及 Unified / Split 双栏代码 Diff。"
+                }
+              }
+              CodeHubTab::Pr => {
+                if is_en {
+                  "Review GitHub, GitHub Enterprise, and self-managed GitLab pull/merge requests via Forge."
+                } else {
+                  "通过上游 Forge 审查 GitHub、GitHub Enterprise 与私有自托管 GitLab 的 PR / MR。"
+                }
+              }
             }
           }
         }
@@ -157,6 +231,7 @@ pub fn FilesView() -> Element {
               on_value_change: move |sid: String| {
                 let mut s = state.snapshot;
                 s.write().active_session_id = Some(sid);
+                browsed_subdir.set(".".to_string());
               },
               for session in snap.sessions.iter() {
                 NativeSelectOption {
@@ -173,7 +248,38 @@ pub fn FilesView() -> Element {
 
       if let Some(sid) = active_sid {
         div { class: "min-h-0 flex-1 overflow-hidden",
-          WorkspaceFilesPanel { session_id: sid, compact: false }
+          match active_tab() {
+            CodeHubTab::Files => rsx! {
+              WorkspaceFilesPanel {
+                session_id: sid,
+                compact: false,
+                on_dir_change: move |dir: String| {
+                  browsed_subdir.set(dir);
+                },
+              }
+            },
+            CodeHubTab::Git => rsx! {
+              GitExplorerPanel {
+                session_id: sid,
+                repo_path: effective_repo_path,
+              }
+            },
+            CodeHubTab::Pr => rsx! {
+              div { class: "flex h-full items-center justify-center rounded-md border border-dashed border-border bg-card p-8 text-center",
+                div { class: "max-w-md space-y-2",
+                  div { class: "text-sm font-semibold text-foreground",
+                    {locale.pick("PR / MR 审查中心即将接入 Forge", "PR / MR Review Center (Forge)")}
+                  }
+                  div { class: "text-xs text-muted-foreground",
+                    {locale.pick(
+                      "在服务端启用 DSH_ENABLE_FORGE=1 并登录 gh / glab CLI 后，即可在此查看与审阅 GitHub / 私有 GitLab 合并请求。",
+                      "Enable DSH_ENABLE_FORGE=1 on the server and sign in with gh / glab CLI to review GitHub and self-managed GitLab pull/merge requests here.",
+                    )}
+                  }
+                }
+              }
+            },
+          }
         }
       } else {
         Empty {
@@ -212,6 +318,7 @@ pub fn WorkspaceFilesPanel(
   #[props(default)] compact: bool,
   #[props(default)] initial_path: Option<String>,
   #[props(default)] on_select_file: Option<EventHandler<String>>,
+  #[props(default)] on_dir_change: Option<EventHandler<String>>,
 ) -> Element {
   let state = try_use_context::<AppState>();
   let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
@@ -251,7 +358,10 @@ pub fn WorkspaceFilesPanel(
           } else {
             listing.path
           };
-          current_dir.set(display_dir);
+          current_dir.set(display_dir.clone());
+          if let Some(handler) = on_dir_change {
+            handler.call(display_dir);
+          }
           entries.set(items);
           truncated.set(listing.truncated);
           loading_dir.set(false);
