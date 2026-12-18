@@ -1815,4 +1815,299 @@ impl DshClient {
     }
     self.http.get_json(url).await
   }
+
+  // -------------------------------------------------------------------------
+  // Forge Panel (`forgePanel/*`: GitHub, GHES, GitLab.com, self-managed GitLab)
+  // -------------------------------------------------------------------------
+
+  /// Stream registered forge providers and their served host lists (`forgePanel/providerHosts`).
+  pub async fn forge_provider_hosts(&self) -> Result<LogicalStream<ForgeProviderHostsFrame>> {
+    let (stream, _uplink) = self
+      .mux
+      .open_stream("forgePanel/providerHosts", json!({}))
+      .await?;
+    Ok(stream)
+  }
+
+  /// Stream review-page change request lists across configured hosts (`forgePanel/reviewLists`).
+  pub async fn forge_review_lists(
+    &self,
+    query: ForgeReviewQuery,
+  ) -> Result<LogicalStream<ForgeReviewFrame>> {
+    let (stream, _uplink) = self
+      .mux
+      .open_stream("forgePanel/reviewLists", json!({ "query": query }))
+      .await?;
+    Ok(stream)
+  }
+
+  /// Stream the open review-requested count across configured hosts (`forgePanel/reviewCount`).
+  pub async fn forge_review_count(&self) -> Result<LogicalStream<ForgeReviewCountFrame>> {
+    let (stream, _uplink) = self
+      .mux
+      .open_stream("forgePanel/reviewCount", json!({}))
+      .await?;
+    Ok(stream)
+  }
+
+  /// Stream live polled state of one PR / MR by web URL (`forgePanel/reviewChangeRequest`).
+  pub async fn forge_review_change_request(
+    &self,
+    url: impl Into<String>,
+  ) -> Result<LogicalStream<ForgeReviewChangeRequest>> {
+    let (stream, _uplink) = self
+      .mux
+      .open_stream("forgePanel/reviewChangeRequest", json!({ "url": url.into() }))
+      .await?;
+    Ok(stream)
+  }
+
+  /// Probe CLI sign-in & reachability for one forge host (`forgePanel/hostReadiness`).
+  pub async fn forge_host_readiness(
+    &self,
+    forge: impl Into<String>,
+    host: impl Into<String>,
+  ) -> Result<ForgeReadiness> {
+    self
+      .http
+      .call(
+        "forgePanel/hostReadiness",
+        json!({ "forge": forge.into(), "host": host.into() }),
+      )
+      .await
+  }
+
+  /// Force immediate refresh of all active review lists (`forgePanel/reviewRefresh`).
+  pub async fn forge_review_refresh(&self) -> Result<()> {
+    self.http.call_void("forgePanel/reviewRefresh", json!({})).await
+  }
+
+  /// Trigger immediate status poll of one PR / MR URL (`forgePanel/reviewPoll`).
+  pub async fn forge_review_poll(&self, url: impl Into<String>) -> Result<()> {
+    self
+      .http
+      .call_void("forgePanel/reviewPoll", json!({ "url": url.into() }))
+      .await
+  }
+
+  /// Read Markdown description and labels of a PR / MR (`forgePanel/reviewDescription`).
+  pub async fn forge_review_description(
+    &self,
+    url: impl Into<String>,
+  ) -> Result<ChangeRequestDescription> {
+    self
+      .http
+      .call("forgePanel/reviewDescription", json!({ "url": url.into() }))
+      .await
+  }
+
+  /// Read conversation activity timeline of a PR / MR (`forgePanel/reviewActivity`).
+  pub async fn forge_review_activity(
+    &self,
+    url: impl Into<String>,
+  ) -> Result<Option<ChangeRequestActivity>> {
+    self
+      .http
+      .call("forgePanel/reviewActivity", json!({ "url": url.into() }))
+      .await
+  }
+
+  /// Read complete CI checks / pipeline jobs at `head_sha` (`forgePanel/reviewChecks`).
+  pub async fn forge_review_checks(
+    &self,
+    url: impl Into<String>,
+    head_sha: impl Into<String>,
+  ) -> Result<ChangeRequestSnapshot> {
+    self
+      .http
+      .call(
+        "forgePanel/reviewChecks",
+        json!({ "url": url.into(), "headSha": head_sha.into() }),
+      )
+      .await
+  }
+
+  /// Read inline review threads at `head_sha` (`forgePanel/reviewThreads`).
+  pub async fn forge_review_threads(
+    &self,
+    url: impl Into<String>,
+    head_sha: impl Into<String>,
+    fresh: bool,
+  ) -> Result<ForgeReviewData> {
+    self
+      .http
+      .call(
+        "forgePanel/reviewThreads",
+        json!({
+          "url": url.into(),
+          "headSha": head_sha.into(),
+          "fresh": fresh,
+        }),
+      )
+      .await
+  }
+
+  /// Read structured file diff of a PR / MR (`forgePanel/reviewDiff`).
+  pub async fn forge_review_diff(
+    &self,
+    url: impl Into<String>,
+    commits: Option<ForgeChangeCommits>,
+  ) -> Result<ForgeChangeRequestDiff> {
+    self
+      .http
+      .call(
+        "forgePanel/reviewDiff",
+        json!({ "url": url.into(), "commits": commits }),
+      )
+      .await
+  }
+
+  /// List commits of a PR / MR (`forgePanel/reviewCommits`).
+  pub async fn forge_review_commits(
+    &self,
+    url: impl Into<String>,
+  ) -> Result<Option<ForgeCommitList>> {
+    self
+      .http
+      .call("forgePanel/reviewCommits", json!({ "url": url.into() }))
+      .await
+  }
+
+  /// Post a top-level Markdown comment to a PR / MR conversation (`forgePanel/reviewComment`).
+  pub async fn forge_review_comment(
+    &self,
+    url: impl Into<String>,
+    body: impl Into<String>,
+  ) -> Result<()> {
+    self
+      .http
+      .call_void(
+        "forgePanel/reviewComment",
+        json!({ "url": url.into(), "body": body.into() }),
+      )
+      .await
+  }
+
+  /// Reply, resolve, edit, delete, or manage pending review threads (`forgePanel/reviewThreadWrite`).
+  pub async fn forge_review_thread_write(
+    &self,
+    url: impl Into<String>,
+    write: ForgeReviewWrite,
+  ) -> Result<ForgeReviewWriteResult> {
+    self
+      .http
+      .call(
+        "forgePanel/reviewThreadWrite",
+        json!({ "url": url.into(), "write": write }),
+      )
+      .await
+  }
+
+  /// Publish a single line comment or completed review (`forgePanel/reviewSubmit`).
+  pub async fn forge_review_submit(
+    &self,
+    url: impl Into<String>,
+    request: ForgeReviewRequest,
+  ) -> Result<ForgeReviewResult> {
+    self
+      .http
+      .call(
+        "forgePanel/reviewSubmit",
+        json!({ "url": url.into(), "request": request }),
+      )
+      .await
+  }
+
+  /// Mark a draft PR / MR ready for review (`forgePanel/reviewMarkReady`).
+  pub async fn forge_review_mark_ready(&self, url: impl Into<String>) -> Result<()> {
+    self
+      .http
+      .call_void("forgePanel/reviewMarkReady", json!({ "url": url.into() }))
+      .await
+  }
+
+  /// Transition PR / MR state (`ready`, `draft`, `close`, or `reopen`) (`forgePanel/reviewChangeState`).
+  pub async fn forge_review_change_state(
+    &self,
+    url: impl Into<String>,
+    change: impl Into<String>,
+  ) -> Result<()> {
+    self
+      .http
+      .call_void(
+        "forgePanel/reviewChangeState",
+        json!({ "url": url.into(), "change": change.into() }),
+      )
+      .await
+  }
+
+  /// Merge a PR / MR (`merge`, `squash`, or `rebase`) at `head_sha` (`forgePanel/reviewMerge`).
+  pub async fn forge_review_merge(
+    &self,
+    url: impl Into<String>,
+    method: impl Into<String>,
+    head_sha: impl Into<String>,
+  ) -> Result<()> {
+    self
+      .http
+      .call_void(
+        "forgePanel/reviewMerge",
+        json!({
+          "url": url.into(),
+          "method": method.into(),
+          "headSha": head_sha.into(),
+        }),
+      )
+      .await
+  }
+
+  /// Enable or disable automatic merge (`forgePanel/reviewSetAutoMerge`).
+  pub async fn forge_review_set_auto_merge(
+    &self,
+    url: impl Into<String>,
+    request: AutoMergeRequest,
+  ) -> Result<()> {
+    self
+      .http
+      .call_void(
+        "forgePanel/reviewSetAutoMerge",
+        json!({ "url": url.into(), "request": request }),
+      )
+      .await
+  }
+
+  /// Rerun failed checks on `head_sha` (`forgePanel/reviewRerunChecks`).
+  pub async fn forge_review_rerun_checks(
+    &self,
+    url: impl Into<String>,
+    head_sha: impl Into<String>,
+  ) -> Result<()> {
+    self
+      .http
+      .call_void(
+        "forgePanel/reviewRerunChecks",
+        json!({ "url": url.into(), "request": { "headSha": head_sha.into() } }),
+      )
+      .await
+  }
+
+  /// Update PR / MR head branch from base (`merge` or `rebase`) (`forgePanel/reviewUpdateBranch`).
+  pub async fn forge_review_update_branch(
+    &self,
+    url: impl Into<String>,
+    method: impl Into<String>,
+    head_sha: impl Into<String>,
+  ) -> Result<()> {
+    self
+      .http
+      .call_void(
+        "forgePanel/reviewUpdateBranch",
+        json!({
+          "url": url.into(),
+          "method": method.into(),
+          "headSha": head_sha.into(),
+        }),
+      )
+      .await
+  }
 }

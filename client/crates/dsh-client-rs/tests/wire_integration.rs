@@ -863,3 +863,262 @@ async fn git_read_endpoints_roundtrip_status_branches_graph_commit_and_diff() {
   client.close();
   server.abort();
 }
+
+#[tokio::test]
+async fn forge_panel_unary_rpc_wire_roundtrip() {
+  let listener = TcpListener::bind("127.0.0.1:0")
+    .await
+    .expect("bind forge mock listener");
+  let addr = listener.local_addr().expect("local addr");
+  let base_url = format!("http://{addr}");
+
+  let server = tokio::spawn(async move {
+    loop {
+      let Ok((mut socket, _)) = listener.accept().await else {
+        break;
+      };
+      let mut buf = Vec::new();
+      let mut tmp = [0u8; 4096];
+      let header_end;
+      loop {
+        let n = socket.read(&mut tmp).await.expect("read req");
+        if n == 0 {
+          return;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+          header_end = pos + 4;
+          break;
+        }
+      }
+      let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+      let req_line = header_text.lines().next().unwrap_or("").to_string();
+      let mut content_length = 0usize;
+      for line in header_text.lines() {
+        if let Some((k, v)) = line.split_once(':')
+          && k.trim().eq_ignore_ascii_case("content-length")
+        {
+          content_length = v.trim().parse().unwrap_or(0);
+        }
+      }
+      while buf.len() < header_end + content_length {
+        let n = socket.read(&mut tmp).await.expect("read body");
+        if n == 0 {
+          break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+      }
+      let req_json: Value =
+        serde_json::from_slice(&buf[header_end..header_end + content_length]).expect("json envelope");
+      let rpc_id = req_json["rpcId"].as_str().unwrap_or("").to_string();
+      let rpc_method = req_json["method"].as_str().unwrap_or("");
+      let body = &req_json["payload"]["args"];
+
+      let value = if req_line.starts_with("POST /api/forgePanel/hostReadiness ") {
+        assert_eq!(rpc_method, "forgePanel/hostReadiness");
+        assert_eq!(body["forge"], json!("gitlab"));
+        assert_eq!(body["host"], json!("gitlab.internal.example"));
+        json!({
+          "state": "unauthenticated",
+          "message": "not signed in",
+          "signIn": { "command": "glab auth login --hostname gitlab.internal.example" }
+        })
+      } else if req_line.starts_with("POST /api/forgePanel/reviewDescription ") {
+        assert_eq!(rpc_method, "forgePanel/reviewDescription");
+        json!({
+          "body": "## Summary\n\nAdds private GitLab review.",
+          "labels": [{ "name": "backend", "color": "2563eb" }],
+          "labelsTruncated": false,
+          "images": {},
+          "imagesExpireAt": null,
+          "createdAt": "2026-12-18T00:00:00Z"
+        })
+      } else if req_line.starts_with("POST /api/forgePanel/reviewDiff ") {
+        assert_eq!(rpc_method, "forgePanel/reviewDiff");
+        assert!(body.get("commits").is_some_and(Value::is_null));
+        json!({
+          "headSha": "deadbeef",
+          "files": [{
+            "path": "src/lib.rs",
+            "previousPath": null,
+            "status": "modified",
+            "binary": false,
+            "oversized": false,
+            "untracked": false,
+            "submodule": false,
+            "additions": 1,
+            "deletions": 0,
+            "hunks": [{
+              "oldStart": 1,
+              "oldLines": 1,
+              "newStart": 1,
+              "newLines": 2,
+              "lines": [" fn a() {}", "+fn b() {}"]
+            }],
+            "layer": "implementation",
+            "digest": "sha256:123"
+          }],
+          "localAhead": null,
+          "fileUrls": {}
+        })
+      } else if req_line.starts_with("POST /api/forgePanel/reviewThreads ") {
+        assert_eq!(rpc_method, "forgePanel/reviewThreads");
+        assert_eq!(body["headSha"], json!("deadbeef"));
+        assert_eq!(body["fresh"], json!(true));
+        json!({
+          "headSha": "deadbeef",
+          "viewer": "alice",
+          "threads": [{
+            "id": "thr-1",
+            "path": "src/lib.rs",
+            "side": "R",
+            "subject": "line",
+            "current": { "commit": "deadbeef", "startLine": 2, "endLine": 2 },
+            "original": { "commit": "deadbeef", "startLine": 2, "endLine": 2 },
+            "diffHunk": null,
+            "resolved": false,
+            "viewerCanReply": true,
+            "viewerCanResolve": true,
+            "comments": [{
+              "id": "c-1",
+              "author": { "login": "bob", "avatarUrl": null, "bot": false },
+              "body": "Please add a doc comment.",
+              "createdAt": "2026-12-18T01:00:00Z",
+              "pending": false,
+              "url": null,
+              "viewerCanEdit": false,
+              "viewerCanDelete": false
+            }]
+          }],
+          "truncated": false,
+          "pendingReview": null,
+          "viewerCanReview": true,
+          "reviewEvents": ["comment", "approve"]
+        })
+      } else if req_line.starts_with("POST /api/forgePanel/reviewThreadWrite ") {
+        assert_eq!(rpc_method, "forgePanel/reviewThreadWrite");
+        assert_eq!(body["write"]["kind"], json!("resolve"));
+        assert_eq!(body["write"]["headSha"], json!("deadbeef"));
+        json!({ "ok": true })
+      } else if req_line.starts_with("POST /api/forgePanel/reviewSubmit ") {
+        assert_eq!(rpc_method, "forgePanel/reviewSubmit");
+        assert_eq!(body["request"]["kind"], json!("review"));
+        assert_eq!(body["request"]["event"], json!("approve"));
+        json!({ "ok": true, "url": "https://gitlab.internal.example/org/app/-/merge_requests/9" })
+      } else if req_line.starts_with("POST /api/forgePanel/reviewMerge ")
+        || req_line.starts_with("POST /api/forgePanel/reviewComment ")
+        || req_line.starts_with("POST /api/forgePanel/reviewSetAutoMerge ")
+        || req_line.starts_with("POST /api/forgePanel/reviewChangeState ")
+        || req_line.starts_with("POST /api/forgePanel/reviewRerunChecks ")
+      {
+        Value::Null
+      } else {
+        panic!("unexpected forge request line: {req_line}");
+      };
+
+      let response = json!({
+        "type": "server-response",
+        "rpcId": rpc_id,
+        "result": {
+          "ok": true,
+          "value": value
+        }
+      });
+
+      write_http_response(
+        &mut socket,
+        "200 OK",
+        "application/json",
+        response.to_string().as_bytes(),
+      )
+      .await;
+    }
+  });
+
+  let cfg = ConnectionConfig::new(&base_url, Some("forge-tok".to_string())).expect("cfg");
+  let client = DshClient::with_http_client(cfg, test_http_client());
+  let mr_url = "https://gitlab.internal.example/org/app/-/merge_requests/9";
+
+  let readiness = client
+    .forge_host_readiness("gitlab", "gitlab.internal.example")
+    .await
+    .expect("readiness");
+  assert_eq!(readiness.state, "unauthenticated");
+  assert_eq!(
+    readiness.sign_in.as_ref().map(|s| s.command.as_str()),
+    Some("glab auth login --hostname gitlab.internal.example")
+  );
+
+  let desc = client.forge_review_description(mr_url).await.expect("desc");
+  assert_eq!(desc.labels.len(), 1);
+  assert_eq!(desc.labels[0].name, "backend");
+
+  let diff = client.forge_review_diff(mr_url, None).await.expect("diff");
+  assert_eq!(diff.files.len(), 1);
+  assert_eq!(diff.files[0].path, "src/lib.rs");
+
+  let threads = client
+    .forge_review_threads(mr_url, "deadbeef", true)
+    .await
+    .expect("threads");
+  assert_eq!(threads.threads.len(), 1);
+  assert_eq!(threads.threads[0].comments[0].body, "Please add a doc comment.");
+
+  let write_res = client
+    .forge_review_thread_write(
+      mr_url,
+      dsh_client_rs::ForgeReviewWrite {
+        head_sha: "deadbeef".to_string(),
+        action: dsh_client_rs::ForgeReviewWriteAction::Resolve {
+          thread: "thr-1".to_string(),
+          resolved: true,
+        },
+      },
+    )
+    .await
+    .expect("thread write");
+  assert!(write_res.ok);
+
+  let submit_res = client
+    .forge_review_submit(
+      mr_url,
+      dsh_client_rs::ForgeReviewRequest {
+        head_sha: "deadbeef".to_string(),
+        action: dsh_client_rs::ForgeReviewRequestAction::Review {
+          event: "approve".to_string(),
+          body: "Ship it".to_string(),
+          comments: vec![],
+        },
+      },
+    )
+    .await
+    .expect("review submit");
+  assert!(submit_res.ok);
+
+  client
+    .forge_review_comment(mr_url, "Thanks!")
+    .await
+    .expect("comment");
+  client
+    .forge_review_change_state(mr_url, "ready")
+    .await
+    .expect("change state");
+  client
+    .forge_review_set_auto_merge(
+      mr_url,
+      dsh_client_rs::AutoMergeRequest::enable("squash", "deadbeef"),
+    )
+    .await
+    .expect("auto merge");
+  client
+    .forge_review_rerun_checks(mr_url, "deadbeef")
+    .await
+    .expect("rerun checks");
+  client
+    .forge_review_merge(mr_url, "squash", "deadbeef")
+    .await
+    .expect("merge");
+
+  client.close();
+  server.abort();
+}

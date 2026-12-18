@@ -3112,3 +3112,878 @@ pub struct GitDiffResponse {
   #[serde(default)]
   pub files: Vec<GitDiffFile>,
 }
+
+// ---------------------------------------------------------------------------
+// Forge Panel (`forgePanel/*`: GitHub, GHES, GitLab.com, self-managed GitLab)
+// ---------------------------------------------------------------------------
+
+/// One repository on a code host (`ForgeRepository`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeRepository {
+  pub forge: String,
+  pub host: String,
+  pub owner: String,
+  pub name: String,
+}
+
+/// One change request (PR / MR) in a repository (`ChangeRequestRef`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestRef {
+  pub repository: ForgeRepository,
+  pub number: u64,
+}
+
+/// How readers name a forge family and its change requests (`ForgeDescription`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeDescription {
+  pub forge: String,
+  pub label: String,
+  #[serde(default)]
+  pub change_request_noun: String,
+}
+
+/// Why a forge provider could not read a change request (`ForgeFailure`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeFailure {
+  pub code: String,
+  pub message: String,
+}
+
+/// Shell command hint to sign a CLI provider into a host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeSignInHint {
+  pub command: String,
+}
+
+/// Provider readiness state for one host (`ForgeReadiness`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReadiness {
+  pub state: String,
+  #[serde(default)]
+  pub message: Option<String>,
+  #[serde(default)]
+  pub sign_in: Option<ForgeSignInHint>,
+}
+
+/// Account that authored a PR/MR, comment, or activity entry (`ForgeCommentAuthor`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeCommentAuthor {
+  pub login: String,
+  #[serde(default)]
+  pub avatar_url: Option<String>,
+  #[serde(default)]
+  pub bot: bool,
+}
+
+/// Hosts served by one registered forge provider (`ForgeProviderHosts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeProviderHosts {
+  pub forge: String,
+  #[serde(default)]
+  pub hosts: Vec<String>,
+}
+
+/// Stream frame from `forgePanel/providerHosts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeProviderHostsFrame {
+  #[serde(default)]
+  pub providers: Vec<ForgeProviderHosts>,
+}
+
+/// Stream frame from `forgePanel/reviewCount`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewCountFrame {
+  #[serde(default)]
+  pub review_requested: Option<u64>,
+}
+
+/// One repository scope in `ForgeReviewQuery`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewRepository {
+  pub host: String,
+  pub owner: String,
+  pub name: String,
+}
+
+/// Stream query for `forgePanel/reviewLists`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewQuery {
+  pub repository: Option<ForgeReviewRepository>,
+  pub states: Vec<String>,
+  pub order: String,
+  pub author: Option<String>,
+}
+
+impl Default for ForgeReviewQuery {
+  fn default() -> Self {
+    Self {
+      repository: None,
+      states: vec!["open".to_string()],
+      order: "updated".to_string(),
+      author: None,
+    }
+  }
+}
+
+/// Signed-in user's latest review on a listed change request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestViewerReview {
+  pub verdict: String,
+  #[serde(default)]
+  pub reviewed_sha: Option<String>,
+}
+
+/// Review request targeting the signed-in user or one of their teams.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestViewerRequest {
+  #[serde(default)]
+  pub team: Option<String>,
+}
+
+/// Summary row inside `ForgeReviewList` (`ChangeRequestSummary`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestSummary {
+  #[serde(rename = "ref")]
+  pub cr_ref: ChangeRequestRef,
+  pub state: String,
+  pub url: String,
+  pub title: String,
+  #[serde(default)]
+  pub draft: bool,
+  #[serde(default)]
+  pub author: Option<ForgeCommentAuthor>,
+  #[serde(default)]
+  pub head_sha: String,
+  #[serde(default)]
+  pub checks_rollup: String,
+  #[serde(default)]
+  pub review_decision: String,
+  #[serde(default)]
+  pub viewer_review: Option<ChangeRequestViewerReview>,
+  #[serde(default)]
+  pub viewer_request: Option<ChangeRequestViewerRequest>,
+  #[serde(default)]
+  pub updated_at: String,
+  #[serde(default)]
+  pub created_at: String,
+}
+
+/// One viewer list bucket (`review-requested`, `authored`, or `involved`) on one host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewList {
+  #[serde(default)]
+  pub items: Option<Vec<ChangeRequestSummary>>,
+  #[serde(default)]
+  pub total: u64,
+  #[serde(default)]
+  pub fetched_at: Option<u64>,
+  #[serde(default)]
+  pub failure: Option<ForgeFailure>,
+}
+
+/// All review lists for one host of one forge provider (`ForgeReviewHost`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewHost {
+  pub forge: String,
+  pub host: String,
+  #[serde(default)]
+  pub viewer: Option<String>,
+  #[serde(default)]
+  pub sign_in: Option<String>,
+  #[serde(default)]
+  pub lists: BTreeMap<String, ForgeReviewList>,
+}
+
+/// Stream frame from `forgePanel/reviewLists`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewFrame {
+  #[serde(default)]
+  pub hosts: Vec<ForgeReviewHost>,
+  #[serde(default)]
+  pub reading: bool,
+}
+
+/// One CI check / pipeline job on a change request (`ChangeRequestCheck`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestCheck {
+  pub name: String,
+  pub state: String,
+  #[serde(default)]
+  pub url: Option<String>,
+  #[serde(default)]
+  pub workflow: Option<String>,
+  #[serde(default)]
+  pub started_at: Option<String>,
+  #[serde(default)]
+  pub completed_at: Option<String>,
+  #[serde(default)]
+  pub rerun: Option<String>,
+}
+
+/// One reviewer or requested reviewer (`ChangeRequestReviewer`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestReviewer {
+  pub kind: String,
+  pub login: String,
+  #[serde(default)]
+  pub avatar_url: Option<String>,
+  #[serde(default)]
+  pub requested: bool,
+  #[serde(default)]
+  pub code_owner: bool,
+  #[serde(default)]
+  pub verdict: Option<String>,
+  #[serde(default)]
+  pub reviewed_sha: Option<String>,
+}
+
+/// One linked issue closed by merging a change request (`ChangeRequestIssue`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestIssue {
+  pub repository: ForgeRepository,
+  pub number: u64,
+  pub title: String,
+  pub state: String,
+  pub url: String,
+}
+
+/// Automatic merge state on a change request (`ChangeRequestAutoMerge`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestAutoMerge {
+  pub enabled: bool,
+  #[serde(default)]
+  pub method: Option<String>,
+  #[serde(default)]
+  pub enabled_by: Option<String>,
+  #[serde(default)]
+  pub can_enable: bool,
+  #[serde(default)]
+  pub can_disable: bool,
+}
+
+/// Full polled snapshot of one change request (`ChangeRequestSnapshot`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestSnapshot {
+  #[serde(rename = "ref")]
+  pub cr_ref: ChangeRequestRef,
+  pub url: String,
+  pub title: String,
+  pub state: String,
+  #[serde(default)]
+  pub draft: bool,
+  #[serde(default)]
+  pub state_changes: Option<Vec<String>>,
+  #[serde(default)]
+  pub author: Option<String>,
+  #[serde(default)]
+  pub head_branch: String,
+  #[serde(default)]
+  pub head_sha: String,
+  #[serde(default)]
+  pub base_branch: String,
+  #[serde(default)]
+  pub base_sha: Option<String>,
+  #[serde(default)]
+  pub additions: u32,
+  #[serde(default)]
+  pub deletions: u32,
+  #[serde(default)]
+  pub mergeability: String,
+  #[serde(default)]
+  pub merge_ready: bool,
+  #[serde(default)]
+  pub merge_methods: Vec<String>,
+  #[serde(default)]
+  pub auto_merge: Option<ChangeRequestAutoMerge>,
+  #[serde(default)]
+  pub branch_updates: Vec<String>,
+  #[serde(default)]
+  pub review_decision: String,
+  #[serde(default)]
+  pub reviewers: Vec<ChangeRequestReviewer>,
+  #[serde(default)]
+  pub reviewers_truncated: bool,
+  #[serde(default)]
+  pub can_request_reviews: bool,
+  #[serde(default)]
+  pub checks: Vec<ChangeRequestCheck>,
+  #[serde(default)]
+  pub checks_rollup: String,
+  #[serde(default)]
+  pub checks_truncated: bool,
+  #[serde(default)]
+  pub can_rerun_checks: bool,
+  #[serde(default)]
+  pub unresolved_threads: u64,
+  #[serde(default)]
+  pub threads_truncated: bool,
+  #[serde(default)]
+  pub closing_issues: Vec<ChangeRequestIssue>,
+  #[serde(default)]
+  pub closing_issues_truncated: bool,
+  #[serde(default)]
+  pub updated_at: String,
+  #[serde(default)]
+  pub closed_at: Option<String>,
+}
+
+/// Latest polling update (`ChangeRequestUpdate`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestUpdate {
+  pub key: String,
+  pub fetched_at: u64,
+  #[serde(default)]
+  pub snapshot: Option<ChangeRequestSnapshot>,
+  #[serde(default)]
+  pub failure: Option<ForgeFailure>,
+}
+
+/// Stream frame from `forgePanel/reviewChangeRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewChangeRequest {
+  pub url: String,
+  #[serde(rename = "ref")]
+  pub cr_ref: ChangeRequestRef,
+  #[serde(default)]
+  pub forge: Option<ForgeDescription>,
+  #[serde(default)]
+  pub update: Option<ChangeRequestUpdate>,
+  #[serde(default)]
+  pub snapshot: Option<ChangeRequestSnapshot>,
+  #[serde(default)]
+  pub review_revision: u64,
+}
+
+/// One label attached to a change request (`ChangeRequestLabel`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestLabel {
+  pub name: String,
+  #[serde(default)]
+  pub color: Option<String>,
+}
+
+/// Description & labels returned by `forgePanel/reviewDescription`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestDescription {
+  #[serde(default)]
+  pub body: String,
+  #[serde(default)]
+  pub labels: Vec<ChangeRequestLabel>,
+  #[serde(default)]
+  pub labels_truncated: bool,
+  #[serde(default)]
+  pub images: BTreeMap<String, String>,
+  #[serde(default)]
+  pub images_expire_at: Option<String>,
+  #[serde(default)]
+  pub created_at: String,
+}
+
+/// One timeline entry returned by `forgePanel/reviewActivity`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestActivityItem {
+  pub kind: String,
+  pub at: String,
+  #[serde(default)]
+  pub actor: Option<ForgeCommentAuthor>,
+  #[serde(default)]
+  pub body: Option<String>,
+  #[serde(default)]
+  pub url: Option<String>,
+  #[serde(default)]
+  pub verdict: Option<String>,
+  #[serde(default)]
+  pub comments: Option<u32>,
+  #[serde(default)]
+  pub sha: Option<String>,
+  #[serde(default)]
+  pub title: Option<String>,
+  #[serde(default)]
+  pub reviewer: Option<String>,
+  #[serde(default)]
+  pub from: Option<String>,
+  #[serde(default)]
+  pub to: Option<String>,
+  #[serde(default)]
+  pub text: Option<String>,
+}
+
+/// Activity feed returned by `forgePanel/reviewActivity`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestActivity {
+  #[serde(default)]
+  pub items: Vec<ChangeRequestActivityItem>,
+  #[serde(default)]
+  pub truncated: bool,
+  #[serde(default)]
+  pub viewer_can_comment: bool,
+}
+
+/// One hunk in `ForgeDiffFile` (`ForgeDiffHunk`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeDiffHunk {
+  pub old_start: u32,
+  pub old_lines: u32,
+  pub new_start: u32,
+  pub new_lines: u32,
+  #[serde(default)]
+  pub lines: Vec<String>,
+}
+
+/// One changed file in `ForgeChangeRequestDiff` (`ForgeDiffFile`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeDiffFile {
+  pub path: String,
+  #[serde(default)]
+  pub previous_path: Option<String>,
+  pub status: String,
+  #[serde(default)]
+  pub binary: bool,
+  #[serde(default)]
+  pub oversized: bool,
+  #[serde(default)]
+  pub untracked: bool,
+  #[serde(default)]
+  pub submodule: bool,
+  #[serde(default)]
+  pub additions: u32,
+  #[serde(default)]
+  pub deletions: u32,
+  #[serde(default)]
+  pub hunks: Vec<ForgeDiffHunk>,
+  #[serde(default)]
+  pub layer: String,
+  #[serde(default)]
+  pub digest: String,
+}
+
+/// Optional commit range selector for `forgePanel/reviewDiff`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ForgeChangeCommits {
+  Range {
+    from: String,
+    to: String,
+  },
+  UpTo {
+    #[serde(rename = "upTo")]
+    up_to: String,
+  },
+}
+
+/// Diff returned by `forgePanel/reviewDiff`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeChangeRequestDiff {
+  pub head_sha: String,
+  #[serde(default)]
+  pub files: Vec<ForgeDiffFile>,
+  #[serde(default)]
+  pub local_ahead: Option<u32>,
+  #[serde(default)]
+  pub file_urls: BTreeMap<String, String>,
+}
+
+/// One commit inside `ForgeCommitList`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeCommit {
+  pub sha: String,
+  #[serde(default)]
+  pub parent: Option<String>,
+  pub title: String,
+  #[serde(default)]
+  pub author: Option<String>,
+  #[serde(default)]
+  pub authored_at: String,
+}
+
+/// Commit list returned by `forgePanel/reviewCommits`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeCommitList {
+  pub head_sha: String,
+  #[serde(default)]
+  pub commits: Vec<ForgeCommit>,
+  #[serde(default)]
+  pub truncated: bool,
+}
+
+/// Line anchor of a review thread (`ForgeAnchor`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeAnchor {
+  pub commit: String,
+  pub start_line: u32,
+  pub end_line: u32,
+}
+
+/// One comment inside a review thread (`ForgeReviewComment`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewComment {
+  pub id: String,
+  #[serde(default)]
+  pub author: Option<ForgeCommentAuthor>,
+  #[serde(default)]
+  pub body: String,
+  #[serde(default)]
+  pub created_at: String,
+  #[serde(default)]
+  pub pending: bool,
+  #[serde(default)]
+  pub url: Option<String>,
+  #[serde(default)]
+  pub viewer_can_edit: bool,
+  #[serde(default)]
+  pub viewer_can_delete: bool,
+}
+
+/// One line or file review thread (`ForgeReviewThread`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewThread {
+  pub id: String,
+  pub path: String,
+  #[serde(default)]
+  pub side: String,
+  #[serde(default)]
+  pub subject: String,
+  #[serde(default)]
+  pub current: Option<ForgeAnchor>,
+  #[serde(default)]
+  pub original: Option<ForgeAnchor>,
+  #[serde(default)]
+  pub diff_hunk: Option<String>,
+  #[serde(default)]
+  pub resolved: bool,
+  #[serde(default)]
+  pub viewer_can_reply: bool,
+  #[serde(default)]
+  pub viewer_can_resolve: bool,
+  #[serde(default)]
+  pub comments: Vec<ForgeReviewComment>,
+}
+
+/// Viewer's unsubmitted pending review (`ForgePendingReview`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgePendingReview {
+  pub id: String,
+  #[serde(default)]
+  pub comments: u32,
+}
+
+/// Review threads returned by `forgePanel/reviewThreads`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewData {
+  pub head_sha: String,
+  #[serde(default)]
+  pub viewer: Option<String>,
+  #[serde(default)]
+  pub threads: Vec<ForgeReviewThread>,
+  #[serde(default)]
+  pub truncated: bool,
+  #[serde(default)]
+  pub pending_review: Option<ForgePendingReview>,
+  #[serde(default)]
+  pub viewer_can_review: bool,
+  #[serde(default)]
+  pub review_events: Vec<String>,
+}
+
+/// One inline diff comment payload (`ForgeLineComment`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeLineComment {
+  pub path: String,
+  pub side: String,
+  pub start_line: u32,
+  pub end_line: u32,
+  pub body: String,
+}
+
+/// Action variant flattened inside `ForgeReviewWrite`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ForgeReviewWriteAction {
+  Reply {
+    thread: String,
+    body: String,
+    pending: bool,
+  },
+  Resolve {
+    thread: String,
+    resolved: bool,
+  },
+  EditComment {
+    comment: String,
+    body: String,
+  },
+  DeleteComment {
+    comment: String,
+  },
+  AddPending {
+    comment: ForgeLineComment,
+  },
+  SubmitPending {
+    review: String,
+    event: String,
+    body: String,
+  },
+  DiscardPending {
+    review: String,
+  },
+}
+
+/// Payload for `forgePanel/reviewThreadWrite`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewWrite {
+  pub head_sha: String,
+  #[serde(flatten)]
+  pub action: ForgeReviewWriteAction,
+}
+
+/// Result of `forgePanel/reviewThreadWrite`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewWriteResult {
+  pub ok: bool,
+  #[serde(default)]
+  pub code: Option<String>,
+  #[serde(default)]
+  pub message: Option<String>,
+}
+
+/// Action variant flattened inside `ForgeReviewRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ForgeReviewRequestAction {
+  Comment {
+    comment: ForgeLineComment,
+  },
+  Review {
+    event: String,
+    body: String,
+    comments: Vec<ForgeLineComment>,
+  },
+}
+
+/// Payload for `forgePanel/reviewSubmit`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewRequest {
+  pub head_sha: String,
+  #[serde(flatten)]
+  pub action: ForgeReviewRequestAction,
+}
+
+/// Result of `forgePanel/reviewSubmit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReviewResult {
+  pub ok: bool,
+  #[serde(default)]
+  pub url: Option<String>,
+  #[serde(default)]
+  pub code: Option<String>,
+  #[serde(default)]
+  pub message: Option<String>,
+}
+
+/// Payload for `forgePanel/reviewSetAutoMerge`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoMergeRequest {
+  pub enabled: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub method: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub head_sha: Option<String>,
+}
+
+impl AutoMergeRequest {
+  /// Enable automatic merge with the given merge method and confirmed head commit SHA.
+  pub fn enable(method: impl Into<String>, head_sha: impl Into<String>) -> Self {
+    Self {
+      enabled: true,
+      method: Some(method.into()),
+      head_sha: Some(head_sha.into()),
+    }
+  }
+
+  /// Disable automatic merge on the change request.
+  pub fn disable() -> Self {
+    Self {
+      enabled: false,
+      method: None,
+      head_sha: None,
+    }
+  }
+}
+
+#[cfg(test)]
+mod forge_types_tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn forge_review_query_preserves_explicit_null_fields() {
+    let q = ForgeReviewQuery::default();
+    let v = serde_json::to_value(&q).expect("serialize ForgeReviewQuery");
+    assert!(v.get("repository").is_some_and(Value::is_null));
+    assert!(v.get("author").is_some_and(Value::is_null));
+    assert_eq!(v["states"], json!(["open"]));
+    assert_eq!(v["order"], json!("updated"));
+  }
+
+  #[test]
+  fn forge_review_write_and_submit_flatten_kind_with_head_sha() {
+    let write = ForgeReviewWrite {
+      head_sha: "abc1234".to_string(),
+      action: ForgeReviewWriteAction::Reply {
+        thread: "thr-1".to_string(),
+        body: "Looks good".to_string(),
+        pending: false,
+      },
+    };
+    let wv = serde_json::to_value(&write).expect("serialize ForgeReviewWrite");
+    assert_eq!(
+      wv,
+      json!({
+        "headSha": "abc1234",
+        "kind": "reply",
+        "thread": "thr-1",
+        "body": "Looks good",
+        "pending": false
+      })
+    );
+
+    let resolve = ForgeReviewWrite {
+      head_sha: "abc1234".to_string(),
+      action: ForgeReviewWriteAction::Resolve {
+        thread: "thr-1".to_string(),
+        resolved: true,
+      },
+    };
+    let rv = serde_json::to_value(&resolve).expect("serialize resolve");
+    assert_eq!(rv["kind"], json!("resolve"));
+    assert_eq!(rv["resolved"], json!(true));
+
+    let submit = ForgeReviewRequest {
+      head_sha: "abc1234".to_string(),
+      action: ForgeReviewRequestAction::Review {
+        event: "approve".to_string(),
+        body: "LGTM".to_string(),
+        comments: vec![],
+      },
+    };
+    let sv = serde_json::to_value(&submit).expect("serialize ForgeReviewRequest");
+    assert_eq!(
+      sv,
+      json!({
+        "headSha": "abc1234",
+        "kind": "review",
+        "event": "approve",
+        "body": "LGTM",
+        "comments": []
+      })
+    );
+
+    assert_eq!(
+      serde_json::to_value(AutoMergeRequest::enable("squash", "abc1234")).expect("enable"),
+      json!({ "enabled": true, "method": "squash", "headSha": "abc1234" })
+    );
+    assert_eq!(
+      serde_json::to_value(AutoMergeRequest::disable()).expect("disable"),
+      json!({ "enabled": false })
+    );
+  }
+
+  #[test]
+  fn forge_review_frame_and_self_managed_gitlab_mr_deserialize() {
+    let raw = json!({
+      "hosts": [{
+        "forge": "gitlab",
+        "host": "gitlab.internal.example",
+        "viewer": "alice",
+        "signIn": null,
+        "lists": {
+          "review-requested": {
+            "items": [{
+              "ref": {
+                "repository": {
+                  "forge": "gitlab",
+                  "host": "gitlab.internal.example",
+                  "owner": "platform/core",
+                  "name": "service-api"
+                },
+                "number": 42
+              },
+              "state": "open",
+              "url": "https://gitlab.internal.example/platform/core/service-api/-/merge_requests/42",
+              "title": "feat: add rate limiter",
+              "draft": false,
+              "author": { "login": "bob", "avatarUrl": null, "bot": false },
+              "headSha": "deadbeef",
+              "checksRollup": "success",
+              "reviewDecision": "review-required",
+              "viewerReview": null,
+              "viewerRequest": { "team": null },
+              "updatedAt": "2026-12-18T00:00:00Z",
+              "createdAt": "2026-12-17T00:00:00Z"
+            }],
+            "total": 1,
+            "fetchedAt": 1734500000000u64,
+            "failure": null
+          }
+        }
+      }],
+      "reading": false
+    });
+    let frame: ForgeReviewFrame = serde_json::from_value(raw).expect("parse ForgeReviewFrame");
+    assert_eq!(frame.hosts.len(), 1);
+    assert_eq!(frame.hosts[0].host, "gitlab.internal.example");
+    let list = frame.hosts[0]
+      .lists
+      .get("review-requested")
+      .expect("review-requested bucket");
+    let items = list.items.as_ref().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].cr_ref.repository.owner, "platform/core");
+    assert_eq!(items[0].cr_ref.number, 42);
+  }
+}
