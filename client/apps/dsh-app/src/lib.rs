@@ -941,7 +941,7 @@ flowchart LR
     };
     use crate::views::extensions::ExtensionsView;
     use crate::views::hosts::{HostsView, OpsStatusCardBody};
-    use crate::views::runtime::RuntimeView;
+    use crate::views::runtime::{LocalTerminalPanel, RuntimeView, TerminalAppearancePanel};
     use crate::views::schedule::ScheduleView;
     use crate::views::shortcuts::ShortcutsDialog;
     use crate::views::subagents::{AgentTeamPanel, WorkflowRunCard};
@@ -1074,6 +1074,8 @@ flowchart LR
         ChatView {}
         FilesView {}
         RuntimeView {}
+        TerminalAppearancePanel {}
+        LocalTerminalPanel {}
         ScheduleView {}
         ExtensionsView {}
         SettingsView {}
@@ -1948,5 +1950,47 @@ flowchart LR
     assert!(en_changes.contains("Review Threads"), "missing en review threads heading");
     assert!(en_changes.contains("Submit Review"), "missing en submit review button");
     assert!(en_changes.contains("Cite PR/MR to Chat"), "missing en cite PR action");
+  }
+
+  #[test]
+  fn ssr_renders_terminal_themes_local_pty_and_external_terminal_controls() {
+    use crate::i18n::Locale;
+    use crate::views::runtime::{LocalTerminalPanel, RuntimeView, TerminalAppearancePanel};
+
+    fn render_runtime_surface(loc: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |target: Locale| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            RuntimeView {}
+            TerminalAppearancePanel {}
+            LocalTerminalPanel {}
+          }
+        },
+        loc,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_runtime_surface(Locale::ZhCn);
+    assert!(zh.contains("外观与主题"), "missing zh appearance toggle");
+    assert!(zh.contains("Catppuccin Mocha"), "missing built-in terminal theme");
+    assert!(zh.contains("JetBrainsMono Nerd Font"), "missing Nerd Font preset");
+    assert!(zh.contains("本机终端"), "missing zh local terminal heading");
+    assert!(zh.contains("新建本机终端"), "missing zh new local terminal CTA");
+    assert!(zh.contains(".itermcolors"), "missing itermcolors import CTA");
+
+    let en = render_runtime_surface(Locale::EnUs);
+    assert!(
+      en.contains("Theme &#38; Font") || en.contains("Theme &amp; Font"),
+      "missing en appearance toggle"
+    );
+    assert!(en.contains("Terminal Theme"), "missing en appearance card title");
+    assert!(en.contains("Tokyo Night"), "missing en theme preset");
+    assert!(en.contains("Local Terminals"), "missing en local terminal heading");
+    assert!(en.contains("+ New Local Terminal"), "missing en new local terminal CTA");
   }
 }

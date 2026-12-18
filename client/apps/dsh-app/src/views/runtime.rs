@@ -1,4 +1,6 @@
-//! Interactive Remote Terminals (`terminal/*`) and Background Jobs (`job/*`) workbench.
+//! Interactive Remote Terminals (`terminal/*`), Native Local Desktop PTY (`local_pty`),
+//! Terminal Themes / Nerd Font Appearance (`terminal_theme`), External iTerm2 / Terminal.app
+//! Launch (`desktop`), and Background Jobs (`job/*`) workbench.
 
 use std::rc::Rc;
 
@@ -6,9 +8,9 @@ use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader, CardTitle,
-  Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, Input, InputSize, NativeSelect,
-  NativeSelectOption, NativeSelectSize, Spinner, SpinnerSize, Tabs, TabsContent, TabsList,
-  TabsTrigger,
+  Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, Input, InputSize, Label,
+  NativeSelect, NativeSelectOption, NativeSelectSize, Spinner, SpinnerSize, Tabs, TabsContent,
+  TabsList, TabsTrigger, Textarea, TextareaSize,
 };
 use dsh_client_rs::{
   ConnectionState, JobChunk, JobFollowFrame, JobView, TerminalCreateRequest, TerminalFrame,
@@ -17,8 +19,22 @@ use dsh_client_rs::{
 use uuid::Uuid;
 
 use crate::clipboard;
+use crate::desktop::{
+  build_local_terminal_command, build_remote_terminal_command, can_open_external_terminal,
+  is_iterm2_installed, open_in_external_terminal, resolve_external_terminal,
+};
+use crate::hosts::is_loopback_url;
 use crate::i18n::{CopyKey, Locale};
+use crate::local_pty::{
+  LocalPtyEvent, LocalPtyHandle, LocalPtySpawnRequest, LocalShellProfile, default_local_cwd,
+  detect_local_shells, is_local_pty_supported, spawn_local_pty,
+};
 use crate::state::{AppState, BannerKind, NavSection};
+use crate::terminal_theme::{
+  BUILTIN_TERMINAL_THEMES, CUSTOM_TERMINAL_THEME_ID, ExternalTerminalApp, ImportedTerminalTheme,
+  MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, TERMINAL_FONT_PRESETS, TerminalAppearance,
+  can_detect_macos_terminal_themes, detect_macos_terminal_themes, parse_itermcolors_xml,
+};
 use crate::transcript::session_display_title;
 use crate::vt_screen::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, VtScreen, encode_terminal_key};
 
@@ -31,17 +47,35 @@ const TERMINAL_SIZE_PRESETS: [(&str, u16, u16); 4] = [
   ("160×44", 160, 44),
 ];
 
+const LINE_HEIGHT_PRESETS: [(&str, u8); 5] = [
+  ("1.10", 110),
+  ("1.15", 115),
+  ("1.20", 120),
+  ("1.30", 130),
+  ("1.40", 140),
+];
+
 const MAX_TERMINAL_PASTE_BYTES: usize = 64 * 1024;
 
-/// Estimate PTY `(cols, rows)` from the rendered terminal canvas pixel rectangle.
+/// Estimate PTY `(cols, rows)` from the rendered terminal canvas pixel rectangle using default metrics.
 pub fn compute_fit_terminal_dims(width_px: f64, height_px: f64) -> (u16, u16) {
+  compute_fit_terminal_dims_for(width_px, height_px, &TerminalAppearance::default())
+}
+
+/// Estimate PTY `(cols, rows)` from pixel dimensions using the active terminal font size & line height.
+pub fn compute_fit_terminal_dims_for(
+  width_px: f64,
+  height_px: f64,
+  appearance: &TerminalAppearance,
+) -> (u16, u16) {
   if !width_px.is_finite() || !height_px.is_finite() || width_px <= 40.0 || height_px <= 40.0 {
     return (DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS);
   }
+  let (cell_w, cell_h) = appearance.estimated_cell_px();
   let inner_w = (width_px - 28.0).max(0.0);
   let inner_h = (height_px - 28.0).max(0.0);
-  let cols = (inner_w / 7.25).floor().clamp(40.0, 240.0) as u16;
-  let rows = (inner_h / 16.5).floor().clamp(12.0, 80.0) as u16;
+  let cols = (inner_w / cell_w).floor().clamp(40.0, 240.0) as u16;
+  let rows = (inner_h / cell_h).floor().clamp(12.0, 80.0) as u16;
   (cols, rows)
 }
 
@@ -91,6 +125,65 @@ fn terminal_badge_variant(state: &str) -> BadgeVariant {
   }
 }
 
+fn external_terminal_button_label(pref: ExternalTerminalApp, locale: Locale) -> &'static str {
+  match resolve_external_terminal(pref) {
+    ExternalTerminalApp::ITerm2 => locale.pick("在 iTerm2 打开", "Open in iTerm2"),
+    ExternalTerminalApp::AppleTerminal | ExternalTerminalApp::Auto => {
+      locale.pick("在 Terminal 打开", "Open in Terminal")
+    }
+  }
+}
+
+/// Spawn external macOS terminal launch off the UI thread and report status via banner notification.
+fn launch_external_terminal_async(state: AppState, pref: ExternalTerminalApp, command: String) {
+  spawn(async move {
+    let loc = *state.locale.peek();
+    let res = {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = std::thread::Builder::new()
+          .name("dsh-ext-term".to_string())
+          .spawn(move || {
+            let _ = tx.send(open_in_external_terminal(pref, &command));
+          });
+        rx.await
+          .unwrap_or_else(|_| Err("External terminal launcher thread cancelled".to_string()))
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        open_in_external_terminal(pref, &command)
+      }
+    };
+
+    match res {
+      Ok(app) => {
+        let app_name = match app {
+          ExternalTerminalApp::ITerm2 => "iTerm2",
+          ExternalTerminalApp::AppleTerminal | ExternalTerminalApp::Auto => "Terminal.app",
+        };
+        state.notify(
+          BannerKind::Success,
+          if loc == Locale::EnUs {
+            format!("Opened session in {app_name}")
+          } else {
+            format!("已在 {app_name} 打开终端")
+          },
+        );
+      }
+      Err(err) => {
+        state.notify(
+          BannerKind::Error,
+          format!(
+            "{}{err}",
+            loc.pick("打开外部终端失败：", "Failed to open external terminal: ")
+          ),
+        );
+      }
+    }
+  });
+}
+
 /// Top-level Terminal & Background Jobs workbench mounted at `NavSection::Runtime`.
 #[component]
 pub fn RuntimeView() -> Element {
@@ -98,9 +191,19 @@ pub fn RuntimeView() -> Element {
   let locale = (state.locale)();
   let connected = state.client.read().is_some();
   let snap = state.snapshot.read().clone();
+  let appearance = state.terminal_appearance.read().clone();
+  let palette = appearance.effective_palette();
+  let supports_local = is_local_pty_supported();
 
-  let mut active_tab = use_signal(|| "terminals".to_string());
+  let mut active_tab = use_signal(move || {
+    if !connected && supports_local {
+      "local".to_string()
+    } else {
+      "terminals".to_string()
+    }
+  });
   let mut selected_session = use_signal(|| snap.active_session_id.clone());
+  let mut show_appearance = use_signal(|| false);
 
   // Sync default selected session when active_session_id becomes available.
   if selected_session.read().is_none()
@@ -109,39 +212,12 @@ pub fn RuntimeView() -> Element {
     selected_session.set(Some(sid));
   }
 
-  if !connected {
-    return rsx! {
-      div { class: "mx-auto max-w-2xl p-6",
-        Empty {
-          EmptyHeader {
-            EmptyTitle { "{locale.t(CopyKey::CommonNotConnected)}" }
-            EmptyDescription {
-              {locale.pick(
-                "连接远端服务器后，即可在此打开交互式 PTY 终端并监控后台任务输出。",
-                "Connect to a remote server to open interactive PTY terminals and monitor background job output.",
-              )}
-            }
-          }
-          EmptyActions {
-            Button {
-              size: ButtonSize::Sm,
-              onclick: move |_| {
-                let mut nav = state.nav;
-                nav.set(NavSection::Hosts);
-              },
-              "{locale.t(CopyKey::CommonGoToHosts)}"
-            }
-          }
-        }
-      }
-    };
-  }
-
   let current_sid = selected_session.read().clone();
+  let theme_dot_style = format!("background-color:{};border-color:{};", palette.bg, palette.fg);
 
   rsx! {
     div { class: "mx-auto flex w-full max-w-6xl flex-col gap-5 p-4 sm:p-6",
-      // Top header + Session selector
+      // Top header + Appearance toggle + Session selector
       div { class: "flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between",
         div { class: "space-y-1",
           h1 { class: "text-xl font-semibold tracking-tight text-foreground",
@@ -151,22 +227,38 @@ pub fn RuntimeView() -> Element {
             "{locale.t(CopyKey::RuntimeSubtitle)}"
           }
         }
-        div { class: "flex items-center gap-2 sm:w-72",
-          if !snap.sessions.is_empty() {
-            NativeSelect {
-              size: NativeSelectSize::Sm,
-              "aria-label": locale.pick("选择会话作用域", "Select session scope"),
-              on_value_change: move |sid: String| {
-                selected_session.set(Some(sid.clone()));
-                let mut s = state.snapshot;
-                s.write().active_session_id = Some(sid);
-              },
-              for s in snap.sessions.iter() {
-                NativeSelectOption {
-                  key: "{s.session_id}",
-                  value: s.session_id.clone(),
-                  selected: current_sid.as_deref() == Some(s.session_id.as_str()),
-                  "{session_display_title(s)}"
+        div { class: "flex flex-wrap items-center gap-2",
+          Button {
+            variant: if show_appearance() { ButtonVariant::Secondary } else { ButtonVariant::Outline },
+            size: ButtonSize::Sm,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| {
+              let cur = *show_appearance.peek();
+              show_appearance.set(!cur);
+            },
+            span {
+              class: "mr-1.5 inline-block h-2.5 w-2.5 rounded-full border",
+              style: "{theme_dot_style}",
+            }
+            "{locale.pick(\"外观与主题\", \"Theme & Font\")} · {appearance.active_theme_label()}"
+          }
+          if connected && !snap.sessions.is_empty() {
+            div { class: "w-full sm:w-64",
+              NativeSelect {
+                size: NativeSelectSize::Sm,
+                "aria-label": locale.pick("选择会话作用域", "Select session scope"),
+                on_value_change: move |sid: String| {
+                  selected_session.set(Some(sid.clone()));
+                  let mut s = state.snapshot;
+                  s.write().active_session_id = Some(sid);
+                },
+                for s in snap.sessions.iter() {
+                  NativeSelectOption {
+                    key: "{s.session_id}",
+                    value: s.session_id.clone(),
+                    selected: current_sid.as_deref() == Some(s.session_id.as_str()),
+                    "{session_display_title(s)}"
+                  }
                 }
               }
             }
@@ -174,48 +266,539 @@ pub fn RuntimeView() -> Element {
         }
       }
 
-      if let Some(sid) = current_sid {
-        Tabs {
-          value: active_tab(),
-          on_value_change: move |v| active_tab.set(v),
-          div { class: "w-full dsh-tabs-scroll pb-0.5",
-            TabsList { class: "inline-flex w-max min-w-full sm:min-w-0",
-              TabsTrigger { value: "terminals",
-                span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabTerminals)}" }
-              }
-              TabsTrigger { value: "jobs",
-                span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabJobs)}" }
+      if show_appearance() {
+        TerminalAppearancePanel {}
+      }
+
+      Tabs {
+        value: active_tab(),
+        on_value_change: move |v| active_tab.set(v),
+        div { class: "w-full dsh-tabs-scroll pb-0.5",
+          TabsList { class: "inline-flex w-max min-w-full sm:min-w-0",
+            TabsTrigger { value: "terminals",
+              span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabTerminals)}" }
+            }
+            if supports_local {
+              TabsTrigger { value: "local",
+                span { class: "whitespace-nowrap",
+                  {locale.pick("本机终端 (Local)", "Local Terminal")}
+                }
               }
             }
-          }
-
-          TabsContent { value: "terminals", class: "pt-3",
-            TerminalPanel { session_id: sid.clone() }
-          }
-
-          TabsContent { value: "jobs", class: "pt-3",
-            JobsPanel { session_id: sid }
+            TabsTrigger { value: "jobs",
+              span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabJobs)}" }
+            }
           }
         }
-      } else {
-        Empty {
-          EmptyHeader {
-            EmptyTitle { {locale.pick("暂无可用会话", "No sessions available")} }
-            EmptyDescription {
+
+        TabsContent { value: "terminals", class: "pt-3",
+          if !connected {
+            DisconnectedRemoteCard { locale }
+          } else if let Some(sid) = current_sid.clone() {
+            TerminalPanel { session_id: sid }
+          } else {
+            NoSessionSelectedCard { locale }
+          }
+        }
+
+        if supports_local {
+          TabsContent { value: "local", class: "pt-3",
+            LocalTerminalPanel {}
+          }
+        }
+
+        TabsContent { value: "jobs", class: "pt-3",
+          if !connected {
+            DisconnectedRemoteCard { locale }
+          } else if let Some(sid) = current_sid {
+            JobsPanel { session_id: sid }
+          } else {
+            NoSessionSelectedCard { locale }
+          }
+        }
+      }
+    }
+  }
+}
+
+#[component]
+fn DisconnectedRemoteCard(locale: Locale) -> Element {
+  let state = use_context::<AppState>();
+  rsx! {
+    div { class: "mx-auto max-w-2xl py-4",
+      Empty {
+        EmptyHeader {
+          EmptyTitle { "{locale.t(CopyKey::CommonNotConnected)}" }
+          EmptyDescription {
+            {locale.pick(
+              "连接远端服务器后，即可在此打开交互式 PTY 终端并监控后台任务输出。",
+              "Connect to a remote server to open interactive PTY terminals and monitor background job output.",
+            )}
+          }
+        }
+        EmptyActions {
+          Button {
+            size: ButtonSize::Sm,
+            onclick: move |_| {
+              let mut nav = state.nav;
+              nav.set(NavSection::Hosts);
+            },
+            "{locale.t(CopyKey::CommonGoToHosts)}"
+          }
+        }
+      }
+    }
+  }
+}
+
+#[component]
+fn NoSessionSelectedCard(locale: Locale) -> Element {
+  let state = use_context::<AppState>();
+  rsx! {
+    Empty {
+      EmptyHeader {
+        EmptyTitle { {locale.pick("暂无可用会话", "No sessions available")} }
+        EmptyDescription {
+          {locale.pick(
+            "远端终端与后台任务绑定到会话作用域，请先在「会话」页新建或打开一个会话。",
+            "Remote terminals and background jobs are scoped to a session. Create or open a session in the Sessions page first.",
+          )}
+        }
+      }
+      EmptyActions {
+        Button {
+          size: ButtonSize::Sm,
+          onclick: move |_| {
+            let mut nav = state.nav;
+            nav.set(NavSection::Chat);
+          },
+          {locale.pick("前往会话", "Go to Sessions")}
+        }
+      }
+    }
+  }
+}
+
+fn update_terminal_appearance(state: AppState, mutate: impl FnOnce(&mut TerminalAppearance)) {
+  let mut next = state.terminal_appearance.peek().clone();
+  mutate(&mut next);
+  state.set_terminal_appearance(next);
+}
+
+/// Shared terminal appearance & theme panel (built-in themes, Nerd Font, size/line-height,
+/// one-click macOS iTerm2 + Terminal.app importer, and cross-platform `.itermcolors` XML import).
+#[component]
+pub fn TerminalAppearancePanel() -> Element {
+  let state = use_context::<AppState>();
+  let locale = (state.locale)();
+  let appearance = state.terminal_appearance.read().clone();
+  let palette = appearance.effective_palette();
+
+  let mut detected_macos = use_signal(Vec::<ImportedTerminalTheme>::new);
+  let mut scanning_macos = use_signal(|| false);
+  let mut scanned_once = use_signal(|| false);
+  let mut show_xml_import = use_signal(|| false);
+  let mut xml_name = use_signal(String::new);
+  let mut xml_input = use_signal(String::new);
+  let mut xml_error = use_signal(|| None::<String>);
+
+  let has_custom = appearance.custom_palette.is_some();
+  let custom_label = appearance
+    .custom_name
+    .clone()
+    .unwrap_or_else(|| locale.pick("已导入主题", "Imported Theme").to_string());
+  let current_font = appearance.font_family.clone();
+  let current_size = appearance.font_size_px;
+  let current_lh = appearance.line_height_pct;
+  let current_ext = appearance.external_terminal;
+
+  rsx! {
+    Card { class: "shadow-none border-primary/25",
+      CardHeader { class: "p-4 pb-2",
+        div { class: "flex flex-wrap items-center justify-between gap-2",
+          div { class: "space-y-0.5",
+            CardTitle { class: "text-sm",
+              {locale.pick("终端主题、Nerd Font 与外部终端集成", "Terminal Theme, Nerd Font & External Terminal")}
+            }
+            CardDescription { class: "text-xs",
               {locale.pick(
-                "终端与后台任务绑定到会话作用域，请先在「会话」页新建或打开一个会话。",
-                "Terminals and background jobs are scoped to a session. Create or open a session in the Sessions page first.",
+                "同时作用于远端会话终端与本机终端；支持 Starship TrueColor、Nerd Font 图标、macOS iTerm2 / Terminal.app 配色同步与 .itermcolors 导入。",
+                "Applies to both remote and local terminals; supports Starship TrueColor, Nerd Font glyphs, macOS iTerm2 / Terminal.app profile sync, and .itermcolors import.",
               )}
             }
           }
-          EmptyActions {
-            Button {
-              size: ButtonSize::Sm,
-              onclick: move |_| {
-                let mut nav = state.nav;
-                nav.set(NavSection::Chat);
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            onclick: move |_| {
+              state.set_terminal_appearance(TerminalAppearance::default());
+              let loc = *state.locale.peek();
+              state.notify(
+                BannerKind::Info,
+                loc.pick("已恢复默认终端外观", "Restored default terminal appearance"),
+              );
+            },
+            {locale.pick("恢复默认", "Reset")}
+          }
+        }
+      }
+      CardContent { class: "p-4 pt-2 space-y-4",
+        // Row 1: Theme preset + Font preset + Font size + Line height
+        div { class: "grid gap-3 sm:grid-cols-2 lg:grid-cols-4",
+          // Color theme
+          div { class: "space-y-1.5",
+            Label { class: "text-xs",
+              {locale.pick("配色方案", "Color Theme")}
+            }
+            NativeSelect {
+              size: NativeSelectSize::Sm,
+              "aria-label": locale.pick("选择终端配色方案", "Select terminal color theme"),
+              on_value_change: move |val: String| {
+                update_terminal_appearance(state, |a| a.theme_id = val);
               },
-              {locale.pick("前往会话", "Go to Sessions")}
+              for item in BUILTIN_TERMINAL_THEMES.iter() {
+                NativeSelectOption {
+                  key: "{item.id}",
+                  value: item.id.to_string(),
+                  selected: appearance.theme_id == item.id,
+                  "{item.label}"
+                }
+              }
+              if has_custom {
+                NativeSelectOption {
+                  value: CUSTOM_TERMINAL_THEME_ID.to_string(),
+                  selected: appearance.theme_id == CUSTOM_TERMINAL_THEME_ID,
+                  "★ {custom_label}"
+                }
+              }
+            }
+            // Live 8-color swatch preview
+            div { class: "flex items-center gap-1 pt-0.5",
+              span {
+                class: "h-3.5 w-5 rounded border border-border",
+                style: "background-color:{palette.bg};",
+                title: "bg {palette.bg}",
+              }
+              for idx in 1u8..=7u8 {
+                span {
+                  key: "swatch-{idx}",
+                  class: "h-3.5 w-3.5 rounded-sm border border-border/40",
+                  style: "background-color:{palette.ansi16(idx)};",
+                }
+              }
+            }
+          }
+
+          // Font family
+          div { class: "space-y-1.5",
+            Label { class: "text-xs",
+              {locale.pick("终端字体（推荐 Nerd Font）", "Font Family (Nerd Font)")}
+            }
+            NativeSelect {
+              size: NativeSelectSize::Sm,
+              "aria-label": locale.pick("快捷字体预设", "Quick font preset"),
+              on_value_change: move |val: String| {
+                update_terminal_appearance(state, |a| a.font_family = val);
+              },
+              for (label, family) in TERMINAL_FONT_PRESETS.iter() {
+                NativeSelectOption {
+                  key: "{label}",
+                  value: (*family).to_string(),
+                  selected: current_font == *family,
+                  "{label}"
+                }
+              }
+            }
+            Input {
+              size: InputSize::Sm,
+              class: "dsh-mono text-xs",
+              placeholder: locale.pick(
+                "自定义字体名，例如 JetBrainsMono Nerd Font",
+                "Custom font family, e.g. JetBrainsMono Nerd Font",
+              ),
+              value: current_font.clone(),
+              on_value_change: move |val: String| {
+                update_terminal_appearance(state, |a| a.font_family = val);
+              },
+            }
+          }
+
+          // Font size & Line height
+          div { class: "space-y-1.5",
+            Label { class: "text-xs",
+              {locale.pick("字号与行高", "Font Size & Line Height")}
+            }
+            div { class: "flex items-center gap-1.5",
+              Button {
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Xs,
+                disabled: current_size <= MIN_TERMINAL_FONT_SIZE_PX,
+                onclick: move |_| {
+                  update_terminal_appearance(state, |a| a.font_size_px = a.font_size_px.saturating_sub(1));
+                },
+                "A-"
+              }
+              span { class: "min-w-11 text-center dsh-mono text-xs font-medium text-foreground",
+                "{current_size}px"
+              }
+              Button {
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Xs,
+                disabled: current_size >= MAX_TERMINAL_FONT_SIZE_PX,
+                onclick: move |_| {
+                  update_terminal_appearance(state, |a| a.font_size_px = a.font_size_px.saturating_add(1));
+                },
+                "A+"
+              }
+              div { class: "flex-1",
+                NativeSelect {
+                  size: NativeSelectSize::Sm,
+                  "aria-label": locale.pick("行高", "Line height"),
+                  on_value_change: move |val: String| {
+                    if let Ok(pct) = val.parse::<u8>() {
+                      update_terminal_appearance(state, |a| a.line_height_pct = pct);
+                    }
+                  },
+                  for (label, pct) in LINE_HEIGHT_PRESETS.iter() {
+                    NativeSelectOption {
+                      key: "{pct}",
+                      value: pct.to_string(),
+                      selected: current_lh == *pct,
+                      "LH {label}"
+                    }
+                  }
+                }
+              }
+            }
+            p { class: "text-[11px] text-muted-foreground",
+              {locale.pick(
+                "推荐 1.15–1.20 保持 Starship Powerline 紧凑无缝。",
+                "1.15–1.20 keeps Starship Powerline glyphs crisp.",
+              )}
+            }
+          }
+
+          // External native terminal selector (macOS Desktop)
+          div { class: "space-y-1.5",
+            Label { class: "text-xs",
+              {locale.pick("外部原生终端（macOS）", "External Terminal (macOS)")}
+            }
+            if can_open_external_terminal() {
+              NativeSelect {
+                size: NativeSelectSize::Sm,
+                "aria-label": locale.pick("默认外部终端应用", "Preferred external terminal app"),
+                on_value_change: move |val: String| {
+                  let parsed = ExternalTerminalApp::parse(&val);
+                  update_terminal_appearance(state, |a| a.external_terminal = parsed);
+                },
+                for opt in [
+                  ExternalTerminalApp::Auto,
+                  ExternalTerminalApp::ITerm2,
+                  ExternalTerminalApp::AppleTerminal,
+                ] {
+                  NativeSelectOption {
+                    key: "{opt.as_str()}",
+                    value: opt.as_str().to_string(),
+                    selected: current_ext == opt,
+                    "{opt.label(locale)}"
+                  }
+                }
+              }
+              div { class: "flex items-center gap-1.5 pt-0.5 text-[11px] text-muted-foreground",
+                if is_iterm2_installed() {
+                  Badge { variant: BadgeVariant::Success, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                    "iTerm2 ✓"
+                  }
+                }
+                Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+                  "Terminal.app ✓"
+                }
+              }
+            } else {
+              p { class: "text-xs text-muted-foreground",
+                {locale.pick(
+                  "外部终端拉起与本机主题扫描仅在 macOS Desktop 客户端可用；Web 端仍可导入 .itermcolors XML。",
+                  "External terminal launch and local profile scanning are macOS Desktop features; Web still supports .itermcolors XML import.",
+                )}
+              }
+            }
+          }
+        }
+
+        // Row 2: One-click local iTerm2 / Terminal.app theme sync + `.itermcolors` XML import
+        div { class: "flex flex-wrap items-center gap-2 border-t border-border pt-3",
+          if can_detect_macos_terminal_themes() {
+            Button {
+              variant: ButtonVariant::Primary,
+              size: ButtonSize::Xs,
+              loading: scanning_macos(),
+              onclick: move |_| {
+                scanning_macos.set(true);
+                spawn(async move {
+                  let found = {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                      let (tx, rx) = tokio::sync::oneshot::channel();
+                      let _ = std::thread::Builder::new()
+                        .name("dsh-scan-term-themes".to_string())
+                        .spawn(move || {
+                          let _ = tx.send(detect_macos_terminal_themes());
+                        });
+                      rx.await.unwrap_or_default()
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                      detect_macos_terminal_themes()
+                    }
+                  };
+                  detected_macos.set(found);
+                  scanned_once.set(true);
+                  scanning_macos.set(false);
+                });
+              },
+              {locale.pick("读取本机 iTerm2 / Terminal 配色与字体", "Scan Local iTerm2 / Terminal.app Themes")}
+            }
+          }
+          Button {
+            variant: ButtonVariant::Outline,
+            size: ButtonSize::Xs,
+            onclick: move |_| {
+              let cur = *show_xml_import.peek();
+              show_xml_import.set(!cur);
+              xml_error.set(None);
+            },
+            {locale.pick("粘贴导入 .itermcolors XML", "Paste .itermcolors XML")}
+          }
+        }
+
+        // Detected macOS local profiles list
+        if can_detect_macos_terminal_themes() && scanned_once() {
+          {
+            let profiles = detected_macos.read().clone();
+            rsx! {
+              if profiles.is_empty() {
+                div { class: "rounded-md border border-dashed border-border p-2.5 text-xs text-muted-foreground",
+                  {locale.pick(
+                    "未在 ~/Library/Preferences 检测到可用的 iTerm2 或 Terminal.app 配色配置。",
+                    "No readable iTerm2 or Terminal.app color profiles found under ~/Library/Preferences.",
+                  )}
+                }
+              } else {
+                div { class: "space-y-1.5",
+                  div { class: "text-xs font-medium text-foreground",
+                    {locale.pick(
+                      "点击任意本机配置即可一键应用配色与字体：",
+                      "Click any detected local profile to apply its colors and font:",
+                    )}
+                  }
+                  div { class: "flex flex-wrap gap-2",
+                    for (idx, prof) in profiles.iter().enumerate() {
+                      {
+                        let prof_clone = prof.clone();
+                        let font_hint = match (&prof.font_family, prof.font_size_px) {
+                          (Some(f), Some(s)) => format!(" · {f} {s}px"),
+                          (Some(f), None) => format!(" · {f}"),
+                          _ => String::new(),
+                        };
+                        rsx! {
+                          button {
+                            key: "macos-prof-{idx}-{prof.source}-{prof.name}",
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs hover:border-primary/60 hover:bg-accent/60 transition-colors",
+                            onclick: move |_| {
+                              let mut next = state.terminal_appearance.peek().clone();
+                              next.apply_imported(&prof_clone);
+                              state.set_terminal_appearance(next);
+                              let loc = *state.locale.peek();
+                              state.notify(
+                                BannerKind::Success,
+                                if loc == Locale::EnUs {
+                                  format!("Applied {} profile \"{}\"", prof_clone.source, prof_clone.name)
+                                } else {
+                                  format!("已应用 {} 配色「{}」", prof_clone.source, prof_clone.name)
+                                },
+                              );
+                            },
+                            span {
+                              class: "h-3 w-3 rounded-full border",
+                              style: "background-color:{prof.palette.bg};border-color:{prof.palette.fg};",
+                            }
+                            span { class: "font-medium text-foreground", "{prof.source} · {prof.name}" }
+                            if prof.is_default {
+                              Badge { variant: BadgeVariant::Info, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                                {locale.pick("当前默认", "Default")}
+                              }
+                            }
+                            if !font_hint.is_empty() {
+                              span { class: "text-[10px] text-muted-foreground dsh-mono", "{font_hint}" }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Cross-platform `.itermcolors` XML paste importer
+        if show_xml_import() {
+          div { class: "space-y-2 rounded-md border border-border bg-muted/20 p-3",
+            div { class: "grid gap-2 sm:grid-cols-3",
+              Input {
+                size: InputSize::Sm,
+                placeholder: locale.pick("主题名称（可选，例如 MyCatppuccin）", "Theme name (optional, e.g. MyCatppuccin)"),
+                value: xml_name(),
+                on_value_change: move |v| xml_name.set(v),
+              }
+              div { class: "sm:col-span-2 flex items-center justify-end gap-2",
+                Button {
+                  variant: ButtonVariant::Primary,
+                  size: ButtonSize::Xs,
+                  onclick: move |_| {
+                    let raw = xml_input.read().clone();
+                    let name = xml_name.read().clone();
+                    match parse_itermcolors_xml(&raw, &name) {
+                      Ok(imported) => {
+                        let mut next = state.terminal_appearance.peek().clone();
+                        next.apply_imported(&imported);
+                        state.set_terminal_appearance(next);
+                        xml_error.set(None);
+                        show_xml_import.set(false);
+                        let loc = *state.locale.peek();
+                        state.notify(
+                          BannerKind::Success,
+                          if loc == Locale::EnUs {
+                            format!("Imported .itermcolors theme \"{}\"", imported.name)
+                          } else {
+                            format!("已导入 .itermcolors 主题「{}」", imported.name)
+                          },
+                        );
+                      }
+                      Err(err) => xml_error.set(Some(err)),
+                    }
+                  },
+                  {locale.pick("解析并应用", "Parse & Apply")}
+                }
+              }
+            }
+            Textarea {
+              size: TextareaSize::Sm,
+              class: "dsh-mono min-h-24 text-xs",
+              placeholder: locale.pick(
+                "粘贴 iTerm2 导出的 .itermcolors XML 内容（<?xml ... <plist>...）",
+                "Paste exported .itermcolors XML content (<?xml ... <plist>...)",
+              ),
+              value: xml_input(),
+              on_value_change: move |v| {
+                xml_input.set(v);
+                xml_error.set(None);
+              },
+            }
+            if let Some(err) = xml_error.read().clone() {
+              div { class: "text-xs text-destructive", "{err}" }
             }
           }
         }
@@ -231,6 +814,8 @@ fn TerminalPanel(session_id: String) -> Element {
     .map(|s| (s.locale)())
     .unwrap_or(Locale::ZhCn);
   let conn_seq = (state.connection_seq)();
+  let appearance = state.terminal_appearance.read().clone();
+  let palette = appearance.effective_palette();
 
   let mut terminals = use_signal(Vec::<WebTerminalInfo>::new);
   let mut shells = use_signal(Vec::<TerminalShell>::new);
@@ -252,6 +837,38 @@ fn TerminalPanel(session_id: String) -> Element {
   let mut cmd_input = use_signal(String::new);
   let mut busy = use_signal(|| false);
   let mut error_msg = use_signal(|| None::<String>);
+
+  // Inline quick SSH config prompt when user clicks "Open in iTerm2/Terminal" without ssh_target set.
+  let mut show_ssh_prompt = use_signal(|| false);
+  let mut ssh_target_draft = use_signal(String::new);
+  let mut ssh_container_draft = use_signal(|| "dsh-server".to_string());
+
+  let send_terminal_bytes = move |data: String| {
+    let mut err_sig = error_msg;
+    let mut seq_sig = write_seq;
+    let loc = *state.locale.peek();
+    let Some(sender) = uplink_sender.peek().clone() else {
+      err_sig.set(Some(
+        loc
+          .pick("终端尚未附着，无法发送输入", "Terminal is not attached; cannot send input")
+          .to_string(),
+      ));
+      return;
+    };
+    let next_seq = seq_sig.peek().saturating_add(1);
+    seq_sig.set(next_seq);
+    let msg = TerminalInput::Write {
+      sequence: next_seq,
+      data,
+      typed: Some(true),
+    };
+    if let Err(err) = sender.send(&msg) {
+      err_sig.set(Some(format!(
+        "{}{err}",
+        loc.pick("写入终端失败：", "Failed to write to terminal: ")
+      )));
+    }
+  };
 
   // Watch session terminal roster (`terminal/watch`) and load available shells (`terminal/shells`).
   use_effect(use_reactive((&session_id, &conn_seq), move |(sid, _cseq)| {
@@ -390,11 +1007,14 @@ fn TerminalPanel(session_id: String) -> Element {
                   writable: is_writable,
                   ..
                 }) => {
+                  let pal = state.terminal_appearance.peek().effective_palette();
                   term_dims.set((info.cols, info.rows));
                   {
                     let mut sc = screen.write();
                     sc.resize(info.cols, info.rows);
-                    sc.reset_with(&initial);
+                    sc.clear();
+                    sc.push_chunk_with_palette(&initial, &pal);
+                    let _ = sc.take_replies();
                   }
                   attached_info.set(Some(info));
                   writable.set(is_writable);
@@ -403,7 +1023,17 @@ fn TerminalPanel(session_id: String) -> Element {
                   term_output_tick.set(next);
                 }
                 Ok(TerminalFrame::Output { data, .. }) => {
-                  screen.write().push_chunk(&data);
+                  let pal = state.terminal_appearance.peek().effective_palette();
+                  let replies = {
+                    let mut sc = screen.write();
+                    sc.push_chunk_with_palette(&data, &pal);
+                    sc.take_replies()
+                  };
+                  if *writable.peek() {
+                    for reply in replies {
+                      send_terminal_bytes(reply);
+                    }
+                  }
                   let next = term_output_tick.peek().wrapping_add(1);
                   term_output_tick.set(next);
                 }
@@ -457,33 +1087,6 @@ fn TerminalPanel(session_id: String) -> Element {
     },
   ));
 
-  let send_terminal_bytes = move |data: String| {
-    let mut err_sig = error_msg;
-    let mut seq_sig = write_seq;
-    let loc = *state.locale.peek();
-    let Some(sender) = uplink_sender.peek().clone() else {
-      err_sig.set(Some(
-        loc
-          .pick("终端尚未附着，无法发送输入", "Terminal is not attached; cannot send input")
-          .to_string(),
-      ));
-      return;
-    };
-    let next_seq = seq_sig.peek().saturating_add(1);
-    seq_sig.set(next_seq);
-    let msg = TerminalInput::Write {
-      sequence: next_seq,
-      data,
-      typed: Some(true),
-    };
-    if let Err(err) = sender.send(&msg) {
-      err_sig.set(Some(format!(
-        "{}{err}",
-        loc.pick("写入终端失败：", "Failed to write to terminal: ")
-      )));
-    }
-  };
-
   let send_terminal_resize = move |cols: u16, rows: u16| {
     let mut err_sig = error_msg;
     let mut seq_sig = write_seq;
@@ -521,7 +1124,9 @@ fn TerminalPanel(session_id: String) -> Element {
     if let Some(el) = term_viewport.peek().clone() {
       spawn(async move {
         if let Ok(rect) = el.get_client_rect().await {
-          let (cols, rows) = compute_fit_terminal_dims(rect.size.width, rect.size.height);
+          let app = state.terminal_appearance.peek().clone();
+          let (cols, rows) =
+            compute_fit_terminal_dims_for(rect.size.width, rect.size.height, &app);
           if *term_dims.peek() != (cols, rows) {
             send_terminal_resize(cols, rows);
           }
@@ -543,7 +1148,10 @@ fn TerminalPanel(session_id: String) -> Element {
           let loc = *state.locale.peek();
           state.notify(
             BannerKind::Error,
-            format!("{}{err}", loc.pick("粘贴到终端失败：", "Failed to paste into terminal: ")),
+            format!(
+              "{}{err}",
+              loc.pick("粘贴到终端失败：", "Failed to paste into terminal: ")
+            ),
           );
         }
       }
@@ -574,6 +1182,9 @@ fn TerminalPanel(session_id: String) -> Element {
   let list = terminals.read().clone();
   let current_info = attached_info.read().clone();
   let is_attached = uplink_sender.read().is_some();
+  let canvas_css = appearance.canvas_style_css();
+  let header_css = appearance.header_style_css();
+  let ext_btn_label = external_terminal_button_label(appearance.external_terminal, locale);
 
   rsx! {
     div { class: "grid gap-4 lg:grid-cols-12",
@@ -586,8 +1197,8 @@ fn TerminalPanel(session_id: String) -> Element {
             }
             CardDescription { class: "text-xs",
               {locale.pick(
-                "与当前会话共享工作目录的远端 PTY。",
-                "Remote PTY sharing the active session's working directory.",
+                "与当前会话共享工作目录的远端 PTY（支持 Zsh / Starship）。",
+                "Remote PTY sharing the active session's working directory (supports Zsh / Starship).",
               )}
             }
           }
@@ -639,7 +1250,11 @@ fn TerminalPanel(session_id: String) -> Element {
                           active_terminal_id.set(Some(info.id.clone()));
                           state.notify(
                             BannerKind::Success,
-                            format!("{}{}", loc.pick("已创建远端终端 ", "Created remote terminal "), info.title),
+                            format!(
+                              "{}{}",
+                              loc.pick("已创建远端终端 ", "Created remote terminal "),
+                              info.title
+                            ),
                           );
                         }
                         Err(err) => {
@@ -740,8 +1355,49 @@ fn TerminalPanel(session_id: String) -> Element {
                 {
                   let (cur_cols, cur_rows) = term_dims();
                   let size_key = format!("{cur_cols}x{cur_rows}");
+                  let ext_cwd = current_info
+                    .as_ref()
+                    .map(|i| i.cwd.clone())
+                    .unwrap_or_else(|| "/workspaces".to_string());
                   rsx! {
                     div { class: "flex flex-wrap items-center gap-1.5",
+                      if can_open_external_terminal() {
+                        Button {
+                          variant: ButtonVariant::Secondary,
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          title: locale.pick(
+                            "在外部 iTerm2 / 系统 Terminal 中直连当前会话目录",
+                            "Open this session directory directly in iTerm2 or macOS Terminal",
+                          ),
+                          onclick: move |_| {
+                            let host_opt = state.hosts.peek().active_host().cloned();
+                            let pref = state.terminal_appearance.peek().external_terminal;
+                            let cwd_now = ext_cwd.clone();
+                            if let Some(host) = host_opt {
+                              let ssh_t = host.ssh_target.trim();
+                              if !ssh_t.is_empty() {
+                                let container = host.docker_container.trim();
+                                let container_opt = (!container.is_empty()).then_some(container);
+                                match build_remote_terminal_command(ssh_t, container_opt, &cwd_now) {
+                                  Ok(cmd) => launch_external_terminal_async(state, pref, cmd),
+                                  Err(err) => error_msg.set(Some(err)),
+                                }
+                                return;
+                              }
+                              if is_loopback_url(&host.base_url) && std::path::Path::new(&cwd_now).is_dir() {
+                                match build_local_terminal_command(&cwd_now) {
+                                  Ok(cmd) => launch_external_terminal_async(state, pref, cmd),
+                                  Err(err) => error_msg.set(Some(err)),
+                                }
+                                return;
+                              }
+                            }
+                            show_ssh_prompt.set(true);
+                          },
+                          "{ext_btn_label}"
+                        }
+                      }
                       div { class: "w-24",
                         NativeSelect {
                           size: NativeSelectSize::Sm,
@@ -891,6 +1547,79 @@ fn TerminalPanel(session_id: String) -> Element {
                 }
               }
             }
+
+            // Inline one-time SSH alias setup bar for external terminal launch
+            if show_ssh_prompt() && can_open_external_terminal() {
+              {
+                let prompt_cwd = current_info
+                  .as_ref()
+                  .map(|i| i.cwd.clone())
+                  .unwrap_or_else(|| "/workspaces".to_string());
+                rsx! {
+                  div { class: "mt-3 flex flex-wrap items-center gap-2 rounded-md border border-primary/30 bg-muted/40 p-2.5",
+                    span { class: "text-xs text-muted-foreground",
+                      {locale.pick(
+                        "填入当前服务器的 SSH 别名与可选容器名（保存后下次一键直连）：",
+                        "Enter this server's SSH host alias and optional container name (saved for one-click launch):",
+                      )}
+                    }
+                    div { class: "flex flex-1 flex-wrap items-center gap-2",
+                      Input {
+                        size: InputSize::Sm,
+                        class: "dsh-mono min-w-32 flex-1",
+                        placeholder: locale.pick("SSH 别名（如 my-server）", "SSH alias (e.g. my-server)"),
+                        value: ssh_target_draft(),
+                        on_value_change: move |v| ssh_target_draft.set(v),
+                      }
+                      Input {
+                        size: InputSize::Sm,
+                        class: "dsh-mono w-36",
+                        placeholder: locale.pick("容器名（可留空）", "Container (optional)"),
+                        value: ssh_container_draft(),
+                        on_value_change: move |v| ssh_container_draft.set(v),
+                      }
+                      Button {
+                        variant: ButtonVariant::Primary,
+                        size: ButtonSize::Xs,
+                        onclick: move |_| {
+                          let target = ssh_target_draft.read().trim().to_string();
+                          let container = ssh_container_draft.read().trim().to_string();
+                          let container_opt = (!container.is_empty()).then_some(container.as_str());
+                          match build_remote_terminal_command(&target, container_opt, &prompt_cwd) {
+                            Ok(cmd) => {
+                              // Persist into active HostProfile so future launches are 1-click.
+                              {
+                                let mut hosts_sig = state.hosts;
+                                let mut store = hosts_sig.write();
+                                if let Some(active_id) = store.active_host_id.clone()
+                                  && let Some(h) = store.hosts.iter_mut().find(|h| h.id == active_id)
+                                {
+                                  h.ssh_target = target;
+                                  h.docker_container = container;
+                                }
+                              }
+                              let _ = state.persist_hosts();
+                              show_ssh_prompt.set(false);
+                              error_msg.set(None);
+                              let pref = state.terminal_appearance.peek().external_terminal;
+                              launch_external_terminal_async(state, pref, cmd);
+                            }
+                            Err(err) => error_msg.set(Some(err)),
+                          }
+                        },
+                        {locale.pick("保存并打开", "Save & Open")}
+                      }
+                      Button {
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Xs,
+                        onclick: move |_| show_ssh_prompt.set(false),
+                        "{locale.t(CopyKey::CommonCancel)}"
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
           CardContent { class: "p-0",
             {
@@ -900,7 +1629,9 @@ fn TerminalPanel(session_id: String) -> Element {
               let osc_title = sc.title().map(str::to_string);
               let lines = sc.rendered_lines(is_attached);
               rsx! {
-                div { class: "flex items-center justify-between border-b border-border/50 bg-[#0d1117] px-3 py-1 text-[10px] text-[#8b949e]",
+                div {
+                  class: "flex items-center justify-between border-b border-border/50 px-3 py-1 text-[10px] opacity-85",
+                  style: "{header_css}",
                   span {
                     if let Some(t) = osc_title {
                       "ANSI VT100 · {t}"
@@ -922,7 +1653,8 @@ fn TerminalPanel(session_id: String) -> Element {
                   tabindex: "0",
                   role: "textbox",
                   "aria-label": locale.pick("交互式 ANSI 虚拟终端", "Interactive ANSI virtual terminal"),
-                  class: "h-80 sm:h-[26rem] overflow-auto bg-[#0B0F17] p-3.5 text-xs leading-snug text-[#E6EDF3] dsh-mono outline-none focus:ring-2 focus:ring-primary/60 focus:ring-inset select-text",
+                  class: "h-80 sm:h-[26rem] overflow-auto p-3.5 outline-none focus:ring-2 focus:ring-primary/60 focus:ring-inset select-text",
+                  style: "{canvas_css}",
                   onmounted: move |evt: MountedEvent| {
                     term_viewport.set(Some(evt.data()));
                     if is_attached {
@@ -975,7 +1707,7 @@ fn TerminalPanel(session_id: String) -> Element {
                     }
                   },
                   if is_empty {
-                    div { class: "text-[#8b949e]",
+                    div { class: "opacity-65",
                       if is_attached {
                         {locale.pick(
                           "(已连接 PTY，等待输出或在终端画布 / 下方输入栏键入命令...)",
@@ -992,13 +1724,13 @@ fn TerminalPanel(session_id: String) -> Element {
                     for (line_idx, line) in lines.iter().enumerate() {
                       div {
                         key: "{line_idx}",
-                        class: "min-h-[1.25em] whitespace-pre",
+                        class: "min-h-[1.1em] whitespace-pre",
                         if line.runs.is_empty() {
                           " "
                         } else {
                           for (run_idx, run) in line.runs.iter().enumerate() {
                             {
-                              let css = run.style.to_inline_css(run.is_cursor);
+                              let css = run.style.to_inline_css_with_palette(run.is_cursor, &palette);
                               rsx! {
                                 span {
                                   key: "{run_idx}",
@@ -1057,6 +1789,730 @@ fn TerminalPanel(session_id: String) -> Element {
   }
 }
 
+#[derive(Clone)]
+struct LocalTerminalSession {
+  id: String,
+  title: String,
+  cwd: String,
+  cols: u16,
+  rows: u16,
+  exited: Option<Option<i32>>,
+  handle: LocalPtyHandle,
+  screen: VtScreen,
+}
+
+/// Native Desktop local PTY multi-tab workbench (`T3a`) inheriting the user's real Mac/Linux
+/// `$SHELL` (`zsh`, `~/.zshrc`, Starship) and supporting one-click handoff to iTerm2 / Terminal.app.
+#[component]
+pub fn LocalTerminalPanel() -> Element {
+  let state = use_context::<AppState>();
+  let locale = try_use_context::<AppState>()
+    .map(|s| (s.locale)())
+    .unwrap_or(Locale::ZhCn);
+  let appearance = state.terminal_appearance.read().clone();
+  let palette = appearance.effective_palette();
+
+  let local_shells = use_signal::<Vec<LocalShellProfile>>(detect_local_shells);
+  let mut selected_shell = use_signal(move || {
+    local_shells
+      .peek()
+      .first()
+      .map(|s| s.path.clone())
+      .unwrap_or_default()
+  });
+  let mut cwd_input = use_signal(default_local_cwd);
+  let mut sessions = use_signal(Vec::<LocalTerminalSession>::new);
+  let mut active_id = use_signal(|| None::<String>);
+  let term_dims = use_signal(|| (DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS));
+  let mut term_viewport = use_signal(|| None::<Rc<MountedData>>);
+  let mut term_bottom_sentinel = use_signal(|| None::<Rc<MountedData>>);
+  let mut term_pinned_bottom = use_signal(|| true);
+  let mut output_tick = use_signal(|| 0u64);
+  let mut cmd_input = use_signal(String::new);
+  let mut error_msg = use_signal(|| None::<String>);
+
+  let send_local_bytes = move |data: String| {
+    let mut err_sig = error_msg;
+    let Some(cur_id) = active_id.peek().clone() else {
+      return;
+    };
+    let handle_opt = sessions
+      .peek()
+      .iter()
+      .find(|s| s.id == cur_id && s.exited.is_none())
+      .map(|s| s.handle.clone());
+    if let Some(handle) = handle_opt
+      && let Err(err) = handle.write_bytes(data.as_bytes())
+    {
+      err_sig.set(Some(err));
+    }
+  };
+
+  let resize_active_local = move |cols: u16, rows: u16| {
+    let mut dims_sig = term_dims;
+    let mut sess_sig = sessions;
+    let mut err_sig = error_msg;
+    dims_sig.set((cols, rows));
+    let Some(cur_id) = active_id.peek().clone() else {
+      return;
+    };
+    let mut list = sess_sig.write();
+    if let Some(sess) = list.iter_mut().find(|s| s.id == cur_id) {
+      sess.cols = cols;
+      sess.rows = rows;
+      sess.screen.resize(cols, rows);
+      if sess.exited.is_none()
+        && let Err(err) = sess.handle.resize(cols, rows)
+      {
+        err_sig.set(Some(err));
+      }
+    }
+  };
+
+  let fit_local_to_viewport = move || {
+    if let Some(el) = term_viewport.peek().clone() {
+      spawn(async move {
+        if let Ok(rect) = el.get_client_rect().await {
+          let app = state.terminal_appearance.peek().clone();
+          let (cols, rows) =
+            compute_fit_terminal_dims_for(rect.size.width, rect.size.height, &app);
+          if *term_dims.peek() != (cols, rows) {
+            resize_active_local(cols, rows);
+          }
+        }
+      });
+    }
+  };
+
+  let paste_local_clipboard = move || {
+    spawn(async move {
+      match clipboard::read_text().await {
+        Ok(raw) => {
+          let normalized = normalize_terminal_paste(&raw);
+          if !normalized.is_empty() {
+            send_local_bytes(normalized);
+          }
+        }
+        Err(err) => {
+          let loc = *state.locale.peek();
+          state.notify(
+            BannerKind::Error,
+            format!("{}{err}", loc.pick("粘贴失败：", "Paste failed: ")),
+          );
+        }
+      }
+    });
+  };
+
+  let submit_local_command = move || {
+    let mut cmd_sig = cmd_input;
+    let line = cmd_sig.read().clone();
+    cmd_sig.set(String::new());
+    send_local_bytes(format!("{line}\r"));
+  };
+
+  // Auto-scroll active local terminal to bottom when pinned.
+  use_effect(move || {
+    let _tick = output_tick();
+    if !*term_pinned_bottom.peek() {
+      return;
+    }
+    if let Some(sentinel) = term_bottom_sentinel.peek().clone() {
+      spawn(async move {
+        let _ = sentinel
+          .scroll_to_with_options(ScrollToOptions {
+            behavior: ScrollBehavior::Instant,
+            vertical: ScrollLogicalPosition::End,
+            horizontal: ScrollLogicalPosition::Nearest,
+          })
+          .await;
+      });
+    }
+  });
+
+  let selected_id = active_id.read().clone();
+  let canvas_css = appearance.canvas_style_css();
+  let header_css = appearance.header_style_css();
+  let ext_btn_label = external_terminal_button_label(appearance.external_terminal, locale);
+
+  let (active_meta, active_is_empty, active_alt, active_title, active_cols, active_rows, active_lines) = {
+    let list = sessions.read();
+    if let Some(sess) = selected_id
+      .as_deref()
+      .and_then(|id| list.iter().find(|s| s.id == id))
+    {
+      let running = sess.exited.is_none();
+      (
+        Some((
+          sess.id.clone(),
+          sess.title.clone(),
+          sess.cwd.clone(),
+          sess.exited,
+        )),
+        sess.screen.is_empty(),
+        sess.screen.in_alt_screen(),
+        sess.screen.title().map(str::to_string),
+        sess.screen.cols(),
+        sess.screen.rows(),
+        sess.screen.rendered_lines(running),
+      )
+    } else {
+      (
+        None,
+        true,
+        false,
+        None,
+        DEFAULT_TERM_COLS,
+        DEFAULT_TERM_ROWS,
+        Vec::new(),
+      )
+    }
+  };
+  let active_running = active_meta.as_ref().is_some_and(|m| m.3.is_none());
+
+  let session_summaries: Vec<(String, String, String, u16, u16, bool)> = sessions
+    .read()
+    .iter()
+    .map(|s| {
+      (
+        s.id.clone(),
+        s.title.clone(),
+        s.cwd.clone(),
+        s.cols,
+        s.rows,
+        s.exited.is_none(),
+      )
+    })
+    .collect();
+
+  rsx! {
+    div { class: "grid gap-4 lg:grid-cols-12",
+      // Left local shell launcher & session list
+      div { class: "lg:col-span-4 space-y-3",
+        Card { class: "shadow-none",
+          CardHeader { class: "p-4 pb-2",
+            CardTitle { class: "text-sm",
+              "{locale.pick(\"本机终端\", \"Local Terminals\")} ({session_summaries.len()})"
+            }
+            CardDescription { class: "text-xs",
+              {locale.pick(
+                "直接运行当前电脑的登录 Shell（完整继承本地 ~/.zshrc 与 Starship 配置）。",
+                "Runs your local login shell directly (inherits local ~/.zshrc and Starship config).",
+              )}
+            }
+          }
+          CardContent { class: "p-4 pt-2 space-y-3",
+            div { class: "space-y-2",
+              if !local_shells.read().is_empty() {
+                NativeSelect {
+                  size: NativeSelectSize::Sm,
+                  "aria-label": locale.pick("选择本机 Shell", "Select local shell"),
+                  on_value_change: move |p: String| selected_shell.set(p),
+                  for sh in local_shells.read().iter() {
+                    NativeSelectOption {
+                      key: "{sh.path}",
+                      value: sh.path.clone(),
+                      selected: selected_shell() == sh.path,
+                      "{sh.name} ({sh.path})"
+                    }
+                  }
+                }
+              }
+              Input {
+                size: InputSize::Sm,
+                class: "dsh-mono text-xs",
+                placeholder: locale.pick("本机启动目录（默认 $HOME）", "Local working directory (default $HOME)"),
+                value: cwd_input(),
+                on_value_change: move |v: String| cwd_input.set(v),
+              }
+              div { class: "flex flex-wrap items-center gap-2",
+                Button {
+                  variant: ButtonVariant::Primary,
+                  size: ButtonSize::Sm,
+                  class: "flex-1 whitespace-nowrap",
+                  onclick: move |_| {
+                    let shell_path = {
+                      let s = selected_shell.read().trim().to_string();
+                      (!s.is_empty()).then_some(s)
+                    };
+                    let cwd = {
+                      let c = cwd_input.read().trim().to_string();
+                      (!c.is_empty()).then_some(c)
+                    };
+                    let (cols, rows) = *term_dims.peek();
+                    match spawn_local_pty(LocalPtySpawnRequest {
+                      shell_path,
+                      cwd,
+                      cols,
+                      rows,
+                    }) {
+                      Ok((handle, mut rx)) => {
+                        let id = format!("local-{}", &Uuid::new_v4().simple().to_string()[..10]);
+                        let title = handle.shell_name().to_string();
+                        let actual_cwd = handle.cwd().to_string();
+                        let sess = LocalTerminalSession {
+                          id: id.clone(),
+                          title: title.clone(),
+                          cwd: actual_cwd,
+                          cols,
+                          rows,
+                          exited: None,
+                          handle: handle.clone(),
+                          screen: VtScreen::new(cols, rows),
+                        };
+                        sessions.write().push(sess);
+                        active_id.set(Some(id.clone()));
+                        error_msg.set(None);
+                        term_pinned_bottom.set(true);
+
+                        spawn(async move {
+                          while let Some(evt) = rx.recv().await {
+                            match evt {
+                              LocalPtyEvent::Output(chunk) => {
+                                let pal = state.terminal_appearance.peek().effective_palette();
+                                let replies = {
+                                  let mut list = sessions.write();
+                                  if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+                                    s.screen.push_chunk_with_palette(&chunk, &pal);
+                                    s.screen.take_replies()
+                                  } else {
+                                    break;
+                                  }
+                                };
+                                for reply in replies {
+                                  let _ = handle.write_bytes(reply.as_bytes());
+                                }
+                                let next = output_tick.peek().wrapping_add(1);
+                                output_tick.set(next);
+                              }
+                              LocalPtyEvent::Exited(code) => {
+                                let mut list = sessions.write();
+                                if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+                                  s.exited = Some(code);
+                                }
+                                let next = output_tick.peek().wrapping_add(1);
+                                output_tick.set(next);
+                                break;
+                              }
+                            }
+                          }
+                        });
+                      }
+                      Err(err) => error_msg.set(Some(err)),
+                    }
+                  },
+                  {locale.pick("+ 新建本机终端", "+ New Local Terminal")}
+                }
+                if can_open_external_terminal() {
+                  Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    class: "whitespace-nowrap shrink-0",
+                    onclick: move |_| {
+                      let cwd = cwd_input.read().clone();
+                      let pref = state.terminal_appearance.peek().external_terminal;
+                      match build_local_terminal_command(&cwd) {
+                        Ok(cmd) => launch_external_terminal_async(state, pref, cmd),
+                        Err(err) => error_msg.set(Some(err)),
+                      }
+                    },
+                    "{ext_btn_label}"
+                  }
+                }
+              }
+            }
+
+            if session_summaries.is_empty() {
+              div { class: "rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground",
+                {locale.pick(
+                  "点击「+ 新建本机终端」即可在应用内启动本机 Zsh / Starship；也可直接点右侧按钮在外部 iTerm2 / Terminal 打开。",
+                  "Click \"+ New Local Terminal\" to launch your local Zsh / Starship inside the app, or open externally in iTerm2 / Terminal.",
+                )}
+              }
+            } else {
+              div { class: "space-y-1.5",
+                for (id, title, cwd, cols, rows, running) in session_summaries.iter() {
+                  {
+                    let tid = id.clone();
+                    let is_sel = selected_id.as_deref() == Some(id.as_str());
+                    let cls = if is_sel {
+                      "flex w-full items-center justify-between gap-2 rounded-md border border-primary/50 bg-accent px-2.5 py-2 text-left text-xs"
+                    } else {
+                      "flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-left text-xs hover:bg-accent/50 transition-colors"
+                    };
+                    rsx! {
+                      button {
+                        key: "{id}",
+                        r#type: "button",
+                        class: "{cls}",
+                        onclick: move |_| active_id.set(Some(tid.clone())),
+                        div { class: "min-w-0 space-y-0.5",
+                          div { class: "truncate font-medium text-foreground", "{title}" }
+                          div { class: "truncate dsh-mono text-[10px] text-muted-foreground",
+                            "{cwd} · {cols}x{rows}"
+                          }
+                        }
+                        Badge {
+                          variant: if *running { BadgeVariant::Success } else { BadgeVariant::Secondary },
+                          style: BadgeStyle::Soft,
+                          size: BadgeSize::Xs,
+                          if *running { "running" } else { "exited" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Right local PTY viewport
+      div { class: "lg:col-span-8 space-y-3",
+        if let Some(err) = error_msg.read().clone() {
+          Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-3",
+            AlertDescription { class: "text-xs", "{err}" }
+          }
+        }
+
+        Card { class: "shadow-none overflow-hidden",
+          CardHeader { class: "p-3 sm:p-4 border-b border-border",
+            div { class: "flex flex-wrap items-center justify-between gap-2",
+              div { class: "min-w-0 flex items-center gap-2",
+                if let Some((_id, title, cwd, exited)) = &active_meta {
+                  span { class: "truncate text-sm font-semibold text-foreground", "{title}" }
+                  Badge {
+                    variant: if exited.is_none() { BadgeVariant::Success } else { BadgeVariant::Secondary },
+                    style: BadgeStyle::Soft,
+                    size: BadgeSize::Xs,
+                    if let Some(code) = exited {
+                      if let Some(c) = code {
+                        "exited ({c})"
+                      } else {
+                        "exited"
+                      }
+                    } else {
+                      "local"
+                    }
+                  }
+                  span { class: "hidden sm:inline truncate dsh-mono text-[11px] text-muted-foreground max-w-52",
+                    "{cwd}"
+                  }
+                } else {
+                  span { class: "text-sm font-semibold text-muted-foreground",
+                    {locale.pick("未打开本机终端", "No local terminal open")}
+                  }
+                }
+              }
+
+              if let Some((cur_id, _title, cur_cwd, _exited)) = active_meta.clone() {
+                {
+                  let (cur_cols, cur_rows) = term_dims();
+                  let size_key = format!("{cur_cols}x{cur_rows}");
+                  let close_id = cur_id.clone();
+                  let clear_id = cur_id.clone();
+                  let copy_id = cur_id.clone();
+                  rsx! {
+                    div { class: "flex flex-wrap items-center gap-1.5",
+                      if can_open_external_terminal() {
+                        Button {
+                          variant: ButtonVariant::Secondary,
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          onclick: move |_| {
+                            let pref = state.terminal_appearance.peek().external_terminal;
+                            match build_local_terminal_command(&cur_cwd) {
+                              Ok(cmd) => launch_external_terminal_async(state, pref, cmd),
+                              Err(err) => error_msg.set(Some(err)),
+                            }
+                          },
+                          "{ext_btn_label}"
+                        }
+                      }
+                      div { class: "w-24",
+                        NativeSelect {
+                          size: NativeSelectSize::Sm,
+                          "aria-label": locale.pick("终端尺寸", "Terminal size"),
+                          on_value_change: move |val: String| {
+                            if let Some((c_s, r_s)) = val.split_once('x')
+                              && let (Ok(c), Ok(r)) = (c_s.parse::<u16>(), r_s.parse::<u16>())
+                            {
+                              resize_active_local(c, r);
+                            }
+                          },
+                          for (label, cols, rows) in TERMINAL_SIZE_PRESETS.iter() {
+                            {
+                              let opt = format!("{cols}x{rows}");
+                              rsx! {
+                                NativeSelectOption {
+                                  key: "{opt}",
+                                  value: opt.clone(),
+                                  selected: size_key == opt,
+                                  "{label}"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                      Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Xs,
+                        disabled: !active_running,
+                        onclick: move |_| fit_local_to_viewport(),
+                        {locale.pick("适配窗口", "Fit")}
+                      }
+                      Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Xs,
+                        disabled: !active_running,
+                        onclick: move |_| paste_local_clipboard(),
+                        {locale.pick("粘贴", "Paste")}
+                      }
+                      Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Xs,
+                        disabled: !active_running,
+                        onclick: move |_| send_local_bytes("\x03".to_string()),
+                        "Ctrl+C"
+                      }
+                      Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Xs,
+                        disabled: !active_running,
+                        onclick: move |_| send_local_bytes("\x04".to_string()),
+                        "Ctrl+D"
+                      }
+                      Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Xs,
+                        disabled: !active_running,
+                        onclick: move |_| send_local_bytes("\t".to_string()),
+                        "Tab"
+                      }
+                      Button {
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Xs,
+                        onclick: move |_| {
+                          let text = sessions
+                            .peek()
+                            .iter()
+                            .find(|s| s.id == copy_id)
+                            .map(|s| s.screen.plain_text())
+                            .unwrap_or_default();
+                          if !text.is_empty() {
+                            spawn(async move {
+                              let loc = *state.locale.peek();
+                              match clipboard::copy_text(text).await {
+                                Ok(()) => state.notify(
+                                  BannerKind::Success,
+                                  loc.pick("已复制终端文本", "Copied terminal output"),
+                                ),
+                                Err(err) => state.notify(
+                                  BannerKind::Error,
+                                  format!("{}{err}", loc.pick("复制失败：", "Copy failed: ")),
+                                ),
+                              }
+                            });
+                          }
+                        },
+                        {locale.pick("复制", "Copy")}
+                      }
+                      Button {
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Xs,
+                        onclick: move |_| {
+                          let mut list = sessions.write();
+                          if let Some(s) = list.iter_mut().find(|s| s.id == clear_id) {
+                            s.screen.clear();
+                          }
+                        },
+                        {locale.pick("清屏", "Clear")}
+                      }
+                      Button {
+                        variant: ButtonVariant::Destructive,
+                        size: ButtonSize::Xs,
+                        onclick: move |_| {
+                          let next_sel = {
+                            let mut list = sessions.write();
+                            if let Some(pos) = list.iter().position(|s| s.id == close_id) {
+                              let removed = list.remove(pos);
+                              removed.handle.close();
+                            }
+                            list.first().map(|s| s.id.clone())
+                          };
+                          active_id.set(next_sel);
+                        },
+                        {locale.pick("关闭终端", "Close")}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          CardContent { class: "p-0",
+            div {
+              class: "flex items-center justify-between border-b border-border/50 px-3 py-1 text-[10px] opacity-85",
+              style: "{header_css}",
+              span {
+                if let Some(t) = active_title {
+                  "Local PTY · {t}"
+                } else {
+                  {locale.pick(
+                    "Local PTY · 本机登录 Shell，点击画布直接键入（支持 Starship / TrueColor / 宽字符）",
+                    "Local PTY · Native login shell — click canvas to type live (Starship / TrueColor / Wide chars)",
+                  )}
+                }
+              }
+              div { class: "flex items-center gap-2 dsh-mono",
+                if active_alt {
+                  span { class: "rounded bg-sky-500/20 px-1.5 py-0.5 text-sky-300", "ALT-SCREEN" }
+                }
+                span { "{active_cols}×{active_rows}" }
+              }
+            }
+
+            div {
+              tabindex: "0",
+              role: "textbox",
+              "aria-label": locale.pick("交互式本机 PTY 终端", "Interactive local PTY terminal"),
+              class: "h-80 sm:h-[26rem] overflow-auto p-3.5 outline-none focus:ring-2 focus:ring-primary/60 focus:ring-inset select-text",
+              style: "{canvas_css}",
+              onmounted: move |evt: MountedEvent| {
+                term_viewport.set(Some(evt.data()));
+                if active_running {
+                  fit_local_to_viewport();
+                }
+              },
+              onscroll: move |_| {
+                if let Some(el) = term_viewport.peek().clone() {
+                  spawn(async move {
+                    if let (Ok(offset), Ok(rect), Ok(size)) = (
+                      el.get_scroll_offset().await,
+                      el.get_client_rect().await,
+                      el.get_scroll_size().await,
+                    ) {
+                      let near = crate::views::chat::is_near_bottom(
+                        offset.y,
+                        rect.size.height,
+                        size.height,
+                        40.0,
+                      );
+                      if *term_pinned_bottom.peek() != near {
+                        term_pinned_bottom.set(near);
+                      }
+                    }
+                  });
+                }
+              },
+              onpaste: move |evt: ClipboardEvent| {
+                if !active_running {
+                  return;
+                }
+                evt.prevent_default();
+                paste_local_clipboard();
+              },
+              onkeydown: move |evt: KeyboardEvent| {
+                if !active_running {
+                  return;
+                }
+                let is_paste = matches!(&evt.key(), Key::Character(c) if c.eq_ignore_ascii_case("v"))
+                  && (evt.modifiers().meta()
+                    || (evt.modifiers().ctrl() && evt.modifiers().shift()));
+                if is_paste {
+                  evt.prevent_default();
+                  paste_local_clipboard();
+                  return;
+                }
+                if let Some(seq) = encode_terminal_key(&evt.key(), evt.modifiers()) {
+                  evt.prevent_default();
+                  send_local_bytes(seq);
+                }
+              },
+              if active_is_empty {
+                div { class: "opacity-65",
+                  if active_running {
+                    {locale.pick(
+                      "(本机 PTY 正在初始化 Shell 与 Starship...)",
+                      "(Initializing local shell and Starship prompt...)",
+                    )}
+                  } else {
+                    {locale.pick(
+                      "(请在左侧点击「+ 新建本机终端」启动本机 Zsh / Bash)",
+                      "(Click \"+ New Local Terminal\" on the left to start your local Zsh / Bash)",
+                    )}
+                  }
+                }
+              } else {
+                for (line_idx, line) in active_lines.iter().enumerate() {
+                  div {
+                    key: "local-line-{line_idx}",
+                    class: "min-h-[1.1em] whitespace-pre",
+                    if line.runs.is_empty() {
+                      " "
+                    } else {
+                      for (run_idx, run) in line.runs.iter().enumerate() {
+                        {
+                          let css = run.style.to_inline_css_with_palette(run.is_cursor, &palette);
+                          rsx! {
+                            span {
+                              key: "local-run-{run_idx}",
+                              style: "{css}",
+                              "{run.text}"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              div {
+                class: "h-px w-full",
+                "aria-hidden": "true",
+                onmounted: move |evt: MountedEvent| {
+                  term_bottom_sentinel.set(Some(evt.data()));
+                },
+              }
+            }
+
+            div { class: "flex items-center gap-2 border-t border-border bg-card p-3",
+              Input {
+                size: InputSize::Sm,
+                class: "dsh-mono flex-1",
+                placeholder: locale.pick(
+                  "输入本机 Shell 命令并按 Enter 执行...",
+                  "Enter a local shell command and press Enter...",
+                ),
+                disabled: !active_running,
+                value: cmd_input(),
+                on_value_change: move |v: String| cmd_input.set(v),
+                onkeydown: move |evt: KeyboardEvent| {
+                  if evt.key() == Key::Enter {
+                    evt.prevent_default();
+                    submit_local_command();
+                  }
+                },
+              }
+              Button {
+                variant: ButtonVariant::Primary,
+                size: ButtonSize::Sm,
+                class: "whitespace-nowrap shrink-0",
+                disabled: !active_running,
+                onclick: move |_| submit_local_command(),
+                {locale.pick("执行", "Run")}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 #[component]
 fn JobsPanel(session_id: String) -> Element {
   let state = use_context::<AppState>();
@@ -1064,6 +2520,8 @@ fn JobsPanel(session_id: String) -> Element {
     .map(|s| (s.locale)())
     .unwrap_or(Locale::ZhCn);
   let conn_seq = (state.connection_seq)();
+  let appearance = state.terminal_appearance.read().clone();
+  let job_canvas_css = appearance.canvas_style_css();
 
   let mut jobs = use_signal(Vec::<JobView>::new);
   let mut selected_job_id = use_signal(|| None::<String>);
@@ -1368,7 +2826,9 @@ fn JobsPanel(session_id: String) -> Element {
                 )}
               }
             }
-            pre { class: "h-80 sm:h-96 overflow-auto bg-[#0B0F17] p-3.5 text-xs leading-relaxed text-[#E6EDF3] dsh-mono whitespace-pre-wrap break-words",
+            pre {
+              class: "h-80 sm:h-96 overflow-auto p-3.5 whitespace-pre-wrap break-words",
+              style: "{job_canvas_css}",
               if job_chunks.read().is_empty() {
                 {locale.pick("(暂无输出日志)", "(No output logs yet)")}
               } else {
@@ -1377,7 +2837,7 @@ fn JobsPanel(session_id: String) -> Element {
                     let cls = match ch.channel.as_deref() {
                       Some("stderr") => "text-[#FCA5A5]",
                       Some("log") => "text-[#93C5FD]",
-                      _ => "text-[#E6EDF3]",
+                      _ => "",
                     };
                     rsx! {
                       span { key: "chunk-{i}",
@@ -1423,8 +2883,17 @@ mod tests {
   fn computes_fit_terminal_dims_and_normalizes_paste_safely() {
     assert_eq!(compute_fit_terminal_dims(0.0, 0.0), (DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS));
     let (c, r) = compute_fit_terminal_dims(900.0, 440.0);
-    assert!((100..=140).contains(&c));
-    assert!((20..=30).contains(&r));
+    assert!((90..=140).contains(&c));
+    assert!((20..=32).contains(&r));
+
+    let large_font = TerminalAppearance {
+      font_size_px: 18,
+      line_height_pct: 140,
+      ..TerminalAppearance::default()
+    };
+    let (c_big, r_big) = compute_fit_terminal_dims_for(900.0, 440.0, &large_font);
+    assert!(c_big < c);
+    assert!(r_big < r);
 
     assert_eq!(
       normalize_terminal_paste("echo hi\r\necho bye\n\0ok"),
