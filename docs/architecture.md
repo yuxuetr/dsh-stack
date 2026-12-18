@@ -32,9 +32,10 @@
     │   │   ├── api-server.patch.yml
     │   │   ├── lsp.patch.yml       # 默认启用的 Rust/TS/Python Host LSP
     │   │   ├── browser-use.patch.yml  # opt-in Playwright MCP 无头浏览器
+    │   │   ├── forge.patch.yml        # opt-in 纯 Host Forge 栈（GitHub / GHES / 自托管 GitLab）
     │   │   ├── im-connector.patch.yml # opt-in 飞书/Telegram 遥控
     │   │   └── plugins/
-    │   │       ├── api-server-runtime/  # SPA/PWA 托管、/api/workspace.clone、/api/ops/status
+    │   │       ├── api-server-runtime/  # SPA/PWA 托管、/api/git/*、/api/workspace.clone、/api/ops/status
     │   │       ├── static-token-auth/   # 多设备可吊销 Token + HttpOnly Cookie + 脱敏审计
     │   │       └── notification-relay/  # 多通道 Webhook + 纯 Node RFC 8291 Web Push
     │   ├── scripts/                # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh
@@ -56,7 +57,8 @@
 | 多设备鉴权与脱敏审计（`static-token-auth`） | **Server 扩展** | 支持主 Token、可独立吊销设备 Token 与同源 `HttpOnly` Cookie |
 | 后台事件中继（`notification-relay`） | **Server 扩展** | 飞书/Telegram/Bark/通用 HMAC Webhook + 纯 Node RFC 8291/8292 Web Push |
 | IM 遥控（飞书 / Telegram，`im-connector.patch.yml`） | **Server 可选扩展** | 默认关闭（opt-in），强制白名单（`configure-im.sh`） |
-| 对话渲染、审批弹窗、文件/终端/设置/通知管理 UI | **Dioxus Client** | 基于 Dioxus 0.7 + `dioxus-shadcn` 0.9（Desktop / Web PWA / iOS / Android）与 `dsh-tui`，100% 中英双语，零 Electron / 零 `eval` |
+| Git 只读浏览与 Forge PR/MR Host（`/api/git/*`、`forge.patch.yml`） | **Server 扩展 / 可选 Host** | `/api/git/*` 受控只读（零 Shell + 工作区沙箱）；`DSH_ENABLE_FORGE=1` 挂载上游纯 Host Forge 栈与 `gh`/`glab` CLI（持久化凭证 + 企业 CA 根证书合并） |
+| 对话渲染、审批弹窗、代码中心（文件富预览 / SVG Git 图 / PR 审查）、终端/设置/通知 UI | **Dioxus Client** | 基于 Dioxus 0.7 + `dioxus-shadcn` 0.9（Desktop / Web PWA / iOS / Android）与 `dsh-tui`，100% 中英双语，零 Electron / 零 `eval` |
 
 ## 4. 演进成果总览
 

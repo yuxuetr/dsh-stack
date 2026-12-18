@@ -49,7 +49,7 @@ flowchart LR
 
 | Target | Entry / Artifact | Key Capabilities |
 | :--- | :--- | :--- |
-| **Headless Server** | `server/Dockerfile` + `docker-compose.yml` | Clientless DSH Cordis Host (strips 60+ browser UI plugins), Linux `bubblewrap` + `Landlock` sandbox, Rust/TS/Python toolchains + Host LSP (`DSH_ENABLE_LSP=1`), opt-in Playwright Chromium (`DSH_ENABLE_BROWSER=1`), opt-in Feishu/Telegram IM overlay, online SQLite backup & rollback |
+| **Headless Server** | `server/Dockerfile` + `docker-compose.yml` | Clientless DSH Cordis Host (strips 60+ browser UI plugins), Linux `bubblewrap` + `Landlock` sandbox, Rust/TS/Python toolchains + Host LSP (`DSH_ENABLE_LSP=1`), opt-in Playwright Chromium (`DSH_ENABLE_BROWSER=1`), opt-in Forge PR/MR Host (`DSH_ENABLE_FORGE=1`, `gh` + `glab` + enterprise CA bundle), read-only `/api/git/*`, opt-in Feishu/Telegram IM overlay, online SQLite backup & rollback |
 | **macOS Desktop** | `DSH Desktop.app` & `.dmg` | Native fullsize unified titlebar, bilingual AppKit menu bar & tray icon, minimize-to-tray, Dock badge/bounce, optional macOS Keychain (`dev.dshstack.desktop`), resizable 3-pane workbench, `⌘K` command palette |
 | **Web (WASM) PWA** | Same-origin hosted by `dsh-server` | `HttpOnly; SameSite=Strict; Secure` device-bound session cookies, installable standalone PWA (`manifest.webmanifest` + `sw.js`), zero-`eval` `web-sys` `PushManager` Web Push notifications |
 | **iOS** | Simulator (`run-ios-sim.sh`) & Physical (`run-ios-device.sh`) | Custom `DshSceneDelegate` bridge for modern iOS SDKs, safe-area `< 768px` bottom tab bar, foreground-resume fast reconnect, `xcrun devicectl` physical-device deployment |
@@ -63,7 +63,8 @@ flowchart LR
 - **Full Official DSH Feature Parity (Zero Electron)**:
   - Multi-workspace & multi-session management, FTS5 cross-session search, pin/archive/fork, turn outline & session stats drawer, Markdown/ZIP export, rewind, and sidechat.
   - Multi-file & clipboard screenshot drag/drop upload (up to 20 MiB/file), pending message queue (edit/steer/cancel), `/` slash & `@` file/session inline completion, secret redaction in user bubbles, unified diffs & deliverables cards, Plan Mode & Goal bar, Subagent tree, Agent Teams board, and Workflow cards.
-  - Pure-Rust zero-`eval` GFM Markdown renderer with lexical syntax highlighting (10 languages), LaTeX-to-MathML math rendering, structured Mermaid diagrams, CSV/TSV tables, collapsible JSON trees, and 10 MiB inline PDF preview.
+  - Pure-Rust zero-`eval` GFM Markdown & unified file preview (`FilePreviewPane`): TOC outline, Preview/Split/Source modes, safe HTTPS & workspace-relative image rendering, relative `.md` navigation, lexical syntax highlighting (16 languages), LaTeX-to-MathML math, structured Mermaid diagrams, CSV/TSV tables, collapsible JSON trees, and 10 MiB inline PDF preview.
+  - Integrated Workspace Code Hub (**Files | Git | PR / MR**): pure-Rust topological lane algorithm with native inline `<svg>` multi-branch commit graphs, Unified/Split diffs, working-tree inspection, and opt-in upstream Forge PR/MR review for GitHub, GitHub Enterprise, GitLab.com, and self-managed HTTPS GitLab (live host editing + custom CA trust + inline review threads + "Cite to Chat").
   - Interactive ANSI/VT100 24-bit color virtual terminal (`terminal/attach`) + background job live streaming (`job/follow`) + Schedule automation center (`schedule/*`) + Extensions hub (bundles, plugins, market, skills, MCP).
 - **Hardened Self-Hosting & Security**:
   - Container binds strictly to loopback (`127.0.0.1:23080->3080`) behind a Host/Origin trust fence (`DSH_TRUSTED_HOSTS`).
@@ -99,9 +100,10 @@ dsh-stack/
 │   │   ├── api-server.patch.yml    # Core clientless Host overlay
 │   │   ├── lsp.patch.yml           # Default Host LSP overlay (Rust / TS / Python)
 │   │   ├── browser-use.patch.yml   # Opt-in Playwright MCP Chromium overlay
+│   │   ├── forge.patch.yml         # Opt-in pure-Host Forge overlay (GitHub / GHES / self-managed GitLab)
 │   │   ├── im-connector.patch.yml  # Opt-in Feishu / Telegram Host IM overlay
 │   │   └── plugins/
-│   │       ├── api-server-runtime/ # Same-origin PWA hosting, /api/workspace.clone, /api/ops/status
+│   │       ├── api-server-runtime/ # Same-origin PWA hosting, /api/git/*, /api/workspace.clone, /api/ops/status
 │   │       ├── static-token-auth/  # Multi-device SHA-256 auth + HttpOnly Cookie + audit log
 │   │       └── notification-relay/ # Multi-channel Webhooks + pure-Node RFC 8291 Web Push
 │   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh

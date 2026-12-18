@@ -273,3 +273,29 @@ bash dsh-stack/scripts/verify-upstream-compat.sh --fast
 
 巡检通过后，再按需执行 `DSH_REMOTE_HOST=<your-server> bash dsh-stack/server/scripts/deploy-cu.sh` 构建并滚动更新服务端。
 
+---
+
+## 9. 启用 Forge PR / MR 审查中心与企业私有 HTTPS GitLab
+
+服务端默认关闭 Forge 栈以保持精简；按需在 `/data/dsh-server/.env` 开启即可统一支持 **GitHub.com**、**GitHub Enterprise Server**、**GitLab.com** 与 **企业自部署 HTTPS GitLab**（含自定义端口 `host:port` 与多级嵌套子组 `group/subgroup/repo`）：
+
+```bash
+# 1. 在 /data/dsh-server/.env 追加（逗号分隔多个域名）
+DSH_ENABLE_FORGE=1
+DSH_FORGE_GITHUB_HOSTS=github.com
+DSH_FORGE_GITLAB_HOSTS=gitlab.com,gitlab.internal.example
+
+# 2. 若企业私有 GitLab 使用内部私有 CA 签发的 HTTPS 证书：
+#    将根/中间 CA 证书（PEM 格式，.crt 或 .pem）放入持久化目录：
+mkdir -p /data/dsh-server/data/certs
+cp /path/to/enterprise-root-ca.crt /data/dsh-server/data/certs/
+#    entrypoint.sh 启动时会自动与系统根证书合并为 $DSH_HOME/certs/combined-ca.crt，
+#    并导出 SSL_CERT_FILE / GIT_SSL_CAINFO / NODE_EXTRA_CA_CERTS，同时对 glab / gh / git / Node 生效。
+
+# 3. 重建或重启容器后，在容器内执行一次 CLI 登录（凭证持久化在 $DSH_HOME/gh 与 $DSH_HOME/glab）：
+docker exec -it dsh-server gh auth login
+docker exec -it dsh-server glab auth login --hostname gitlab.internal.example
+```
+
+> 启用后无需重启容器，也可直接在客户端「文件 → PR / MR → 宿主机与登录」面板中添加或移除私有 GitLab / GHES 域名（底层调用 `settings/mutate` 热更新 `forge-gitlab` / `forge-github` 配置）并实时探测 CLI 登录状态。
+

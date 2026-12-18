@@ -207,11 +207,9 @@ pub fn GitExplorerPanel(
           skip: Some(0),
           search: (!search_val.is_empty()).then_some(search_val),
         };
-        let (st_res, br_res, gr_res) = tokio::join!(
-          client.git_status(&path),
-          client.git_branches(&path),
-          client.git_graph(&graph_query)
-        );
+        let st_res = client.git_status(&path).await;
+        let br_res = client.git_branches(&path).await;
+        let gr_res = client.git_graph(&graph_query).await;
 
         match st_res {
           Ok(st) => {
@@ -289,8 +287,8 @@ pub fn GitExplorerPanel(
               file: file_filter,
               context: Some(3),
             };
-            let (detail_res, diff_res) =
-              tokio::join!(client.git_commit(&path, &sha), client.git_diff(&diff_query));
+            let detail_res = client.git_commit(&path, &sha).await;
+            let diff_res = client.git_diff(&diff_query).await;
             match detail_res {
               Ok(d) => commit_detail.set(Some(d)),
               Err(err) => {

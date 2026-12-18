@@ -545,3 +545,25 @@ Typert 网关对 `payload.args` 做**严格键集合校验**（多键或缺失�
 | `POST /api/push/subscribe` | HTTP JSON（需鉴权） | `{ "endpoint": "https://...", "keys": { "p256dh", "auth" }, "label"? }` | `{ ok: true, id, subscriptions[] }` |
 | `DELETE /api/push/subscribe` | HTTP JSON（需鉴权） | `{ "id"? \| "endpoint"? }` | `{ ok: true, subscriptions[] }` |
 | `POST /api/push/test` | HTTP JSON（需鉴权） | `{ "subscriptionId"? }` | `{ results: DeliveryOutcome[] }` |
+| `GET /api/git/status` | HTTP JSON（需鉴权、只读） | Query `path`（严格限定于 `DSH_WORKSPACE_ROOT` 内） | `{ isGitRepo, repoRoot?, branch?, oid?, upstream?, ahead, behind, detached, clean, staged[], unstaged[], untracked[], truncated }` |
+| `GET /api/git/branches` | HTTP JSON（需鉴权、只读） | Query `path` | `{ isGitRepo, repoRoot?, current?, locals[], remotes[], tags[] }` |
+| `GET /api/git/graph` | HTTP JSON（需鉴权、只读） | Query `path`, `branch?`, `limit?` (1..200), `skip?`, `search?` | `{ isGitRepo, repoRoot?, headOid?, commits[{ oid, shortOid, parents[], authorName, authorEmail, timestamp, subject, refs[] }], hasMore }` |
+| `GET /api/git/commit` | HTTP JSON（需鉴权、只读） | Query `path`, `sha` | `{ repoRoot, commit, files[{ path, oldPath?, status, additions, deletions, binary }], totalFiles, truncated }` |
+| `GET /api/git/diff` | HTTP JSON（需鉴权、只读） | Query `path`, `scope` (`commit`\|`staged`\|`unstaged`), `sha?`, `file?`, `context?` | `{ repoRoot, scope, sha?, truncated, files[{ path, oldPath?, status, binary, additions, deletions, hunks[] }] }` |
+
+### 7.11 `forgePanel` 命名空间（`DSH_ENABLE_FORGE=1` 可选挂载，纯 Host `client-ui-forge`）
+
+| Endpoint | 模式 | `payload.args` | 返回值 / 流帧 |
+| :--- | :--- | :--- | :--- |
+| `forgePanel/providerHosts` | stream | `{}` | `{ providers: [{ forge, hosts[] }] }` |
+| `forgePanel/reviewLists` | stream | `{ "query": { "repository": null \| { host, owner, name }, "states": string[], "order": "updated"\|"newest"\|"oldest", "author": string \| null } }` | `{ hosts: ForgeReviewHost[], reading: boolean }` |
+| `forgePanel/reviewCount` | stream | `{}` | `{ reviewRequested: number \| null }` |
+| `forgePanel/reviewChangeRequest` | stream | `{ "url": string }` | `{ url, ref, forge, update, snapshot, reviewRevision }` |
+| `forgePanel/hostReadiness` | unary | `{ "forge": string, "host": string }` | `{ state, message, signIn: { command } \| null }` |
+| `forgePanel/reviewRefresh` / `reviewPoll` | unary | `{}` / `{ "url": string }` | `void` |
+| `forgePanel/reviewDescription` / `reviewActivity` / `reviewCommits` | unary | `{ "url": string }` | `ChangeRequestDescription` / `ChangeRequestActivity \| null` / `ForgeCommitList \| null` |
+| `forgePanel/reviewDiff` | unary | `{ "url": string, "commits": ForgeChangeCommits \| null }` | `ForgeChangeRequestDiff` |
+| `forgePanel/reviewChecks` / `reviewThreads` | unary | `{ "url", "headSha" }` / `{ "url", "headSha", "fresh": boolean }` | `ChangeRequestSnapshot` / `ForgeReviewData` |
+| `forgePanel/reviewComment` | unary | `{ "url": string, "body": string }` | `void` |
+| `forgePanel/reviewThreadWrite` / `reviewSubmit` | unary | `{ "url", "write": ForgeReviewWrite }` / `{ "url", "request": ForgeReviewRequest }` | `ForgeReviewWriteResult` / `ForgeReviewResult` |
+| `forgePanel/reviewChangeState` / `reviewMerge` / `reviewSetAutoMerge` / `reviewRerunChecks` / `reviewUpdateBranch` | unary | 参见 `dsh-client-rs` `forge_review_*` 方法精确签名 | `void` |
