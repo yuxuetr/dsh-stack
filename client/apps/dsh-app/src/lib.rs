@@ -12,6 +12,7 @@ pub mod ios_scene;
 pub mod markdown;
 pub mod state;
 pub mod syntax;
+pub mod terminal_theme;
 pub mod transcript;
 pub mod views;
 pub mod vt_screen;
@@ -977,6 +978,7 @@ flowchart LR
         workbench_pct: Some(32),
         composer_send_mode: "cmd-enter".into(),
         window_geometry: None,
+        terminal_appearance: crate::terminal_theme::TerminalAppearance::default(),
       });
       state.snapshot.write().pending_approvals.push(PendingApproval {
         client_id: "c1".into(),

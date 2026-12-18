@@ -6,6 +6,8 @@ use dsh_client_rs::{ConnectionConfig, DshClient, HealthStatus};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::terminal_theme::TerminalAppearance;
+
 /// Persisted connection configuration for one self-hosted DSH API Server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -192,6 +194,8 @@ pub struct HostsStore {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub window_geometry: Option<WindowGeometry>,
   #[serde(default)]
+  pub terminal_appearance: TerminalAppearance,
+  #[serde(default)]
   pub hosts: Vec<HostProfile>,
 }
 
@@ -241,6 +245,7 @@ impl Default for HostsStore {
       session_rail_pct: None,
       workbench_pct: None,
       window_geometry: None,
+      terminal_appearance: TerminalAppearance::default(),
       hosts: vec![remote_https, remote_tunnel, local_dev],
     }
   }

@@ -1,10 +1,14 @@
 //! Pure-Rust VT100/ANSI virtual terminal screen grid with 16/256/24-bit TrueColor,
+//! Unicode wide/combining character alignment, DSR/OSC color query replies,
 //! cursor positioning, erase/scroll regions, DEC alternate screen buffer, and
-//! bounded scrollback — zero JS `eval`, zero external crates, Desktop/Web/Mobile safe.
+//! bounded scrollback — zero JS `eval`, Desktop/Web/Mobile safe.
 
 use std::collections::VecDeque;
 
 use dioxus::prelude::{Key, Modifiers};
+use unicode_width::UnicodeWidthChar;
+
+use crate::terminal_theme::TerminalPalette;
 
 pub const DEFAULT_TERM_COLS: u16 = 100;
 pub const DEFAULT_TERM_ROWS: u16 = 30;
@@ -15,6 +19,8 @@ const MAX_ROWS: u16 = 80;
 const MAX_SCROLLBACK_LINES: usize = 600;
 const MAX_CSI_PARAMS: usize = 32;
 const MAX_OSC_LEN: usize = 512;
+const MAX_PENDING_REPLIES: usize = 32;
+const MAX_COMBINING_BYTES: usize = 16;
 
 /// Terminal color representation supporting default, 16/256 indexed palette, and 24-bit RGB.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -26,11 +32,16 @@ pub enum TermColor {
 }
 
 impl TermColor {
-  /// Resolve to a CSS hex color string (returns `None` for terminal default).
+  /// Resolve to a CSS hex color string using the default GitHub-Dark palette.
   pub fn to_css_hex(self) -> Option<String> {
+    self.to_css_hex_with_palette(&TerminalPalette::github_dark())
+  }
+
+  /// Resolve to a CSS hex color string using `palette` for ANSI 0..=15.
+  pub fn to_css_hex_with_palette(self, palette: &TerminalPalette) -> Option<String> {
     match self {
       Self::Default => None,
-      Self::Indexed(idx) => Some(indexed_color_hex(idx)),
+      Self::Indexed(idx) => Some(indexed_color_hex_with_palette(idx, palette)),
       Self::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
     }
   }
@@ -38,26 +49,13 @@ impl TermColor {
 
 /// Standard GitHub-Dark-inspired 16-color ANSI palette + xterm 256-color cube & grayscale ramp.
 pub fn indexed_color_hex(idx: u8) -> String {
-  const ANSI16: [&str; 16] = [
-    "#484f58", // 0 black
-    "#ff7b72", // 1 red
-    "#3fb950", // 2 green
-    "#d29922", // 3 yellow
-    "#58a6ff", // 4 blue
-    "#bc8cff", // 5 magenta
-    "#39c5cf", // 6 cyan
-    "#b1bac4", // 7 white
-    "#6e7681", // 8 bright black
-    "#ffa198", // 9 bright red
-    "#56d364", // 10 bright green
-    "#e3b341", // 11 bright yellow
-    "#79c0ff", // 12 bright blue
-    "#d2a8ff", // 13 bright magenta
-    "#56d4dd", // 14 bright cyan
-    "#f0f6fc", // 15 bright white
-  ];
-  if (idx as usize) < ANSI16.len() {
-    return ANSI16[idx as usize].to_string();
+  indexed_color_hex_with_palette(idx, &TerminalPalette::github_dark())
+}
+
+/// Resolve an xterm 256-color index using `palette` for indices `0..=15`.
+pub fn indexed_color_hex_with_palette(idx: u8, palette: &TerminalPalette) -> String {
+  if idx < 16 {
+    return palette.ansi16(idx).to_string();
   }
   if idx < 232 {
     const LEVELS: [u8; 6] = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
@@ -85,20 +83,30 @@ pub struct CellStyle {
 }
 
 impl CellStyle {
-  /// Build a compact inline CSS string for this cell style (safe static tokens + hex values only).
+  /// Build a compact inline CSS string using the default GitHub-Dark palette.
   pub fn to_inline_css(self, cursor_cell: bool) -> String {
+    self.to_inline_css_with_palette(cursor_cell, &TerminalPalette::github_dark())
+  }
+
+  /// Build a compact inline CSS string using `palette` (safe static tokens + hex values only).
+  pub fn to_inline_css_with_palette(self, cursor_cell: bool, palette: &TerminalPalette) -> String {
     let mut fg = self.fg;
     let bg = self.bg;
-    let invert = self.inverse ^ cursor_cell;
     let mut css = String::new();
 
-    if invert {
+    if cursor_cell && !self.inverse {
+      css.push_str("color:");
+      css.push_str(&palette.cursor_text);
+      css.push_str(";background-color:");
+      css.push_str(&palette.cursor);
+      css.push(';');
+    } else if self.inverse ^ cursor_cell {
       let fg_hex = bg
-        .to_css_hex()
-        .unwrap_or_else(|| "#0b0f17".to_string());
+        .to_css_hex_with_palette(palette)
+        .unwrap_or_else(|| palette.bg.clone());
       let bg_hex = fg
-        .to_css_hex()
-        .unwrap_or_else(|| "#e6edf3".to_string());
+        .to_css_hex_with_palette(palette)
+        .unwrap_or_else(|| palette.fg.clone());
       css.push_str("color:");
       css.push_str(&fg_hex);
       css.push_str(";background-color:");
@@ -108,12 +116,12 @@ impl CellStyle {
       if self.bold && let TermColor::Indexed(i) = fg && i < 8 {
         fg = TermColor::Indexed(i + 8);
       }
-      if let Some(hex) = fg.to_css_hex() {
+      if let Some(hex) = fg.to_css_hex_with_palette(palette) {
         css.push_str("color:");
         css.push_str(&hex);
         css.push(';');
       }
-      if let Some(hex) = bg.to_css_hex() {
+      if let Some(hex) = bg.to_css_hex_with_palette(palette) {
         css.push_str("background-color:");
         css.push_str(&hex);
         css.push(';');
@@ -139,10 +147,12 @@ impl CellStyle {
   }
 }
 
-/// One cell in the terminal grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One cell in the terminal grid (supports combining marks and 2-column wide continuations).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermCell {
   pub ch: char,
+  pub combining: Option<Box<str>>,
+  pub continuation: bool,
   pub style: CellStyle,
 }
 
@@ -150,7 +160,33 @@ impl Default for TermCell {
   fn default() -> Self {
     Self {
       ch: ' ',
+      combining: None,
+      continuation: false,
       style: CellStyle::default(),
+    }
+  }
+}
+
+impl TermCell {
+  fn push_rendered(&self, out: &mut String) {
+    if self.continuation {
+      return;
+    }
+    out.push(self.ch);
+    if let Some(extra) = &self.combining {
+      out.push_str(extra);
+    }
+  }
+
+  fn push_combining(&mut self, ch: char) {
+    let mut buf = self
+      .combining
+      .as_deref()
+      .map(str::to_string)
+      .unwrap_or_default();
+    if buf.len() + ch.len_utf8() <= MAX_COMBINING_BYTES {
+      buf.push(ch);
+      self.combining = Some(buf.into_boxed_str());
     }
   }
 }
@@ -208,6 +244,7 @@ pub struct VtScreen {
   alt_screen: Option<SavedMainScreen>,
   title: Option<String>,
   state: ParseState,
+  pending_replies: Vec<String>,
 }
 
 impl Default for VtScreen {
@@ -237,6 +274,7 @@ impl VtScreen {
       alt_screen: None,
       title: None,
       state: ParseState::Normal,
+      pending_replies: Vec::new(),
     }
   }
 
@@ -288,6 +326,19 @@ impl VtScreen {
     self.scroll_bottom = self.rows.saturating_sub(1);
     self.alt_screen = None;
     self.state = ParseState::Normal;
+    self.pending_replies.clear();
+  }
+
+  /// Drain any queued VT protocol replies (`CSI 6n` cursor position, `CSI 5n`, `OSC 10/11` colors)
+  /// so the caller can write them back to PTY stdin.
+  pub fn take_replies(&mut self) -> Vec<String> {
+    std::mem::take(&mut self.pending_replies)
+  }
+
+  fn queue_reply(&mut self, reply: String) {
+    if self.pending_replies.len() < MAX_PENDING_REPLIES {
+      self.pending_replies.push(reply);
+    }
   }
 
   /// Resize the active grid cleanly while preserving visible rows and clamping the cursor.
@@ -333,6 +384,12 @@ impl VtScreen {
 
   /// Feed incremental PTY UTF-8 output chunks through the VT100/ANSI state machine.
   pub fn push_chunk(&mut self, raw: &str) {
+    let default_palette = TerminalPalette::github_dark();
+    self.push_chunk_with_palette(raw, &default_palette);
+  }
+
+  /// Feed incremental PTY UTF-8 output chunks, resolving `OSC 10/11` color queries against `palette`.
+  pub fn push_chunk_with_palette(&mut self, raw: &str, palette: &TerminalPalette) {
     for ch in raw.chars() {
       let current = std::mem::replace(&mut self.state, ParseState::Normal);
       match current {
@@ -356,7 +413,7 @@ impl VtScreen {
         }
         ParseState::Osc { mut buf } => match ch {
           '\x07' => {
-            self.dispatch_osc(&buf);
+            self.dispatch_osc(&buf, palette);
             self.state = ParseState::Normal;
           }
           '\x1b' => {
@@ -371,7 +428,7 @@ impl VtScreen {
         },
         ParseState::OscEsc { mut buf } => {
           if ch == '\\' {
-            self.dispatch_osc(&buf);
+            self.dispatch_osc(&buf, palette);
             self.state = ParseState::Normal;
           } else {
             if buf.len() < MAX_OSC_LEN {
@@ -453,7 +510,7 @@ impl VtScreen {
 
   /// Read one cell directly (for deterministic assertions).
   pub fn cell(&self, row: usize, col: usize) -> Option<TermCell> {
-    self.grid.get(row).and_then(|r| r.get(col)).copied()
+    self.grid.get(row).and_then(|r| r.get(col)).cloned()
   }
 
   fn process_normal(&mut self, ch: char) {
@@ -519,17 +576,93 @@ impl VtScreen {
     }
   }
 
+  fn clear_wide_conflict(row: &mut [TermCell], col: usize) {
+    if col < row.len() && row[col].continuation && col > 0 {
+      row[col - 1] = TermCell::default();
+      row[col] = TermCell::default();
+    }
+    if col + 1 < row.len() && row[col + 1].continuation {
+      row[col + 1] = TermCell::default();
+    }
+  }
+
   fn put_char(&mut self, ch: char) {
+    let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+
+    // Zero-width combining marks & variation selectors (e.g. U+FE0F in `⚡️`) attach to prior glyph.
+    if width == 0 {
+      if let Some(row) = self.grid.get_mut(self.cursor_row) {
+        let target_col = if self.wrap_next {
+          self.cursor_col
+        } else {
+          self.cursor_col.saturating_sub(1)
+        };
+        let lead_col = if target_col < row.len() && row[target_col].continuation && target_col > 0 {
+          target_col - 1
+        } else {
+          target_col
+        };
+        if let Some(cell) = row.get_mut(lead_col)
+          && !cell.continuation
+        {
+          cell.push_combining(ch);
+        }
+      }
+      return;
+    }
+
+    if width >= 2 && self.cols >= 2 {
+      if self.wrap_next || self.cursor_col + 2 > self.cols {
+        if !self.wrap_next && self.cursor_col < self.cols
+          && let Some(row) = self.grid.get_mut(self.cursor_row)
+        {
+          Self::clear_wide_conflict(row, self.cursor_col);
+          row[self.cursor_col] = TermCell::default();
+        }
+        self.wrap_next = false;
+        self.cursor_col = 0;
+        self.line_feed();
+      }
+      if let Some(row) = self.grid.get_mut(self.cursor_row)
+        && self.cursor_col + 1 < row.len()
+      {
+        Self::clear_wide_conflict(row, self.cursor_col);
+        Self::clear_wide_conflict(row, self.cursor_col + 1);
+        row[self.cursor_col] = TermCell {
+          ch,
+          combining: None,
+          continuation: false,
+          style: self.style,
+        };
+        row[self.cursor_col + 1] = TermCell {
+          ch: ' ',
+          combining: None,
+          continuation: true,
+          style: self.style,
+        };
+      }
+      if self.cursor_col + 2 >= self.cols {
+        self.cursor_col = self.cols.saturating_sub(1);
+        self.wrap_next = true;
+      } else {
+        self.cursor_col += 2;
+      }
+      return;
+    }
+
     if self.wrap_next {
       self.wrap_next = false;
       self.cursor_col = 0;
       self.line_feed();
     }
     if let Some(row) = self.grid.get_mut(self.cursor_row)
-      && let Some(cell) = row.get_mut(self.cursor_col)
+      && self.cursor_col < row.len()
     {
-      *cell = TermCell {
+      Self::clear_wide_conflict(row, self.cursor_col);
+      row[self.cursor_col] = TermCell {
         ch,
+        combining: None,
+        continuation: false,
         style: self.style,
       };
     }
@@ -633,13 +766,28 @@ impl VtScreen {
     }
   }
 
-  fn dispatch_osc(&mut self, buf: &str) {
-    if let Some((code, rest)) = buf.split_once(';')
-      && (code == "0" || code == "2")
-    {
-      let trimmed = rest.trim();
-      if !trimmed.is_empty() {
-        self.title = Some(trimmed.to_string());
+  fn dispatch_osc(&mut self, buf: &str, palette: &TerminalPalette) {
+    if let Some((code, rest)) = buf.split_once(';') {
+      match code {
+        "0" | "2" => {
+          let trimmed = rest.trim();
+          if !trimmed.is_empty() {
+            self.title = Some(trimmed.to_string());
+          }
+        }
+        "10" if rest.trim() == "?" => {
+          self.queue_reply(format!(
+            "\x1b]10;{}\x1b\\",
+            TerminalPalette::osc_rgb_spec(&palette.fg)
+          ));
+        }
+        "11" if rest.trim() == "?" => {
+          self.queue_reply(format!(
+            "\x1b]11;{}\x1b\\",
+            TerminalPalette::osc_rgb_spec(&palette.bg)
+          ));
+        }
+        _ => {}
       }
     }
   }
@@ -742,32 +890,32 @@ impl VtScreen {
           0 => {
             if let Some(row) = self.grid.get_mut(self.cursor_row) {
               for cell in row.iter_mut().skip(self.cursor_col) {
-                *cell = blank;
+                *cell = blank.clone();
               }
             }
             for row in self.grid.iter_mut().skip(self.cursor_row + 1) {
-              row.fill(blank);
+              row.fill(blank.clone());
             }
           }
           1 => {
             for row in self.grid.iter_mut().take(self.cursor_row) {
-              row.fill(blank);
+              row.fill(blank.clone());
             }
             if let Some(row) = self.grid.get_mut(self.cursor_row) {
               for cell in row.iter_mut().take(self.cursor_col + 1) {
-                *cell = blank;
+                *cell = blank.clone();
               }
             }
           }
           2 => {
             for row in &mut self.grid {
-              row.fill(blank);
+              row.fill(blank.clone());
             }
           }
           3 => {
             self.scrollback.clear();
             for row in &mut self.grid {
-              row.fill(blank);
+              row.fill(blank.clone());
             }
           }
           _ => {}
@@ -779,15 +927,15 @@ impl VtScreen {
           match p0 {
             0 => {
               for cell in row.iter_mut().skip(self.cursor_col) {
-                *cell = blank;
+                *cell = blank.clone();
               }
             }
             1 => {
               for cell in row.iter_mut().take(self.cursor_col + 1) {
-                *cell = blank;
+                *cell = blank.clone();
               }
             }
-            2 => row.fill(blank),
+            2 => row.fill(blank.clone()),
             _ => {}
           }
         }
@@ -797,7 +945,7 @@ impl VtScreen {
         let n = count1(p0);
         if let Some(row) = self.grid.get_mut(self.cursor_row) {
           for cell in row.iter_mut().skip(self.cursor_col).take(n) {
-            *cell = blank;
+            *cell = blank.clone();
           }
         }
       }
@@ -817,7 +965,7 @@ impl VtScreen {
         let n = count1(p0).min(self.cols.saturating_sub(self.cursor_col));
         if let Some(row) = self.grid.get_mut(self.cursor_row) {
           for _ in 0..n {
-            row.insert(self.cursor_col, blank);
+            row.insert(self.cursor_col, blank.clone());
           }
           row.truncate(self.cols);
         }
@@ -848,6 +996,11 @@ impl VtScreen {
       }
       'S' => self.scroll_region_up(count1(p0)),
       'T' => self.scroll_region_down(count1(p0)),
+      'n' => match p0 {
+        5 => self.queue_reply("\x1b[0n".to_string()),
+        6 => self.queue_reply(format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1)),
+        _ => {}
+      },
       'r' => {
         let top = if p0 == 0 { 0 } else { p0 - 1 };
         let bottom = if p1 == 0 {
@@ -873,6 +1026,8 @@ impl VtScreen {
   fn blank_cell(&self) -> TermCell {
     TermCell {
       ch: ' ',
+      combining: None,
+      continuation: false,
       style: CellStyle {
         bg: self.style.bg,
         ..CellStyle::default()
@@ -886,17 +1041,22 @@ impl VtScreen {
       return;
     }
 
-    // Normalize colon sub-parameters (`38:2:R:G:B`, `38:5:N`) into semicolon tokens so both work cleanly.
-    let normalized = body.replace(':', ";");
-    let params = parse_csi_numbers(&normalized);
-    if params.is_empty() {
+    let tokens: Vec<&str> = body.split(';').take(MAX_CSI_PARAMS).collect();
+    if tokens.is_empty() {
       self.style = CellStyle::default();
       return;
     }
 
     let mut i = 0;
-    while i < params.len() {
-      let code = params[i];
+    while i < tokens.len() {
+      let tok = tokens[i];
+      if tok.contains(':') {
+        self.apply_colon_sgr(tok);
+        i += 1;
+        continue;
+      }
+
+      let code = parse_single_csi_number(tok);
       match code {
         0 => self.style = CellStyle::default(),
         1 => self.style.bold = true,
@@ -921,11 +1081,12 @@ impl VtScreen {
         100..=107 => self.style.bg = TermColor::Indexed((code - 100 + 8) as u8),
         38 | 48 => {
           let is_fg = code == 38;
-          if let Some(&mode) = params.get(i + 1) {
+          if let Some(&mode_tok) = tokens.get(i + 1) {
+            let mode = parse_single_csi_number(mode_tok);
             if mode == 5
-              && let Some(&idx) = params.get(i + 2)
+              && let Some(&idx_tok) = tokens.get(i + 2)
             {
-              let color = TermColor::Indexed((idx.min(255)) as u8);
+              let color = TermColor::Indexed(parse_single_csi_number(idx_tok).min(255) as u8);
               if is_fg {
                 self.style.fg = color;
               } else {
@@ -933,10 +1094,14 @@ impl VtScreen {
               }
               i += 2;
             } else if mode == 2
-              && let (Some(&r), Some(&g), Some(&b)) =
-                (params.get(i + 2), params.get(i + 3), params.get(i + 4))
+              && let (Some(&r_t), Some(&g_t), Some(&b_t)) =
+                (tokens.get(i + 2), tokens.get(i + 3), tokens.get(i + 4))
             {
-              let color = TermColor::Rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
+              let color = TermColor::Rgb(
+                parse_single_csi_number(r_t).min(255) as u8,
+                parse_single_csi_number(g_t).min(255) as u8,
+                parse_single_csi_number(b_t).min(255) as u8,
+              );
               if is_fg {
                 self.style.fg = color;
               } else {
@@ -951,6 +1116,61 @@ impl VtScreen {
       i += 1;
     }
   }
+
+  /// Parse ITU T.416 colon-separated SGR sub-parameters (`38:2::R:G:B`, `38:2:R:G:B`, `38:5:N`, `4:3`).
+  fn apply_colon_sgr(&mut self, tok: &str) {
+    let parts: Vec<&str> = tok.split(':').take(8).collect();
+    let Some(&first) = parts.first() else {
+      return;
+    };
+    let code = parse_single_csi_number(first);
+    match code {
+      4 => {
+        let sub = parts.get(1).copied().map(parse_single_csi_number).unwrap_or(1);
+        self.style.underline = sub != 0;
+      }
+      38 | 48 => {
+        let is_fg = code == 38;
+        let mode = parts.get(1).copied().map(parse_single_csi_number).unwrap_or(0);
+        let color = if mode == 5 {
+          parts
+            .get(2)
+            .map(|s| TermColor::Indexed(parse_single_csi_number(s).min(255) as u8))
+        } else if mode == 2 {
+          if parts.len() >= 6 {
+            Some(TermColor::Rgb(
+              parse_single_csi_number(parts[3]).min(255) as u8,
+              parse_single_csi_number(parts[4]).min(255) as u8,
+              parse_single_csi_number(parts[5]).min(255) as u8,
+            ))
+          } else if parts.len() == 5 {
+            Some(TermColor::Rgb(
+              parse_single_csi_number(parts[2]).min(255) as u8,
+              parse_single_csi_number(parts[3]).min(255) as u8,
+              parse_single_csi_number(parts[4]).min(255) as u8,
+            ))
+          } else {
+            None
+          }
+        } else {
+          None
+        };
+        if let Some(c) = color {
+          if is_fg {
+            self.style.fg = c;
+          } else {
+            self.style.bg = c;
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+fn parse_single_csi_number(seg: &str) -> usize {
+  let digits: String = seg.chars().filter(char::is_ascii_digit).collect();
+  digits.parse::<usize>().unwrap_or(0)
 }
 
 fn parse_csi_numbers(body: &str) -> Vec<usize> {
@@ -960,23 +1180,32 @@ fn parse_csi_numbers(body: &str) -> Vec<usize> {
   body
     .split(';')
     .take(MAX_CSI_PARAMS)
-    .map(|seg| {
-      let digits: String = seg.chars().filter(char::is_ascii_digit).collect();
-      digits.parse::<usize>().unwrap_or(0)
-    })
+    .map(parse_single_csi_number)
     .collect()
 }
 
 fn row_to_trimmed_string(row: &[TermCell]) -> String {
-  let s: String = row.iter().map(|c| c.ch).collect();
-  s.trim_end_matches(' ').to_string()
+  let mut out = String::with_capacity(row.len());
+  for c in row {
+    c.push_rendered(&mut out);
+  }
+  out.trim_end_matches(' ').to_string()
 }
 
 fn coalesce_row(row: &[TermCell], cursor_col: Option<usize>) -> RenderedLine {
   let last_styled = row
     .iter()
-    .rposition(|c| c.ch != ' ' || c.style.bg != TermColor::Default || c.style.inverse)
-    .map(|i| i + 1)
+    .rposition(|c| {
+      !c.continuation
+        && (c.ch != ' ' || c.combining.is_some() || c.style.bg != TermColor::Default || c.style.inverse)
+    })
+    .map(|i| {
+      if i + 1 < row.len() && row[i + 1].continuation {
+        i + 2
+      } else {
+        i + 1
+      }
+    })
     .unwrap_or(0);
   let limit = match cursor_col {
     Some(c) => last_styled.max(c + 1).min(row.len()),
@@ -985,15 +1214,21 @@ fn coalesce_row(row: &[TermCell], cursor_col: Option<usize>) -> RenderedLine {
 
   let mut runs: Vec<StyledRun> = Vec::new();
   for (col_idx, cell) in row.iter().take(limit).enumerate() {
-    let is_cursor = cursor_col == Some(col_idx);
+    if cell.continuation {
+      continue;
+    }
+    let is_cursor = cursor_col == Some(col_idx)
+      || (col_idx + 1 < row.len()
+        && row[col_idx + 1].continuation
+        && cursor_col == Some(col_idx + 1));
     if let Some(last) = runs.last_mut()
       && last.style == cell.style
       && last.is_cursor == is_cursor
     {
-      last.text.push(cell.ch);
+      cell.push_rendered(&mut last.text);
     } else {
       let mut text = String::new();
-      text.push(cell.ch);
+      cell.push_rendered(&mut text);
       runs.push(StyledRun {
         text,
         style: cell.style,
@@ -1014,16 +1249,29 @@ pub fn encode_terminal_key(key: &Key, mods: Modifiers) -> Option<String> {
 
   let ctrl = mods.contains(Modifiers::CONTROL);
   let alt = mods.contains(Modifiers::ALT);
+  let shift = mods.contains(Modifiers::SHIFT);
+
+  let arrow_seq = |code: char| -> String {
+    if ctrl {
+      format!("\x1b[1;5{code}")
+    } else if alt {
+      format!("\x1b[1;3{code}")
+    } else if shift {
+      format!("\x1b[1;2{code}")
+    } else {
+      format!("\x1b[{code}")
+    }
+  };
 
   match key {
     Key::Enter => Some("\r".to_string()),
     Key::Backspace => Some("\x7f".to_string()),
-    Key::Tab => Some("\t".to_string()),
+    Key::Tab => Some(if shift { "\x1b[Z" } else { "\t" }.to_string()),
     Key::Escape => Some("\x1b".to_string()),
-    Key::ArrowUp => Some("\x1b[A".to_string()),
-    Key::ArrowDown => Some("\x1b[B".to_string()),
-    Key::ArrowRight => Some("\x1b[C".to_string()),
-    Key::ArrowLeft => Some("\x1b[D".to_string()),
+    Key::ArrowUp => Some(arrow_seq('A')),
+    Key::ArrowDown => Some(arrow_seq('B')),
+    Key::ArrowRight => Some(arrow_seq('C')),
+    Key::ArrowLeft => Some(arrow_seq('D')),
     Key::Home => Some("\x1b[H".to_string()),
     Key::End => Some("\x1b[F".to_string()),
     Key::PageUp => Some("\x1b[5~".to_string()),
@@ -1158,5 +1406,53 @@ mod tests {
       encode_terminal_key(&Key::Backspace, Modifiers::empty()).as_deref(),
       Some("\x7f")
     );
+    assert_eq!(
+      encode_terminal_key(&Key::ArrowRight, Modifiers::CONTROL).as_deref(),
+      Some("\x1b[1;5C")
+    );
+    assert_eq!(
+      encode_terminal_key(&Key::Tab, Modifiers::SHIFT).as_deref(),
+      Some("\x1b[Z")
+    );
+  }
+
+  #[test]
+  fn handles_wide_cjk_emoji_combining_marks_and_starship_colon_truecolor() {
+    let mut vt = VtScreen::new(40, 6);
+    // Starship-style prompt: wide emoji + combining variation selector + CJK + ITU colon TrueColor
+    vt.push_chunk("\x1b[38:2::243:139:168m🦀\x1b[0m ⚡\u{fe0f} 中文A");
+
+    // 🦀 takes cols 0..2, space=2, ⚡️=3..5 (width 2 + combining U+FE0F), space=5, 中=6..8, 文=8..10, A=10
+    assert_eq!(vt.plain_text(), "🦀 ⚡\u{fe0f} 中文A");
+    assert_eq!(vt.cell(0, 0).unwrap().ch, '🦀');
+    assert_eq!(vt.cell(0, 0).unwrap().style.fg, TermColor::Rgb(243, 139, 168));
+    assert!(vt.cell(0, 1).unwrap().continuation);
+    let col_a = vt.cursor().1 - 1;
+    assert_eq!(vt.cell(0, col_a).unwrap().ch, 'A');
+  }
+
+  #[test]
+  fn queues_dsr_cursor_position_and_osc_palette_color_replies() {
+    let pal = TerminalPalette::tokyo_night();
+    let mut vt = VtScreen::new(80, 24);
+    vt.push_chunk_with_palette("hi\x1b[6n\x1b[5n\x1b]10;?\x07\x1b]11;?\x1b\\", &pal);
+
+    let replies = vt.take_replies();
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[0], "\x1b[1;3R");
+    assert_eq!(replies[1], "\x1b[0n");
+    assert_eq!(replies[2], "\x1b]10;rgb:c0c0/caca/f5f5\x1b\\");
+    assert_eq!(replies[3], "\x1b]11;rgb:1a1a/1b1b/2626\x1b\\");
+    assert!(vt.take_replies().is_empty());
+
+    // Custom palette resolves ANSI 1 and cursor styling cleanly
+    let style = CellStyle {
+      fg: TermColor::Indexed(1),
+      ..CellStyle::default()
+    };
+    let css = style.to_inline_css_with_palette(false, &pal);
+    assert!(css.contains("color:#f7768e;"));
+    let cursor_css = style.to_inline_css_with_palette(true, &pal);
+    assert!(cursor_css.contains("background-color:#c0caf5;"));
   }
 }

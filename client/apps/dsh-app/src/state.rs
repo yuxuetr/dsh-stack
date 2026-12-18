@@ -13,6 +13,7 @@ use dsh_client_rs::{
 
 use crate::hosts::{ComposerSendMode, HostsStore, load_hosts_store, save_hosts_store};
 use crate::i18n::{CopyKey, Locale};
+use crate::terminal_theme::TerminalAppearance;
 
 /// Top-level workspace navigation sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +344,7 @@ pub struct AppState {
   pub connecting: Signal<bool>,
   pub last_error: Signal<Option<String>>,
   pub composer_drafts: Signal<HashMap<String, String>>,
+  pub terminal_appearance: Signal<TerminalAppearance>,
 }
 
 impl AppState {
@@ -353,6 +355,7 @@ impl AppState {
     let initial_locale = Locale::parse(loaded_hosts.locale_code());
     let initial_sidebar_collapsed = loaded_hosts.sidebar_collapsed;
     let initial_send_mode = loaded_hosts.composer_send_mode();
+    let initial_terminal_appearance = loaded_hosts.terminal_appearance.clone().sanitized();
     let initial_nav = match loaded_hosts.active_host() {
       Some(host) if host.has_token() && host.auto_connect => NavSection::Chat,
       _ => NavSection::Hosts,
@@ -373,6 +376,7 @@ impl AppState {
       connecting: use_signal(|| false),
       last_error: use_signal(|| None),
       composer_drafts: use_signal(HashMap::new),
+      terminal_appearance: use_signal(|| initial_terminal_appearance),
     }
   }
 
@@ -417,6 +421,14 @@ impl AppState {
   pub fn set_sidebar_collapsed(mut self, collapsed: bool) {
     self.sidebar_collapsed.set(collapsed);
     self.hosts.write().sidebar_collapsed = collapsed;
+    let _ = self.persist_hosts();
+  }
+
+  /// Apply and persist terminal palette, Nerd Font stack, font size, line height, and external terminal app.
+  pub fn set_terminal_appearance(mut self, next: TerminalAppearance) {
+    let clean = next.sanitized();
+    self.terminal_appearance.set(clean.clone());
+    self.hosts.write().terminal_appearance = clean;
     let _ = self.persist_hosts();
   }
 
