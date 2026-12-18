@@ -63,6 +63,47 @@ if [[ -z "${GIT_SSH_COMMAND:-}" ]]; then
   fi
 fi
 
+# Persist GitHub (`gh`) and GitLab (`glab`) CLI credential stores inside $DSH_HOME
+# so container rebuilds preserve sign-ins for GitHub, GHES, GitLab.com, and self-managed GitLab.
+export GH_CONFIG_DIR="${GH_CONFIG_DIR:-${DSH_HOME}/gh}"
+export GLAB_CONFIG_DIR="${GLAB_CONFIG_DIR:-${DSH_HOME}/glab}"
+mkdir -p "${GH_CONFIG_DIR}" "${GLAB_CONFIG_DIR}"
+chmod 700 "${GH_CONFIG_DIR}" "${GLAB_CONFIG_DIR}"
+
+# Merge optional enterprise private HTTPS CA certificates (`$DSH_HOME/certs/*.crt|*.pem`)
+# with the system trust store so `glab`, `gh`, `git`, and Node verify internal HTTPS hosts cleanly.
+PERSISTENT_CERTS_DIR="${DSH_HOME}/certs"
+mkdir -p "${PERSISTENT_CERTS_DIR}"
+COMBINED_CA_BUNDLE="${PERSISTENT_CERTS_DIR}/combined-ca.crt"
+shopt -s nullglob
+RAW_CUSTOM_CERTS=("${PERSISTENT_CERTS_DIR}"/*.crt "${PERSISTENT_CERTS_DIR}"/*.pem)
+shopt -u nullglob
+CUSTOM_CERTS=()
+if [[ "${#RAW_CUSTOM_CERTS[@]}" -gt 0 ]]; then
+  for cert_file in "${RAW_CUSTOM_CERTS[@]}"; do
+    if [[ "${cert_file}" != "${COMBINED_CA_BUNDLE}" && -f "${cert_file}" ]]; then
+      CUSTOM_CERTS+=("${cert_file}")
+    fi
+  done
+fi
+if [[ "${#CUSTOM_CERTS[@]}" -gt 0 ]]; then
+  SYS_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
+  {
+    if [[ -f "${SYS_CA_BUNDLE}" ]]; then
+      cat "${SYS_CA_BUNDLE}"
+    fi
+    for cert_file in "${CUSTOM_CERTS[@]}"; do
+      printf '\n'
+      cat "${cert_file}"
+    done
+  } > "${COMBINED_CA_BUNDLE}"
+  chmod 644 "${COMBINED_CA_BUNDLE}"
+  export SSL_CERT_FILE="${SSL_CERT_FILE:-${COMBINED_CA_BUNDLE}}"
+  export GIT_SSL_CAINFO="${GIT_SSL_CAINFO:-${COMBINED_CA_BUNDLE}}"
+  export NODE_EXTRA_CA_CERTS="${NODE_EXTRA_CA_CERTS:-${COMBINED_CA_BUNDLE}}"
+  echo "[dsh-api-server] Loaded ${#CUSTOM_CERTS[@]} custom CA certificate(s) into ${COMBINED_CA_BUNDLE}"
+fi
+
 # Idempotently initialize $DSH_HOME/profiles/<profile> without touching installed plugins.
 node /app/dsh-stack/server/profile/init-profile.mjs "${PROFILE}"
 
@@ -101,6 +142,11 @@ if [[ "${DSH_ENABLE_BROWSER:-0}" == "1" ]]; then
   else
     echo "[dsh-api-server] WARN: DSH_ENABLE_BROWSER=1 but ${CHROMIUM_BIN} is not executable; skipping browser-use.patch.yml" >&2
   fi
+fi
+
+if [[ "${DSH_ENABLE_FORGE:-0}" == "1" ]]; then
+  EXTRA_PATCH_ARGS+=(--patch /app/dsh-stack/server/profile/forge.patch.yml)
+  echo "[dsh-api-server] Forge overlay enabled (GitHub / GHES / GitLab / self-managed GitLab)"
 fi
 
 if [[ -n "${DSH_EXTRA_PATCHES:-}" ]]; then

@@ -61,6 +61,9 @@ FROM node:24-bookworm-slim AS runtime
 
 ARG INSTALL_RUST_TOOLCHAIN=1
 ARG INSTALL_PLAYWRIGHT_BROWSER=1
+ARG INSTALL_FORGE_CLIS=1
+ARG GH_VERSION=2.99.0
+ARG GLAB_VERSION=1.122.0
 
 ENV NODE_ENV=production \
     DSH_HOME=/var/lib/dsh \
@@ -69,6 +72,7 @@ ENV NODE_ENV=production \
     DSH_WORKSPACE_ROOT=/workspaces \
     DSH_TELEMETRY_DISABLED=1 \
     DSH_ENABLE_LSP=1 \
+    DSH_ENABLE_FORGE=0 \
     DSH_CHROMIUM_PATH=/usr/local/bin/chromium-headless \
     RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
@@ -119,6 +123,19 @@ RUN if [ "${INSTALL_PLAYWRIGHT_BROWSER}" = "1" ]; then \
       && rm -rf /var/lib/apt/lists/* \
       && printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' > /usr/local/bin/chromium-headless \
       && chmod 0755 /usr/local/bin/chromium-headless; \
+    fi
+
+# Optional GitHub CLI (`gh`) and GitLab CLI (`glab` >= 1.122.0) for Forge PR/MR & self-managed GitLab
+RUN if [ "${INSTALL_FORGE_CLIS}" = "1" ]; then \
+      ARCH="$(dpkg --print-architecture)"; \
+      TMP_DIR="$(mktemp -d)"; \
+      curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.tar.gz" \
+        | tar -xz -C "${TMP_DIR}" \
+      && install -m 0755 "${TMP_DIR}/gh_${GH_VERSION}_linux_${ARCH}/bin/gh" /usr/local/bin/gh \
+      && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${ARCH}.tar.gz" \
+        | tar -xz -C "${TMP_DIR}" \
+      && install -m 0755 "${TMP_DIR}/bin/glab" /usr/local/bin/glab \
+      && rm -rf "${TMP_DIR}"; \
     fi
 
 WORKDIR /app

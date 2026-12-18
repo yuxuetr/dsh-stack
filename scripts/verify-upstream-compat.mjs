@@ -20,6 +20,7 @@ export const DEFAULT_UPSTREAM_ROOT = resolve(DEFAULT_STACK_ROOT, '..')
 export const ALLOWED_HOST_ONLY_CLIENT_UI_PACKAGES = new Set([
   '@deepseek-ai/dsh-client-ui-rewind',
   '@deepseek-ai/dsh-client-ui-sidechat',
+  '@deepseek-ai/dsh-experimental-client-ui-forge',
 ])
 
 /** Browser-only packages forbidden in clientless API Server overlays. */
@@ -251,6 +252,11 @@ export function verifyServerReferences(upstreamRoot, stackRoot, pkgIndex) {
     '@deepseek-ai/dsh-workspace-changes',
     '@deepseek-ai/dsh-client-ui-rewind',
     '@deepseek-ai/dsh-client-ui-sidechat',
+    '@deepseek-ai/dsh-experimental-forge',
+    '@deepseek-ai/dsh-experimental-forge-github',
+    '@deepseek-ai/dsh-forge-gitlab',
+    '@deepseek-ai/dsh-experimental-forge-session',
+    '@deepseek-ai/dsh-experimental-client-ui-forge',
   ]
   for (const pkgName of requiredControllerPackages) {
     if (!pkgIndex.has(pkgName)) {

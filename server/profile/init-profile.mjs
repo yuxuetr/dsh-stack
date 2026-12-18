@@ -89,6 +89,35 @@ const OPTIONAL_BROWSER_HOST_PACKAGES = [
   },
 ]
 
+// Opt-in pure-Host Forge packages linked when `DSH_ENABLE_FORGE=1` or `forge.patch.yml` is listed.
+const OPTIONAL_FORGE_HOST_PACKAGES = [
+  {
+    name: '@deepseek-ai/dsh-experimental-forge',
+    sourceDir: join(appRoot, 'packages/experimental/forge'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-experimental-forge-github',
+    sourceDir: join(appRoot, 'packages/experimental/forge-github'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-forge-gitlab',
+    sourceDir: join(appRoot, 'packages/experimental/forge-gitlab'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-experimental-forge-session',
+    sourceDir: join(appRoot, 'packages/experimental/forge-session'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-experimental-client-ui-forge',
+    sourceDir: join(appRoot, 'packages/experimental/client-ui-forge'),
+    version: '0.3.0-alpha.1',
+  },
+]
+
 // Opt-in pure-Host IM packages linked only when `DSH_EXTRA_PATCHES` enables `im-connector.patch.yml`.
 const OPTIONAL_IM_HOST_PACKAGES = [
   {
@@ -197,11 +226,15 @@ const lspOverlayEnabled =
 const browserOverlayEnabled =
   process.env.DSH_ENABLE_BROWSER === '1' ||
   extraPatchList.some((item) => item.endsWith('browser-use.patch.yml'))
+const forgeOverlayEnabled =
+  process.env.DSH_ENABLE_FORGE === '1' ||
+  extraPatchList.some((item) => item.endsWith('forge.patch.yml'))
 
 const packagesToLink = [
   ...EXTRA_HOST_PACKAGES,
   ...(lspOverlayEnabled ? OPTIONAL_LSP_HOST_PACKAGES : []),
   ...(browserOverlayEnabled ? OPTIONAL_BROWSER_HOST_PACKAGES : []),
+  ...(forgeOverlayEnabled ? OPTIONAL_FORGE_HOST_PACKAGES : []),
   ...(imOverlayEnabled ? OPTIONAL_IM_HOST_PACKAGES : []),
 ]
 

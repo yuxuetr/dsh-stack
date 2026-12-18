@@ -55,3 +55,41 @@ test('init-profile.mjs conditionally links LSP and Browser packages based on env
     rmSync(homeOn, { recursive: true, force: true })
   }
 })
+
+test('forge.patch.yml mounts GitHub, self-managed GitLab, forge-session, and Host-only forge-panel', () => {
+  const yaml = readFileSync(join(profileDir, 'forge.patch.yml'), 'utf8')
+  assert.match(yaml, /@deepseek-ai\/dsh-experimental-forge\b/)
+  assert.match(yaml, /@deepseek-ai\/dsh-experimental-forge-github\b/)
+  assert.match(yaml, /@deepseek-ai\/dsh-forge-gitlab\b/)
+  assert.match(yaml, /@deepseek-ai\/dsh-experimental-forge-session\b/)
+  assert.match(yaml, /@deepseek-ai\/dsh-experimental-client-ui-forge\b/)
+  assert.match(yaml, /!!js\s+\(process\.env\.DSH_FORGE_GITHUB_HOSTS/)
+  assert.match(yaml, /!!js\s+\(process\.env\.DSH_FORGE_GITLAB_HOSTS/)
+  assert.equal(yaml.includes('/client'), false, 'forge overlay must mount only the Host Remote entrypoint')
+})
+
+test('init-profile.mjs conditionally links Forge Host packages when DSH_ENABLE_FORGE=1', () => {
+  const homeOff = mkdtempSync(join(tmpdir(), 'dsh-forge-off-'))
+  const homeOn = mkdtempSync(join(tmpdir(), 'dsh-forge-on-'))
+  try {
+    execFileSync(process.execPath, [initProfilePath, 'api-server'], {
+      env: { ...process.env, DSH_HOME: homeOff, DSH_ENABLE_FORGE: '0', DSH_EXTRA_PATCHES: '' },
+    })
+    const offMods = join(homeOff, 'profiles/api-server/node_modules/@deepseek-ai')
+    assert.equal(existsSync(join(offMods, 'dsh-experimental-forge')), false)
+    assert.equal(existsSync(join(offMods, 'dsh-forge-gitlab')), false)
+
+    execFileSync(process.execPath, [initProfilePath, 'api-server'], {
+      env: { ...process.env, DSH_HOME: homeOn, DSH_ENABLE_FORGE: '1', DSH_EXTRA_PATCHES: '' },
+    })
+    const onMods = join(homeOn, 'profiles/api-server/node_modules/@deepseek-ai')
+    assert.equal(existsSync(join(onMods, 'dsh-experimental-forge')), true)
+    assert.equal(existsSync(join(onMods, 'dsh-experimental-forge-github')), true)
+    assert.equal(existsSync(join(onMods, 'dsh-forge-gitlab')), true)
+    assert.equal(existsSync(join(onMods, 'dsh-experimental-forge-session')), true)
+    assert.equal(existsSync(join(onMods, 'dsh-experimental-client-ui-forge')), true)
+  } finally {
+    rmSync(homeOff, { recursive: true, force: true })
+    rmSync(homeOn, { recursive: true, force: true })
+  }
+})

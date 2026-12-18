@@ -1,0 +1,30 @@
+# Opt-in pure-Host Forge overlay for DSH API Server (`DSH_ENABLE_FORGE=1`).
+#
+# Mounts upstream provider-neutral Forge registry, GitHub / GitHub Enterprise (`gh`),
+# GitLab.com / self-managed private GitLab (`glab`), automatic session binding, and
+# the Host-only `forgePanel` Typert Remote controller (zero browser React UI).
+#
+# Private enterprise hosts can be seeded via comma-separated env vars:
+#   DSH_FORGE_GITHUB_HOSTS="github.com,ghe.internal.example"
+#   DSH_FORGE_GITLAB_HOSTS="gitlab.com,gitlab.internal.example"
+# and may also be edited live from the client UI (`settings/mutate`) without restart.
+
+- insert:
+    - id: forge
+      name: '@deepseek-ai/dsh-experimental-forge'
+
+    - id: forge-github
+      name: '@deepseek-ai/dsh-experimental-forge-github'
+      config:
+        hosts: !!js (process.env.DSH_FORGE_GITHUB_HOSTS || 'github.com').split(',').map(s => s.trim()).filter(Boolean)
+
+    - id: forge-gitlab
+      name: '@deepseek-ai/dsh-forge-gitlab'
+      config:
+        hosts: !!js (process.env.DSH_FORGE_GITLAB_HOSTS || 'gitlab.com').split(',').map(s => s.trim()).filter(Boolean)
+
+    - id: forge-session
+      name: '@deepseek-ai/dsh-experimental-forge-session'
+
+    - id: forge-panel
+      name: '@deepseek-ai/dsh-experimental-client-ui-forge'
