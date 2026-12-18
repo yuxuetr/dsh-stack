@@ -10,8 +10,9 @@ use dioxus_shadcn::{
 };
 use dsh_client_rs::SessionSearchItem;
 
-use crate::desktop::DesktopMenuAction;
+use crate::desktop::{DesktopMenuAction, can_pick_local_folder};
 use crate::i18n::{CopyKey, Locale};
+use crate::local_fs::{is_local_fs_supported, local_project_name};
 use crate::state::{AppState, NavSection, connect_host};
 use crate::transcript::session_display_title;
 
@@ -72,6 +73,12 @@ pub fn CommandPalette(
       DesktopMenuAction::NewSession,
     ),
     (
+      "action:open-local-folder",
+      locale.pick("打开本地项目文件夹…", "Open Local Project Folder…"),
+      "⌘O",
+      DesktopMenuAction::OpenLocalFolder,
+    ),
+    (
       "action:shortcuts",
       locale.t(CopyKey::ActionShortcuts),
       "⌘/",
@@ -106,6 +113,7 @@ pub fn CommandPalette(
   .filter(|(_, label, _, action)| {
     let available = match action {
       DesktopMenuAction::RefreshSnapshot | DesktopMenuAction::Reconnect => connected,
+      DesktopMenuAction::OpenLocalFolder => is_local_fs_supported() || can_pick_local_folder(),
       _ => true,
     };
     available && command_matches(label, &q)
@@ -144,6 +152,26 @@ pub fn CommandPalette(
     .take(12)
     .collect();
 
+  let matching_local_projects: Vec<(String, String)> = if is_local_fs_supported() {
+    state
+      .local_projects
+      .read()
+      .iter()
+      .filter_map(|path| {
+        let name = local_project_name(path);
+        let hay = format!("{name} {path}");
+        if command_matches(&hay, &q) {
+          Some((path.clone(), name))
+        } else {
+          None
+        }
+      })
+      .take(10)
+      .collect()
+  } else {
+    Vec::new()
+  };
+
   let matching_hosts: Vec<(String, String, String)> = store
     .hosts
     .iter()
@@ -161,6 +189,7 @@ pub fn CommandPalette(
 
   let has_any = !quick_actions.is_empty()
     || !nav_entries.is_empty()
+    || !matching_local_projects.is_empty()
     || !matching_sessions.is_empty()
     || !remote_content_hits.is_empty()
     || !matching_hosts.is_empty()
@@ -170,6 +199,10 @@ pub fn CommandPalette(
     open.set(false);
     query.set(String::new());
 
+    if let Some(dir) = selected.strip_prefix("local:") {
+      state.open_local_files_at(dir.to_string());
+      return;
+    }
     if let Some(sid) = selected.strip_prefix("session:") {
       let mut snap_sig = state.snapshot;
       snap_sig.write().active_session_id = Some(sid.to_string());
@@ -187,6 +220,7 @@ pub fn CommandPalette(
 
     let action = match selected.as_str() {
       "action:new-session" => Some(DesktopMenuAction::NewSession),
+      "action:open-local-folder" => Some(DesktopMenuAction::OpenLocalFolder),
       "action:shortcuts" => Some(DesktopMenuAction::ShowShortcuts),
       "action:cycle-theme" => Some(DesktopMenuAction::CycleTheme),
       "action:toggle-locale" => Some(DesktopMenuAction::ToggleLocale),
@@ -243,6 +277,27 @@ pub fn CommandPalette(
                     span { "{label}" }
                     if !shortcut.is_empty() {
                       CommandShortcut { "{shortcut}" }
+                    }
+                  }
+                }
+              }
+            }
+
+            if !matching_local_projects.is_empty() {
+              CommandSeparator {}
+              CommandGroup {
+                CommandLabel { {locale.pick("本机项目 (Local)", "Local Projects")} }
+                for (path, name) in matching_local_projects {
+                  {
+                    let val = format!("local:{path}");
+                    rsx! {
+                      CommandItem {
+                        key: "{val}",
+                        id: val.clone(),
+                        value: Some(val),
+                        span { class: "truncate", "📁 {name}" }
+                        CommandShortcut { class: "max-w-52 truncate dsh-mono", "{path}" }
+                      }
                     }
                   }
                 }

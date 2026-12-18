@@ -9,6 +9,7 @@ pub mod download;
 pub mod hosts;
 pub mod i18n;
 pub mod ios_scene;
+pub mod local_fs;
 pub mod local_pty;
 pub mod markdown;
 pub mod state;
@@ -982,6 +983,8 @@ flowchart LR
         composer_send_mode: "cmd-enter".into(),
         window_geometry: None,
         terminal_appearance: crate::terminal_theme::TerminalAppearance::default(),
+        local_projects: Vec::new(),
+        active_local_project: None,
       });
       state.snapshot.write().pending_approvals.push(PendingApproval {
         client_id: "c1".into(),
@@ -1992,5 +1995,74 @@ flowchart LR
     assert!(en.contains("Tokyo Night"), "missing en theme preset");
     assert!(en.contains("Local Terminals"), "missing en local terminal heading");
     assert!(en.contains("+ New Local Terminal"), "missing en new local terminal CTA");
+  }
+
+  #[test]
+  fn local_projects_store_deduplicates_caps_and_falls_back_on_remove() {
+    use crate::hosts::HostsStore;
+
+    let mut store = HostsStore::default();
+    assert_eq!(store.add_local_project("  "), None);
+    assert_eq!(
+      store.add_local_project("/tmp/proj-a/"),
+      Some("/tmp/proj-a".to_string())
+    );
+    assert_eq!(
+      store.add_local_project("/tmp/proj-b"),
+      Some("/tmp/proj-b".to_string())
+    );
+    // Re-adding moves existing project to front cleanly.
+    assert_eq!(
+      store.add_local_project("/tmp/proj-a"),
+      Some("/tmp/proj-a".to_string())
+    );
+    assert_eq!(store.local_projects, vec!["/tmp/proj-a", "/tmp/proj-b"]);
+    assert_eq!(store.active_local_project.as_deref(), Some("/tmp/proj-a"));
+
+    assert!(store.remove_local_project("/tmp/proj-a"));
+    assert_eq!(store.active_local_project.as_deref(), Some("/tmp/proj-b"));
+  }
+
+  #[test]
+  fn ssr_renders_local_first_files_and_local_terminal_defaults() {
+    use crate::i18n::Locale;
+    use crate::views::files::FilesView;
+    use crate::views::runtime::RuntimeView;
+
+    fn render_local_surfaces(loc: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |target: Locale| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          state.local_projects.set(vec!["/tmp/example-project".to_string()]);
+          state
+            .active_local_project
+            .set(Some("/tmp/example-project".to_string()));
+          provide_context(state);
+          rsx! {
+            FilesView {}
+            RuntimeView {}
+          }
+        },
+        loc,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_local_surfaces(Locale::ZhCn);
+    assert!(zh.contains("本机项目 (Local)"), "missing zh local project toggle");
+    assert!(zh.contains("远端工作区 (Server)"), "missing zh remote server toggle");
+    assert!(zh.contains("example-project"), "missing local project name");
+    assert!(zh.contains("本地项目快捷启动"), "missing local projects quick launch in terminal");
+
+    let en = render_local_surfaces(Locale::EnUs);
+    assert!(en.contains("Local Project"), "missing en local project toggle");
+    assert!(en.contains("Remote Server"), "missing en remote server toggle");
+    assert!(en.contains("Local Projects Quick Launch"), "missing en local projects quick launch");
+    assert!(
+      !en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+      "en-US local project surfaces leaked CJK characters"
+    );
   }
 }

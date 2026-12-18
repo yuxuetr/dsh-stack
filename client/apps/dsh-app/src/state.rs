@@ -13,6 +13,8 @@ use dsh_client_rs::{
 
 use crate::hosts::{ComposerSendMode, HostsStore, load_hosts_store, save_hosts_store};
 use crate::i18n::{CopyKey, Locale};
+use crate::local_fs::is_local_fs_supported;
+use crate::local_pty::is_local_pty_supported;
 use crate::terminal_theme::TerminalAppearance;
 
 /// Top-level workspace navigation sections.
@@ -345,6 +347,11 @@ pub struct AppState {
   pub last_error: Signal<Option<String>>,
   pub composer_drafts: Signal<HashMap<String, String>>,
   pub terminal_appearance: Signal<TerminalAppearance>,
+  pub local_projects: Signal<Vec<String>>,
+  pub active_local_project: Signal<Option<String>>,
+  pub preferred_runtime_tab: Signal<String>,
+  pub preferred_files_scope: Signal<String>,
+  pub pending_local_terminal_cwd: Signal<Option<String>>,
 }
 
 impl AppState {
@@ -356,6 +363,21 @@ impl AppState {
     let initial_sidebar_collapsed = loaded_hosts.sidebar_collapsed;
     let initial_send_mode = loaded_hosts.composer_send_mode();
     let initial_terminal_appearance = loaded_hosts.terminal_appearance.clone().sanitized();
+    let initial_local_projects = loaded_hosts.local_projects.clone();
+    let initial_active_local = loaded_hosts
+      .active_local_project
+      .clone()
+      .or_else(|| initial_local_projects.first().cloned());
+    let initial_runtime_tab = if is_local_pty_supported() {
+      "local".to_string()
+    } else {
+      "terminals".to_string()
+    };
+    let initial_files_scope = if is_local_fs_supported() {
+      "local".to_string()
+    } else {
+      "remote".to_string()
+    };
     let initial_nav = match loaded_hosts.active_host() {
       Some(host) if host.has_token() && host.auto_connect => NavSection::Chat,
       _ => NavSection::Hosts,
@@ -377,6 +399,11 @@ impl AppState {
       last_error: use_signal(|| None),
       composer_drafts: use_signal(HashMap::new),
       terminal_appearance: use_signal(|| initial_terminal_appearance),
+      local_projects: use_signal(|| initial_local_projects),
+      active_local_project: use_signal(|| initial_active_local),
+      preferred_runtime_tab: use_signal(|| initial_runtime_tab),
+      preferred_files_scope: use_signal(|| initial_files_scope),
+      pending_local_terminal_cwd: use_signal(|| None),
     }
   }
 
@@ -431,6 +458,51 @@ impl AppState {
     self.terminal_appearance.set(clean.clone());
     self.hosts.write().terminal_appearance = clean;
     let _ = self.persist_hosts();
+  }
+
+  /// Register or focus a local project directory, persisting it to `hosts.json`.
+  pub fn add_or_select_local_project(mut self, raw_path: &str) -> Option<String> {
+    let added = {
+      let mut store = self.hosts.write();
+      let res = store.add_local_project(raw_path)?;
+      self.local_projects.set(store.local_projects.clone());
+      self.active_local_project.set(store.active_local_project.clone());
+      res
+    };
+    let _ = self.persist_hosts();
+    Some(added)
+  }
+
+  /// Remove a saved local project directory from `hosts.json`.
+  pub fn remove_local_project(mut self, path: &str) {
+    {
+      let mut store = self.hosts.write();
+      if !store.remove_local_project(path) {
+        return;
+      }
+      self.local_projects.set(store.local_projects.clone());
+      self.active_local_project.set(store.active_local_project.clone());
+    }
+    let _ = self.persist_hosts();
+  }
+
+  /// Navigate to Runtime -> Local Terminal and request an immediate PTY in `cwd`.
+  pub fn open_local_terminal_at(mut self, cwd: String) {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+      return;
+    }
+    self.preferred_runtime_tab.set("local".to_string());
+    self.pending_local_terminal_cwd.set(Some(trimmed.to_string()));
+    self.nav.set(NavSection::Runtime);
+  }
+
+  /// Open `dir` in Files -> Local Project mode and persist it in `local_projects`.
+  pub fn open_local_files_at(mut self, dir: String) {
+    if self.add_or_select_local_project(&dir).is_some() {
+      self.preferred_files_scope.set("local".to_string());
+      self.nav.set(NavSection::Files);
+    }
   }
 
   /// Apply and persist composer send shortcut mode (`CmdEnter` / `Enter`).

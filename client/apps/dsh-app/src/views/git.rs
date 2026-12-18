@@ -13,6 +13,9 @@ use dsh_client_rs::{
 
 use crate::clipboard;
 use crate::i18n::{CopyKey, Locale};
+use crate::local_fs::{
+  local_git_branches, local_git_commit, local_git_diff, local_git_graph, local_git_status,
+};
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::views::git_graph::{CommitGraphCell, UnifiedSplitDiffView, compute_graph_layout};
 
@@ -129,10 +132,12 @@ fn ref_badge_variant(badge: &GitCommitRefBadge) -> BadgeVariant {
 }
 
 /// Complete Git branch graph, commit detail, and Unified/Split diff explorer.
+/// Supports both remote server repositories (`/api/git/*`) and direct Desktop local repos (`local_mode`).
 #[component]
 pub fn GitExplorerPanel(
   session_id: String,
   repo_path: String,
+  #[props(default)] local_mode: bool,
   #[props(default)] initial_seed: Option<GitExplorerSeed>,
 ) -> Element {
   let state = try_use_context::<AppState>();
@@ -183,8 +188,8 @@ pub fn GitExplorerPanel(
   // Fetch status, branches, and first page of commit graph whenever path/branch/search/tick changes.
   let path_for_load = repo_path.clone();
   use_effect(use_reactive(
-    (&path_for_load, &selected_branch, &active_search, &reload_tick),
-    move |(path, branch_sig, search_sig, tick_sig)| {
+    (&path_for_load, &local_mode, &selected_branch, &active_search, &reload_tick),
+    move |(path, is_local, branch_sig, search_sig, tick_sig)| {
       let tick = tick_sig();
       let branch_val = branch_sig();
       let search_val = search_sig();
@@ -195,10 +200,6 @@ pub fn GitExplorerPanel(
       loading.set(true);
       error_msg.set(None);
       spawn(async move {
-        let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
-          loading.set(false);
-          return;
-        };
         let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
         let graph_query = GitGraphQuery {
           path: path.clone(),
@@ -207,9 +208,45 @@ pub fn GitExplorerPanel(
           skip: Some(0),
           search: (!search_val.is_empty()).then_some(search_val),
         };
-        let st_res = client.git_status(&path).await;
-        let br_res = client.git_branches(&path).await;
-        let gr_res = client.git_graph(&graph_query).await;
+
+        let (st_res, br_res, gr_res) = if is_local {
+          #[cfg(not(target_arch = "wasm32"))]
+          {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let p_c = path.clone();
+            let gq_c = graph_query.clone();
+            let _ = std::thread::Builder::new()
+              .name("dsh-local-git-load".to_string())
+              .spawn(move || {
+                let st = local_git_status(&p_c);
+                let br = local_git_branches(&p_c);
+                let gr = local_git_graph(&gq_c);
+                let _ = tx.send((st, br, gr));
+              });
+            rx.await.unwrap_or_else(|_| {
+              let msg = "Local git worker cancelled".to_string();
+              (Err(msg.clone()), Err(msg.clone()), Err(msg))
+            })
+          }
+          #[cfg(target_arch = "wasm32")]
+          {
+            (
+              local_git_status(&path),
+              local_git_branches(&path),
+              local_git_graph(&graph_query),
+            )
+          }
+        } else {
+          let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
+            loading.set(false);
+            return;
+          };
+          (
+            client.git_status(&path).await.map_err(|e| e.to_string()),
+            client.git_branches(&path).await.map_err(|e| e.to_string()),
+            client.git_graph(&graph_query).await.map_err(|e| e.to_string()),
+          )
+        };
 
         match st_res {
           Ok(st) => {
@@ -256,8 +293,8 @@ pub fn GitExplorerPanel(
   // Fetch commit metadata + diff whenever selection or file filter changes.
   let path_for_detail = repo_path.clone();
   use_effect(use_reactive(
-    (&path_for_detail, &selection, &selected_file_filter, &reload_tick),
-    move |(path, sel_sig, file_sig, tick_sig)| {
+    (&path_for_detail, &local_mode, &selection, &selected_file_filter, &reload_tick),
+    move |(path, is_local, sel_sig, file_sig, tick_sig)| {
       let sel = sel_sig();
       let file_filter = file_sig();
       let tick = tick_sig();
@@ -273,10 +310,6 @@ pub fn GitExplorerPanel(
       loading_detail.set(true);
       detail_error.set(None);
       spawn(async move {
-        let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
-          loading_detail.set(false);
-          return;
-        };
         let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
         match target {
           GitSelection::Commit { sha } => {
@@ -287,8 +320,39 @@ pub fn GitExplorerPanel(
               file: file_filter,
               context: Some(3),
             };
-            let detail_res = client.git_commit(&path, &sha).await;
-            let diff_res = client.git_diff(&diff_query).await;
+            let (detail_res, diff_res) = if is_local {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let p_c = path.clone();
+                let sha_c = sha.clone();
+                let dq_c = diff_query.clone();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-local-git-commit".to_string())
+                  .spawn(move || {
+                    let det = local_git_commit(&p_c, &sha_c);
+                    let df = local_git_diff(&dq_c);
+                    let _ = tx.send((det, df));
+                  });
+                rx.await.unwrap_or_else(|_| {
+                  let msg = "Local git detail worker cancelled".to_string();
+                  (Err(msg.clone()), Err(msg))
+                })
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                (local_git_commit(&path, &sha), local_git_diff(&diff_query))
+              }
+            } else {
+              let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
+                loading_detail.set(false);
+                return;
+              };
+              (
+                client.git_commit(&path, &sha).await.map_err(|e| e.to_string()),
+                client.git_diff(&diff_query).await.map_err(|e| e.to_string()),
+              )
+            };
             match detail_res {
               Ok(d) => commit_detail.set(Some(d)),
               Err(err) => {
@@ -319,7 +383,31 @@ pub fn GitExplorerPanel(
               file: file_filter,
               context: Some(3),
             };
-            match client.git_diff(&diff_query).await {
+            let diff_res = if is_local {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let dq_c = diff_query.clone();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-local-git-diff".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(local_git_diff(&dq_c));
+                  });
+                rx.await
+                  .unwrap_or_else(|_| Err("Local git diff worker cancelled".to_string()))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                local_git_diff(&diff_query)
+              }
+            } else {
+              let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
+                loading_detail.set(false);
+                return;
+              };
+              client.git_diff(&diff_query).await.map_err(|e| e.to_string())
+            };
+            match diff_res {
               Ok(df) => diff_data.set(Some(df)),
               Err(err) => {
                 diff_data.set(None);
@@ -348,16 +436,36 @@ pub fn GitExplorerPanel(
 
   let insert_text_to_chat = move |sid: String, snippet: String, label_zh: &'static str, label_en: &'static str| {
     if let Some(state) = state {
-      let existing = state.peek_draft_for_session(Some(&sid));
+      let loc = *state.locale.peek();
+      let target_sid = if !sid.trim().is_empty() {
+        Some(sid)
+      } else {
+        state.snapshot.peek().active_session_id.clone()
+      };
+      if state.client.peek().is_none() {
+        let clip_text = snippet.clone();
+        spawn(async move {
+          if clipboard::copy_text(clip_text).await.is_ok() {
+            state.notify(
+              BannerKind::Info,
+              loc.pick(
+                "未连接远端 AI 会话，已复制 Git 摘要到剪贴板",
+                "Not connected to remote AI session; copied Git snippet to clipboard",
+              ),
+            );
+          }
+        });
+        return;
+      }
+      let existing = state.peek_draft_for_session(target_sid.as_deref());
       let next = if existing.trim().is_empty() {
         snippet
       } else {
         format!("{existing}\n\n{snippet}")
       };
-      state.set_draft_for_session(Some(&sid), next);
+      state.set_draft_for_session(target_sid.as_deref(), next);
       let mut nav = state.nav;
       nav.set(NavSection::Chat);
-      let loc = *state.locale.peek();
       state.notify(BannerKind::Info, loc.pick(label_zh, label_en));
     }
   };
@@ -625,18 +733,36 @@ pub fn GitExplorerPanel(
                       let sr = active_search.peek().clone();
                       loading_more.set(true);
                       spawn(async move {
-                        if let Some(client) = state.and_then(|s| s.client.peek().clone()) {
-                          let q = GitGraphQuery {
-                            path: p,
-                            branch: (!br.is_empty()).then_some(br),
-                            limit: Some(GRAPH_PAGE_SIZE),
-                            skip: Some(skip),
-                            search: (!sr.is_empty()).then_some(sr),
-                          };
-                          if let Ok(page) = client.git_graph(&q).await {
-                            has_more.set(page.has_more);
-                            commits.write().extend(page.commits);
+                        let q = GitGraphQuery {
+                          path: p,
+                          branch: (!br.is_empty()).then_some(br),
+                          limit: Some(GRAPH_PAGE_SIZE),
+                          skip: Some(skip),
+                          search: (!sr.is_empty()).then_some(sr),
+                        };
+                        let page_opt = if local_mode {
+                          #[cfg(not(target_arch = "wasm32"))]
+                          {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            let _ = std::thread::Builder::new()
+                              .name("dsh-local-git-more".to_string())
+                              .spawn(move || {
+                                let _ = tx.send(local_git_graph(&q));
+                              });
+                            rx.await.ok().and_then(Result::ok)
                           }
+                          #[cfg(target_arch = "wasm32")]
+                          {
+                            local_git_graph(&q).ok()
+                          }
+                        } else if let Some(client) = state.and_then(|s| s.client.peek().clone()) {
+                          client.git_graph(&q).await.ok()
+                        } else {
+                          None
+                        };
+                        if let Some(page) = page_opt {
+                          has_more.set(page.has_more);
+                          commits.write().extend(page.commits);
                         }
                         loading_more.set(false);
                       });

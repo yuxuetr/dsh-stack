@@ -15,6 +15,7 @@ pub enum DesktopMenuAction {
   ShowMainWindow,
   QuitApp,
   NewSession,
+  OpenLocalFolder,
   CommandPalette,
   ShowShortcuts,
   RefreshSnapshot,
@@ -33,6 +34,7 @@ pub enum DesktopMenuAction {
 pub const MENU_TRAY_SHOW_WINDOW: &str = "dsh.tray.show-window";
 pub const MENU_TRAY_QUIT: &str = "dsh.tray.quit";
 pub const MENU_NEW_SESSION: &str = "dsh.file.new-session";
+pub const MENU_OPEN_LOCAL_FOLDER: &str = "dsh.file.open-local-folder";
 pub const MENU_COMMAND_PALETTE: &str = "dsh.file.command-palette";
 pub const MENU_SHOW_SHORTCUTS: &str = "dsh.help.shortcuts";
 pub const MENU_REFRESH: &str = "dsh.file.refresh";
@@ -53,6 +55,7 @@ pub fn parse_menu_action(id: &str) -> Option<DesktopMenuAction> {
     MENU_TRAY_SHOW_WINDOW => Some(DesktopMenuAction::ShowMainWindow),
     MENU_TRAY_QUIT => Some(DesktopMenuAction::QuitApp),
     MENU_NEW_SESSION => Some(DesktopMenuAction::NewSession),
+    MENU_OPEN_LOCAL_FOLDER => Some(DesktopMenuAction::OpenLocalFolder),
     MENU_COMMAND_PALETTE => Some(DesktopMenuAction::CommandPalette),
     MENU_SHOW_SHORTCUTS => Some(DesktopMenuAction::ShowShortcuts),
     MENU_REFRESH => Some(DesktopMenuAction::RefreshSnapshot),
@@ -196,6 +199,84 @@ pub fn build_remote_terminal_command(
     shell_single_quote(target),
     shell_single_quote(&remote_inner),
   ))
+}
+
+/// Whether the native OS folder chooser dialog is supported on this build target.
+pub const fn can_pick_local_folder() -> bool {
+  cfg!(all(feature = "desktop", target_os = "macos"))
+}
+
+/// Open a native macOS folder chooser dialog via AppleScript `on run argv`
+/// (zero string interpolation into script source). Returns `Ok(None)` if user cancels.
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub fn pick_local_folder(
+  prompt: &str,
+  default_dir: Option<&str>,
+) -> Result<Option<String>, String> {
+  if cfg!(test) {
+    return Ok(None);
+  }
+  let clean_prompt = prompt.trim().replace(['\0', '\r', '\n'], " ");
+  let prompt_arg = if clean_prompt.is_empty() {
+    "Select local project folder".to_string()
+  } else {
+    clean_prompt
+  };
+  let default_arg = default_dir
+    .map(str::trim)
+    .filter(|d| !d.is_empty() && !d.chars().any(char::is_control) && std::path::Path::new(d).is_dir())
+    .unwrap_or("")
+    .to_string();
+
+  let script = "\
+on run argv
+  set p to item 1 of argv
+  set d to item 2 of argv
+  if d is not \"\" then
+    set chosen to choose folder with prompt p default location (POSIX file d)
+  else
+    set chosen to choose folder with prompt p
+  end if
+  return POSIX path of chosen
+end run";
+
+  let output = std::process::Command::new("/usr/bin/osascript")
+    .args(["-e", script, "--", &prompt_arg, &default_arg])
+    .stdin(std::process::Stdio::null())
+    .output()
+    .map_err(|err| format!("Failed to invoke macOS folder chooser: {err}"))?;
+
+  if !output.status.success() {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    // macOS AppleScript error -128 indicates user pressed Cancel.
+    if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+      return Ok(None);
+    }
+    return Err(if stderr.is_empty() {
+      format!("Folder chooser exited with {}", output.status)
+    } else {
+      stderr
+    });
+  }
+
+  let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+  if raw.is_empty() {
+    return Ok(None);
+  }
+  let normalized = if raw.len() > 1 {
+    raw.trim_end_matches('/').to_string()
+  } else {
+    raw
+  };
+  Ok(Some(normalized))
+}
+
+#[cfg(not(all(feature = "desktop", target_os = "macos")))]
+pub fn pick_local_folder(
+  _prompt: &str,
+  _default_dir: Option<&str>,
+) -> Result<Option<String>, String> {
+  Ok(None)
 }
 
 /// Whether external native macOS terminal launch (iTerm2 / Terminal.app) is supported on this build.
@@ -496,6 +577,12 @@ mod native {
       true,
       Some(Accelerator::new(Some(primary), Code::KeyN)),
     );
+    let open_local_folder = MenuItem::with_id(
+      MENU_OPEN_LOCAL_FOLDER,
+      if en { "Open Local Project Folder…" } else { "打开本地项目文件夹…" },
+      true,
+      Some(Accelerator::new(Some(primary), Code::KeyO)),
+    );
     let command_palette = MenuItem::with_id(
       MENU_COMMAND_PALETTE,
       if en { "Command Palette…" } else { "快速命令面板…" },
@@ -617,6 +704,7 @@ mod native {
     let file_menu = Submenu::new(if en { "File" } else { "文件" }, true);
     let _ = file_menu.append_items(&[
       &new_session,
+      &open_local_folder,
       &command_palette,
       &PredefinedMenuItem::separator(),
       &refresh,
@@ -1059,6 +1147,44 @@ mod native {
     true
   }
 
+  /// Open a local file or directory with the OS default application (`open` / `xdg-open`).
+  pub fn open_local_path_default(path: &str) -> bool {
+    let trimmed = path.trim();
+    if !is_safe_local_reveal_path(trimmed) {
+      return false;
+    }
+    if cfg!(test) {
+      return true;
+    }
+    let target = trimmed.to_string();
+    let _ = std::thread::Builder::new()
+      .name("dsh-open-local".to_string())
+      .spawn(move || {
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/open")
+          .arg(&target)
+          .stdin(std::process::Stdio::null())
+          .stdout(std::process::Stdio::null())
+          .stderr(std::process::Stdio::null())
+          .status();
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new("xdg-open")
+          .arg(&target)
+          .stdin(std::process::Stdio::null())
+          .stdout(std::process::Stdio::null())
+          .stderr(std::process::Stdio::null())
+          .status();
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("cmd")
+          .args(["/C", "start", "", &target])
+          .stdin(std::process::Stdio::null())
+          .stdout(std::process::Stdio::null())
+          .stderr(std::process::Stdio::null())
+          .status();
+      });
+    true
+  }
+
   /// Reveal a saved local file in macOS Finder (`open -R`) or the platform file manager.
   pub fn reveal_in_finder(path: &str) -> bool {
     let trimmed = path.trim();
@@ -1195,6 +1321,11 @@ mod native {
   }
 
   /// No-op on non-desktop targets (Mobile / Web).
+  pub fn open_local_path_default(_path: &str) -> bool {
+    false
+  }
+
+  /// No-op on non-desktop targets (Mobile / Web).
   pub fn reveal_in_finder(_path: &str) -> bool {
     false
   }
@@ -1204,10 +1335,11 @@ mod native {
 }
 
 pub use native::{
-  launch_app, open_external_url, quit_desktop_app, request_dock_attention, reveal_in_finder,
-  send_os_notification, set_dock_badge, set_minimize_to_tray_live, show_main_window,
-  start_window_drag, sync_native_menu_locale, toggle_window_maximized, use_desktop_menu_listener,
-  use_desktop_tray, use_desktop_window_events,
+  launch_app, open_external_url, open_local_path_default, quit_desktop_app,
+  request_dock_attention, reveal_in_finder, send_os_notification, set_dock_badge,
+  set_minimize_to_tray_live, show_main_window, start_window_drag, sync_native_menu_locale,
+  toggle_window_maximized, use_desktop_menu_listener, use_desktop_tray,
+  use_desktop_window_events,
 };
 
 #[cfg(test)]

@@ -11,11 +11,13 @@ use dioxus_shadcn::{
 use dsh_client_rs::ConnectionState;
 
 use crate::desktop::{
-  DesktopMenuAction, has_macos_unified_titlebar, quit_desktop_app, request_dock_attention,
-  set_dock_badge, show_main_window, start_window_drag, sync_native_menu_locale,
-  toggle_window_maximized, use_desktop_menu_listener, use_desktop_tray, use_desktop_window_events,
+  DesktopMenuAction, can_pick_local_folder, has_macos_unified_titlebar, quit_desktop_app,
+  request_dock_attention, set_dock_badge, show_main_window, start_window_drag,
+  sync_native_menu_locale, toggle_window_maximized, use_desktop_menu_listener, use_desktop_tray,
+  use_desktop_window_events,
 };
 use crate::i18n::{CopyKey, Locale};
+use crate::local_fs::{is_local_fs_supported, local_project_name};
 use crate::state::{
   AppState, BannerAction, BannerKind, NavSection, connect_host, connection_state_label_for,
   create_quick_session, refresh_snapshot,
@@ -23,7 +25,7 @@ use crate::state::{
 use crate::views::chat::ChatView;
 use crate::views::command_palette::CommandPalette;
 use crate::views::extensions::ExtensionsView;
-use crate::views::files::FilesView;
+use crate::views::files::{FilesView, pick_and_open_local_project};
 use crate::views::hosts::HostsView;
 use crate::views::modals::InteractionModals;
 use crate::views::runtime::RuntimeView;
@@ -248,6 +250,17 @@ pub fn App() -> Element {
         create_quick_session(state).await;
       });
     }
+    DesktopMenuAction::OpenLocalFolder => {
+      show_main_window();
+      if can_pick_local_folder() {
+        pick_and_open_local_project(state, false);
+      } else {
+        let mut scope = state.preferred_files_scope;
+        scope.set("local".to_string());
+        let mut nav = state.nav;
+        nav.set(NavSection::Files);
+      }
+    }
     DesktopMenuAction::RefreshSnapshot => {
       let seq = *state.connection_seq.peek();
       spawn(async move {
@@ -459,9 +472,17 @@ pub fn App() -> Element {
     }
   }));
   let show_macos_titlebar_inset = has_macos_unified_titlebar() && !window_fullscreen();
+  let local_projects = state.local_projects.read().clone();
+  let active_local_project = state.active_local_project.read().clone();
+  let files_badge_count = snap.workspaces.len()
+    + if is_local_fs_supported() {
+      local_projects.len()
+    } else {
+      0
+    };
   let nav_sections: [(NavSection, Option<usize>); 7] = [
     (NavSection::Chat, Some(snap.sessions.len())),
-    (NavSection::Files, Some(snap.workspaces.len())),
+    (NavSection::Files, Some(files_badge_count)),
     (NavSection::Runtime, None),
     (NavSection::Schedule, (active_schedules > 0).then_some(active_schedules)),
     (NavSection::Extensions, Some(snap.bundles.len())),
@@ -664,6 +685,81 @@ pub fn App() -> Element {
                         size: BadgeSize::Xs,
                         pill: true,
                         "{n}"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            if !rail_collapsed && is_local_fs_supported() {
+              Separator {}
+              SidebarGroup {
+                div { class: "flex items-center justify-between px-2 pb-0.5",
+                  SidebarGroupLabel { class: "p-0",
+                    if locale == Locale::EnUs {
+                      "Local Projects ({local_projects.len()})"
+                    } else {
+                      "本机项目 ({local_projects.len()})"
+                    }
+                  }
+                  if can_pick_local_folder() {
+                    Button {
+                      variant: ButtonVariant::Ghost,
+                      size: ButtonSize::Xs,
+                      class: "h-5 px-1.5 text-[11px]",
+                      title: locale.pick("打开本地项目文件夹…", "Open local project folder…"),
+                      onclick: move |_| pick_and_open_local_project(state, false),
+                      "+"
+                    }
+                  }
+                }
+                if local_projects.is_empty() {
+                  button {
+                    r#type: "button",
+                    class: "flex w-full items-center gap-1.5 rounded-md border border-dashed border-border px-2 py-1.5 text-left text-xs text-muted-foreground hover:border-primary/50 hover:text-foreground transition-colors",
+                    onclick: move |_| {
+                      if can_pick_local_folder() {
+                        pick_and_open_local_project(state, false);
+                      } else {
+                        let mut scope = state.preferred_files_scope;
+                        scope.set("local".to_string());
+                        let mut nav = state.nav;
+                        nav.set(NavSection::Files);
+                      }
+                    },
+                    {locale.pick("+ 打开本地项目…", "+ Open local project…")}
+                  }
+                } else {
+                  for proj in local_projects.iter().take(6) {
+                    {
+                      let p_files = proj.clone();
+                      let p_term = proj.clone();
+                      let pname = local_project_name(proj);
+                      let is_active = active_local_project.as_deref() == Some(proj.as_str());
+                      let row_cls = if is_active {
+                        "group/lp flex items-center justify-between gap-1 rounded-md bg-sidebar-accent px-2 py-1.5 text-xs text-sidebar-accent-foreground"
+                      } else {
+                        "group/lp flex items-center justify-between gap-1 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                      };
+                      rsx! {
+                        div { key: "sidebar-lp-{proj}", class: "{row_cls}",
+                          button {
+                            r#type: "button",
+                            class: "min-w-0 flex-1 text-left",
+                            title: "{proj}",
+                            onclick: move |_| state.open_local_files_at(p_files.clone()),
+                            div { class: "truncate font-medium text-sidebar-foreground", "{pname}" }
+                            div { class: "truncate dsh-mono text-[10px]", "{proj}" }
+                          }
+                          button {
+                            r#type: "button",
+                            class: "shrink-0 rounded px-1 py-0.5 dsh-mono text-[10px] text-muted-foreground hover:bg-background hover:text-foreground",
+                            title: locale.pick("在此目录打开本机终端", "Open Local Terminal here"),
+                            onclick: move |_| state.open_local_terminal_at(p_term.clone()),
+                            ">_"
+                          }
+                        }
                       }
                     }
                   }

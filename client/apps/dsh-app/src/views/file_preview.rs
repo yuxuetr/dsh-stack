@@ -18,8 +18,10 @@ use dsh_client_rs::{
 };
 
 use crate::clipboard;
+use crate::desktop;
 use crate::download;
 use crate::i18n::{CopyKey, Locale};
+use crate::local_fs::{read_local_file_bytes, read_local_file_text, resolve_local_dir_string};
 use crate::markdown::{
   HighlightedCodeView, MarkdownView, extract_markdown_toc, parse_markdown,
 };
@@ -204,11 +206,38 @@ pub enum TextPreviewMode {
   Source,
 }
 
+/// Format a bounded Markdown code snippet from a local file for sending to the active AI session.
+pub fn format_local_file_chat_snippet(rel_path: &str, text: &str, locale: Locale) -> String {
+  const MAX_SNIPPET_CHARS: usize = 4000;
+  let lang = SyntaxLang::from_path(rel_path).label().to_ascii_lowercase();
+  let fence_lang = if lang == "text" { "" } else { lang.as_str() };
+  let mut body = String::new();
+  let mut truncated = false;
+  for ch in text.chars() {
+    if body.len() + ch.len_utf8() > MAX_SNIPPET_CHARS {
+      truncated = true;
+      break;
+    }
+    body.push(ch);
+  }
+  if truncated {
+    body.push_str("\n... (truncated)");
+  }
+  let intro = if locale == Locale::EnUs {
+    format!("Please review local file `{rel_path}`:\n")
+  } else {
+    format!("请帮我分析本地文件 `{rel_path}`：\n")
+  };
+  format!("{intro}```{fence_lang}\n{body}\n```\n")
+}
+
 /// Unified rich file preview component for both standalone Files and right-side Workbench.
+/// Supports both remote server sessions (`workspaceFiles/*`) and direct Desktop local projects (`local_root`).
 #[component]
 pub fn FilePreviewPane(
   session_id: String,
   path: String,
+  #[props(default)] local_root: Option<String>,
   #[props(default = true)] show_mention_and_download: bool,
   #[props(default)] on_navigate_file: Option<EventHandler<String>>,
   #[props(default)] initial_payload: Option<FilePreviewPayload>,
@@ -231,9 +260,10 @@ pub fn FilePreviewPane(
 
   let sid_load = session_id.clone();
   let path_load = path.clone();
+  let local_root_load = local_root.clone();
   use_effect(use_reactive(
-    (&sid_load, &path_load, &reload_tick),
-    move |(sid, p, tick)| {
+    (&sid_load, &path_load, &local_root_load, &reload_tick),
+    move |(sid, p, lroot, tick)| {
       if has_seed && tick() == 0 {
         loading.set(false);
         return;
@@ -243,11 +273,162 @@ pub fn FilePreviewPane(
       remote_notice.set(None);
       text_mode.set(TextPreviewMode::Structured);
       spawn(async move {
+        let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+        if let Some(root) = lroot {
+          if let Some(mime) = image_mime_for_path(&p) {
+            let res = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let r_c = root.clone();
+                let p_c = p.clone();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-local-img".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(read_local_file_bytes(&r_c, &p_c, MAX_IMAGE_PREVIEW_BYTES));
+                  });
+                rx.await
+                  .unwrap_or_else(|_| Err("Local image read cancelled".to_string()))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                read_local_file_bytes(&root, &p, MAX_IMAGE_PREVIEW_BYTES)
+              }
+            };
+            match res {
+              Ok(bin) => {
+                if !bin.eof || bin.data.len() > MAX_IMAGE_PREVIEW_BYTES {
+                  payload.set(None);
+                  error_msg.set(Some(
+                    loc
+                      .pick(
+                        "图片超过 5 MiB 安全预览上限，无法直接内联展示。",
+                        "Image exceeds the 5 MiB safe preview limit and cannot be displayed inline.",
+                      )
+                      .to_string(),
+                  ));
+                } else {
+                  match encode_image_data_uri_for(mime, &bin.data, loc) {
+                    Ok(data_uri) => payload.set(Some(FilePreviewPayload::Image {
+                      data_uri,
+                      mime,
+                      bytes: bin.data.len(),
+                      version: bin.version,
+                    })),
+                    Err(err) => {
+                      payload.set(None);
+                      error_msg.set(Some(err));
+                    }
+                  }
+                }
+              }
+              Err(err) => {
+                payload.set(None);
+                error_msg.set(Some(format!(
+                  "{}{err}",
+                  loc.pick("读取本地图片失败：", "Failed to read local image: ")
+                )));
+              }
+            }
+          } else if is_pdf_path(&p) {
+            let res = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let r_c = root.clone();
+                let p_c = p.clone();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-local-pdf".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(read_local_file_bytes(&r_c, &p_c, MAX_PDF_PREVIEW_BYTES));
+                  });
+                rx.await
+                  .unwrap_or_else(|_| Err("Local PDF read cancelled".to_string()))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                read_local_file_bytes(&root, &p, MAX_PDF_PREVIEW_BYTES)
+              }
+            };
+            match res {
+              Ok(bin) => {
+                if !bin.eof || bin.data.len() > MAX_PDF_PREVIEW_BYTES {
+                  payload.set(None);
+                  error_msg.set(Some(
+                    loc
+                      .pick(
+                        "PDF 超过 10 MiB 安全预览上限，无法直接内联展示。",
+                        "PDF exceeds the 10 MiB safe preview limit and cannot be displayed inline.",
+                      )
+                      .to_string(),
+                  ));
+                } else {
+                  match encode_pdf_data_uri_for(&bin.data, loc == Locale::EnUs) {
+                    Ok(data_uri) => payload.set(Some(FilePreviewPayload::Pdf {
+                      data_uri,
+                      bytes: bin.data.len(),
+                      version: bin.version,
+                      raw_bytes: bin.data,
+                    })),
+                    Err(err) => {
+                      payload.set(None);
+                      error_msg.set(Some(err));
+                    }
+                  }
+                }
+              }
+              Err(err) => {
+                payload.set(None);
+                error_msg.set(Some(format!(
+                  "{}{err}",
+                  loc.pick("读取本地 PDF 失败：", "Failed to read local PDF: ")
+                )));
+              }
+            }
+          } else {
+            let res = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let r_c = root.clone();
+                let p_c = p.clone();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-local-text".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(read_local_file_text(
+                      &r_c,
+                      &p_c,
+                      None,
+                      Some(FILE_PAGE_LINES),
+                    ));
+                  });
+                rx.await
+                  .unwrap_or_else(|_| Err("Local text read cancelled".to_string()))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                read_local_file_text(&root, &p, None, Some(FILE_PAGE_LINES))
+              }
+            };
+            match res {
+              Ok(page) => payload.set(Some(FilePreviewPayload::Text(page))),
+              Err(err) => {
+                payload.set(None);
+                error_msg.set(Some(format!(
+                  "{}{err}",
+                  loc.pick("无法以文本方式读取该文件：", "Failed to read file as text: ")
+                )));
+              }
+            }
+          }
+          loading.set(false);
+          return;
+        }
+
         let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
           loading.set(false);
           return;
         };
-        let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
         if let Some(mime) = image_mime_for_path(&p) {
           let opts = WorkspaceByteReadOptions {
             range: Some(WorkspaceByteRange {
@@ -359,11 +540,17 @@ pub fn FilePreviewPane(
     },
   ));
 
-  // Subscribe to `workspaceFiles/changes` (`watch_workspace_file`) for live refresh hints.
+  // Subscribe to `workspaceFiles/changes` (`watch_workspace_file`) for live refresh hints (remote only).
   let sid_watch = session_id.clone();
   let path_watch = path.clone();
-  use_effect(use_reactive((&sid_watch, &path_watch), move |(sid, p)| {
-    let my_wseq = watch_seq.peek().wrapping_add(1);
+  let local_root_watch = local_root.clone();
+  use_effect(use_reactive(
+    (&sid_watch, &path_watch, &local_root_watch),
+    move |(sid, p, lroot)| {
+      if lroot.is_some() {
+        return;
+      }
+      let my_wseq = watch_seq.peek().wrapping_add(1);
     watch_seq.set(my_wseq);
     spawn(async move {
       let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
@@ -414,10 +601,13 @@ pub fn FilePreviewPane(
     });
   }));
 
+  let is_local = local_root.is_some();
   let current_payload = payload.read().clone();
   let abs_path = match current_payload.as_ref() {
     Some(FilePreviewPayload::Text(t)) if !t.absolute_path.is_empty() => Some(t.absolute_path.clone()),
-    _ => None,
+    _ => local_root.as_ref().map(|root| {
+      format!("{}/{}", root.trim_end_matches('/'), path.trim_start_matches('/'))
+    }),
   };
   let size_bytes = match current_payload.as_ref() {
     Some(FilePreviewPayload::Text(t)) => t.bytes,
@@ -434,13 +624,26 @@ pub fn FilePreviewPane(
     _ => None,
   };
 
-  let path_copy = path.clone();
+  let path_copy = if is_local {
+    abs_path.clone().unwrap_or_else(|| path.clone())
+  } else {
+    path.clone()
+  };
   let path_cite = path.clone();
   let sid_cite = session_id.clone();
   let path_dl = path.clone();
   let sid_dl = session_id.clone();
   let sid_more = session_id.clone();
   let path_more = path.clone();
+  let local_root_more1 = local_root.clone();
+  let local_root_more2 = local_root.clone();
+  let local_abs_finder = abs_path.clone();
+  let local_abs_open = abs_path.clone();
+  let local_term_dir = local_root
+    .as_deref()
+    .map(|root| resolve_local_dir_string(root, &path));
+  let local_chat_text = fallback_text_dl.clone();
+  let path_chat_local = path.clone();
 
   rsx! {
     div { class: "flex h-full min-h-0 flex-col overflow-hidden",
@@ -496,7 +699,76 @@ pub fn FilePreviewPane(
             },
             {locale.pick("复制路径", "Copy Path")}
           }
-          if show_mention_and_download {
+          if is_local {
+            if let Some(term_dir) = local_term_dir.clone() {
+              Button {
+                variant: ButtonVariant::Secondary,
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| {
+                  if let Some(state) = state {
+                    state.open_local_terminal_at(term_dir.clone());
+                  }
+                },
+                {locale.pick("在此开终端", "Terminal Here")}
+              }
+            }
+            if let Some(open_p) = local_abs_open.clone() {
+              Button {
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| {
+                  let _ = desktop::open_local_path_default(&open_p);
+                },
+                {locale.pick("默认应用打开", "Open Externally")}
+              }
+            }
+            if let Some(reveal_p) = local_abs_finder.clone() {
+              Button {
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| {
+                  let _ = desktop::reveal_in_finder(&reveal_p);
+                },
+                "Finder"
+              }
+            }
+            if let Some(snippet_src) = local_chat_text.clone()
+              && state.is_some_and(|s| s.client.read().is_some())
+            {
+              Button {
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| {
+                  if let Some(state) = state {
+                    let loc = *state.locale.peek();
+                    let active_sid = state.snapshot.peek().active_session_id.clone();
+                    let snippet = format_local_file_chat_snippet(&path_chat_local, &snippet_src, loc);
+                    let existing = state.peek_draft_for_session(active_sid.as_deref());
+                    let next = if existing.trim().is_empty() {
+                      snippet
+                    } else {
+                      format!("{existing}\n\n{snippet}")
+                    };
+                    state.set_draft_for_session(active_sid.as_deref(), next);
+                    let mut nav = state.nav;
+                    nav.set(NavSection::Chat);
+                    state.notify(
+                      BannerKind::Info,
+                      loc.pick(
+                        "已将本地文件内容插入到当前 AI 会话输入框",
+                        "Inserted local file snippet into active AI session composer",
+                      ),
+                    );
+                  }
+                },
+                {locale.pick("发送到对话", "Send to Chat")}
+              }
+            }
+          } else if show_mention_and_download {
             Button {
               variant: ButtonVariant::Outline,
               size: ButtonSize::Xs,
@@ -832,10 +1104,37 @@ pub fn FilePreviewPane(
                           onclick: move |_| {
                             let sid = sid_more.clone();
                             let p = path_more.clone();
+                            let lroot = local_root_more1.clone();
                             loading_more.set(true);
                             spawn(async move {
-                              if let Some(client) = state.and_then(|s| s.client.peek().clone())
-                                && let Ok(page) = client
+                              let page_opt = if let Some(root) = lroot {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                  let (tx, rx) = tokio::sync::oneshot::channel();
+                                  let _ = std::thread::Builder::new()
+                                    .name("dsh-local-more".to_string())
+                                    .spawn(move || {
+                                      let _ = tx.send(read_local_file_text(
+                                        &root,
+                                        &p,
+                                        Some(next_offset),
+                                        Some(FILE_PAGE_LINES),
+                                      ));
+                                    });
+                                  rx.await.ok().and_then(Result::ok)
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                  read_local_file_text(
+                                    &root,
+                                    &p,
+                                    Some(next_offset),
+                                    Some(FILE_PAGE_LINES),
+                                  )
+                                  .ok()
+                                }
+                              } else if let Some(client) = state.and_then(|s| s.client.peek().clone()) {
+                                client
                                   .read_workspace_file(
                                     sid,
                                     p,
@@ -845,6 +1144,11 @@ pub fn FilePreviewPane(
                                     },
                                   )
                                   .await
+                                  .ok()
+                              } else {
+                                None
+                              };
+                              if let Some(page) = page_opt
                                 && let Some(FilePreviewPayload::Text(prev)) = payload.write().as_mut()
                               {
                                 if !prev.text.is_empty() && !prev.text.ends_with('\n') && !page.text.is_empty() {
@@ -962,10 +1266,37 @@ pub fn FilePreviewPane(
                           onclick: move |_| {
                             let sid = session_id.clone();
                             let p = path.clone();
+                            let lroot = local_root_more2.clone();
                             loading_more.set(true);
                             spawn(async move {
-                              if let Some(client) = state.and_then(|s| s.client.peek().clone())
-                                && let Ok(page) = client
+                              let page_opt = if let Some(root) = lroot {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                  let (tx, rx) = tokio::sync::oneshot::channel();
+                                  let _ = std::thread::Builder::new()
+                                    .name("dsh-local-more-code".to_string())
+                                    .spawn(move || {
+                                      let _ = tx.send(read_local_file_text(
+                                        &root,
+                                        &p,
+                                        Some(next_offset),
+                                        Some(FILE_PAGE_LINES),
+                                      ));
+                                    });
+                                  rx.await.ok().and_then(Result::ok)
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                  read_local_file_text(
+                                    &root,
+                                    &p,
+                                    Some(next_offset),
+                                    Some(FILE_PAGE_LINES),
+                                  )
+                                  .ok()
+                                }
+                              } else if let Some(client) = state.and_then(|s| s.client.peek().clone()) {
+                                client
                                   .read_workspace_file(
                                     sid,
                                     p,
@@ -975,6 +1306,11 @@ pub fn FilePreviewPane(
                                     },
                                   )
                                   .await
+                                  .ok()
+                              } else {
+                                None
+                              };
+                              if let Some(page) = page_opt
                                 && let Some(FilePreviewPayload::Text(prev)) = payload.write().as_mut()
                               {
                                 if !prev.text.is_empty() && !prev.text.ends_with('\n') && !page.text.is_empty() {

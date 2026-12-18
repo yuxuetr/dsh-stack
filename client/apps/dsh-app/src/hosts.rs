@@ -201,6 +201,10 @@ pub struct HostsStore {
   pub window_geometry: Option<WindowGeometry>,
   #[serde(default)]
   pub terminal_appearance: TerminalAppearance,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub local_projects: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub active_local_project: Option<String>,
   #[serde(default)]
   pub hosts: Vec<HostProfile>,
 }
@@ -258,6 +262,8 @@ impl Default for HostsStore {
       workbench_pct: None,
       window_geometry: None,
       terminal_appearance: TerminalAppearance::default(),
+      local_projects: Vec::new(),
+      active_local_project: None,
       hosts: vec![remote_https, remote_tunnel, local_dev],
     }
   }
@@ -337,6 +343,38 @@ impl HostsStore {
     } else {
       false
     }
+  }
+
+  /// Normalize and pin a local project directory to the front of `local_projects` (max 20)
+  /// and mark it as `active_local_project`.
+  pub fn add_local_project(&mut self, raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+      return None;
+    }
+    let clean = if trimmed.len() > 1 {
+      trimmed.trim_end_matches('/').to_string()
+    } else {
+      trimmed.to_string()
+    };
+    self.local_projects.retain(|p| p != &clean);
+    self.local_projects.insert(0, clean.clone());
+    if self.local_projects.len() > 20 {
+      self.local_projects.truncate(20);
+    }
+    self.active_local_project = Some(clean.clone());
+    Some(clean)
+  }
+
+  /// Remove a saved local project directory and fall back `active_local_project` to the next entry.
+  pub fn remove_local_project(&mut self, path: &str) -> bool {
+    let before = self.local_projects.len();
+    self.local_projects.retain(|p| p != path);
+    let removed = self.local_projects.len() != before;
+    if self.active_local_project.as_deref() == Some(path) {
+      self.active_local_project = self.local_projects.first().cloned();
+    }
+    removed
   }
 
   /// Insert or update a host profile by `id`.
@@ -842,6 +880,8 @@ mod storage {
       workbench_pct: None,
       window_geometry: None,
       terminal_appearance: crate::terminal_theme::TerminalAppearance::default(),
+      local_projects: Vec::new(),
+      active_local_project: None,
       hosts: vec![same_origin],
     }
   }

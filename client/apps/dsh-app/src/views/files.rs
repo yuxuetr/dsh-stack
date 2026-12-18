@@ -1,4 +1,5 @@
-//! Remote Workspace file browser, search, and paginated text viewer (`workspaceFiles/*`).
+//! Workspace file browser, search, paginated rich preview, and Git/PR hub.
+//! Supports both Desktop native Local Projects (`local_fs`) and Remote Sessions (`workspaceFiles/*`).
 
 use dioxus::prelude::*;
 use dioxus_shadcn::{
@@ -10,8 +11,14 @@ use dsh_client_rs::{
   WorkspaceDirectoryEntry, WorkspaceFileSearchMatch, WorkspaceFileSearchRequest,
 };
 
+use crate::desktop;
 use crate::i18n::{CopyKey, Locale};
-use crate::state::{AppState, NavSection};
+use crate::local_fs::{
+  is_local_fs_supported, list_local_directory, local_project_name, resolve_local_dir_string,
+  search_local_files,
+};
+use crate::local_pty::default_local_cwd;
+use crate::state::{AppState, BannerKind, NavSection};
 use crate::transcript::session_display_title;
 use crate::views::file_preview::FilePreviewPane;
 use crate::views::git::GitExplorerPanel;
@@ -103,6 +110,72 @@ fn sort_entries(entries: &mut [WorkspaceDirectoryEntry]) {
   });
 }
 
+/// Launch the native macOS folder picker off-thread and register the chosen local project.
+pub fn pick_and_open_local_project(state: AppState, open_terminal: bool) {
+  spawn(async move {
+    let loc = *state.locale.peek();
+    let default_dir = state
+      .active_local_project
+      .peek()
+      .clone()
+      .unwrap_or_else(default_local_cwd);
+    let prompt = loc
+      .pick("选择本地项目文件夹", "Select a local project folder")
+      .to_string();
+    let res = {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = std::thread::Builder::new()
+          .name("dsh-pick-folder".to_string())
+          .spawn(move || {
+            let _ = tx.send(desktop::pick_local_folder(&prompt, Some(&default_dir)));
+          });
+        rx.await
+          .unwrap_or_else(|_| Err("Folder picker thread cancelled".to_string()))
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        desktop::pick_local_folder(&prompt, Some(&default_dir))
+      }
+    };
+
+    match res {
+      Ok(Some(folder)) => {
+        if let Some(clean) = state.add_or_select_local_project(&folder) {
+          if open_terminal {
+            state.open_local_terminal_at(clean.clone());
+          } else {
+            let mut scope = state.preferred_files_scope;
+            scope.set("local".to_string());
+            let mut nav = state.nav;
+            nav.set(NavSection::Files);
+          }
+          let name = local_project_name(&clean);
+          state.notify(
+            BannerKind::Success,
+            if loc == Locale::EnUs {
+              format!("Opened local project \"{name}\"")
+            } else {
+              format!("已打开本地项目「{name}」")
+            },
+          );
+        }
+      }
+      Ok(None) => {}
+      Err(err) => {
+        state.notify(
+          BannerKind::Error,
+          format!(
+            "{}{err}",
+            loc.pick("选择本地文件夹失败：", "Failed to pick local folder: ")
+          ),
+        );
+      }
+    }
+  });
+}
+
 /// Standalone Workspace Files view mounted at `NavSection::Files`.
 #[component]
 pub fn FilesView() -> Element {
@@ -111,35 +184,16 @@ pub fn FilesView() -> Element {
   let is_en = locale == Locale::EnUs;
   let snap = state.snapshot.read().clone();
   let connected = state.client.read().is_some();
+  let supports_local = is_local_fs_supported();
+  let local_projects = state.local_projects.read().clone();
+  let active_local = state.active_local_project.read().clone();
 
-  if !connected {
-    return rsx! {
-      div { class: "mx-auto max-w-2xl p-6",
-        Empty {
-          EmptyHeader {
-            EmptyTitle { "{locale.t(CopyKey::CommonNotConnected)}" }
-            EmptyDescription {
-              if is_en {
-                "Connect to a DSH Server first to browse remote workspace files."
-              } else {
-                "请先连接到一台 DSH Server，再浏览远端工作区文件。"
-              }
-            }
-          }
-          EmptyActions {
-            Button {
-              size: ButtonSize::Sm,
-              onclick: move |_| {
-                let mut nav = state.nav;
-                nav.set(NavSection::Hosts);
-              },
-              "{locale.t(CopyKey::CommonGoToHosts)}"
-            }
-          }
-        }
-      }
-    };
-  }
+  let scope_now = if supports_local {
+    (state.preferred_files_scope)()
+  } else {
+    "remote".to_string()
+  };
+  let is_local_scope = supports_local && scope_now != "remote";
 
   let active_sid = snap
     .active_session_id
@@ -155,8 +209,17 @@ pub fn FilesView() -> Element {
 
   let mut active_tab = use_signal(|| CodeHubTab::Files);
   let mut browsed_subdir = use_signal(|| ".".to_string());
+  let mut manual_path = use_signal(String::new);
+  let mut show_manual_input = use_signal(|| false);
 
-  let effective_repo_path = {
+  // Keep local mode on Files or Git (PR/MR requires a connected remote Forge session).
+  let effective_tab = if is_local_scope && active_tab() == CodeHubTab::Pr {
+    CodeHubTab::Files
+  } else {
+    active_tab()
+  };
+
+  let effective_remote_repo_path = {
     let sub = browsed_subdir();
     let sub_clean = sub.trim().trim_matches('/');
     if sub_clean.is_empty() || sub_clean == "." {
@@ -168,53 +231,125 @@ pub fn FilesView() -> Element {
     }
   };
 
+  let effective_local_dir = active_local
+    .as_deref()
+    .map(|root| resolve_local_dir_string(root, &browsed_subdir.read()));
+
+  let mut open_manual_local_dir = move || {
+    let raw = manual_path.read().trim().to_string();
+    if raw.is_empty() {
+      return;
+    }
+    let loc = *state.locale.peek();
+    if !std::path::Path::new(&raw).is_dir() {
+      state.notify(
+        BannerKind::Error,
+        if loc == Locale::EnUs {
+          format!("Directory does not exist: {raw}")
+        } else {
+          format!("本地目录不存在：{raw}")
+        },
+      );
+      return;
+    }
+    if state.add_or_select_local_project(&raw).is_some() {
+      browsed_subdir.set(".".to_string());
+      manual_path.set(String::new());
+      show_manual_input.set(false);
+    }
+  };
+
   rsx! {
     div { class: "flex h-full flex-col gap-3 p-4 sm:p-5 overflow-hidden",
-      div { class: "flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between shrink-0",
-        div { class: "space-y-1",
+      div { class: "flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between shrink-0",
+        div { class: "space-y-1 min-w-0",
           div { class: "flex flex-wrap items-center gap-2",
             h1 { class: "text-lg font-semibold text-foreground", "{locale.t(CopyKey::FilesHeading)}" }
+
+            if supports_local {
+              div { class: "inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5",
+                Button {
+                  variant: if is_local_scope { ButtonVariant::Primary } else { ButtonVariant::Ghost },
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap shrink-0",
+                  onclick: move |_| {
+                    let mut sc = state.preferred_files_scope;
+                    sc.set("local".to_string());
+                    browsed_subdir.set(".".to_string());
+                  },
+                  {locale.pick("本机项目 (Local)", "Local Project")}
+                }
+                Button {
+                  variant: if !is_local_scope { ButtonVariant::Primary } else { ButtonVariant::Ghost },
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap shrink-0",
+                  onclick: move |_| {
+                    let mut sc = state.preferred_files_scope;
+                    sc.set("remote".to_string());
+                    browsed_subdir.set(".".to_string());
+                  },
+                  {locale.pick("远端工作区 (Server)", "Remote Server")}
+                }
+              }
+            }
+
             div { class: "dsh-tabs-scroll inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5",
               Button {
-                variant: if active_tab() == CodeHubTab::Files { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                variant: if effective_tab == CodeHubTab::Files { ButtonVariant::Soft } else { ButtonVariant::Ghost },
                 size: ButtonSize::Xs,
                 class: "whitespace-nowrap shrink-0",
                 onclick: move |_| active_tab.set(CodeHubTab::Files),
                 {locale.pick("文件", "Files")}
               }
               Button {
-                variant: if active_tab() == CodeHubTab::Git { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                variant: if effective_tab == CodeHubTab::Git { ButtonVariant::Soft } else { ButtonVariant::Ghost },
                 size: ButtonSize::Xs,
                 class: "whitespace-nowrap shrink-0",
                 onclick: move |_| active_tab.set(CodeHubTab::Git),
                 "Git"
               }
-              Button {
-                variant: if active_tab() == CodeHubTab::Pr { ButtonVariant::Soft } else { ButtonVariant::Ghost },
-                size: ButtonSize::Xs,
-                class: "whitespace-nowrap shrink-0",
-                onclick: move |_| active_tab.set(CodeHubTab::Pr),
-                "PR / MR"
+              if !is_local_scope {
+                Button {
+                  variant: if effective_tab == CodeHubTab::Pr { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap shrink-0",
+                  onclick: move |_| active_tab.set(CodeHubTab::Pr),
+                  "PR / MR"
+                }
               }
             }
           }
           p { class: "text-xs text-muted-foreground",
-            match active_tab() {
-              CodeHubTab::Files => {
+            match (is_local_scope, effective_tab) {
+              (true, CodeHubTab::Files) => {
                 if is_en {
-                  "Browse, search, and rich-preview workspace files (Markdown, images, PDF, JSON, CSV, code)."
+                  "Browse, search, and preview local Mac project files directly; open any folder in Local Terminal or Finder."
                 } else {
-                  "按需浏览、搜索并富预览工作区文件（Markdown、图片、PDF、JSON、CSV 与源码高亮）。"
+                  "直接浏览、搜索并富预览本机项目文件（Markdown、代码、JSON、CSV、图片、PDF），支持一键打开本机终端或 Finder。"
                 }
               }
-              CodeHubTab::Git => {
+              (true, CodeHubTab::Git) => {
                 if is_en {
-                  "Inspect multi-branch SVG commit graphs, working-tree changes, and Unified / Split diffs."
+                  "Inspect your local repository's multi-branch SVG commit graph, uncommitted changes, and Unified / Split diffs."
                 } else {
-                  "查看多分支 SVG 提交拓扑图、工作区未提交变更及 Unified / Split 双栏代码 Diff。"
+                  "直接查看本机仓库的多分支 SVG 提交拓扑图、工作区未提交变更及 Unified / Split 双栏代码 Diff。"
                 }
               }
-              CodeHubTab::Pr => {
+              (false, CodeHubTab::Files) => {
+                if is_en {
+                  "Browse, search, and rich-preview remote server workspace files (Markdown, images, PDF, JSON, CSV, code)."
+                } else {
+                  "按需浏览、搜索并富预览远端服务器工作区文件（Markdown、图片、PDF、JSON、CSV 与源码高亮）。"
+                }
+              }
+              (false, CodeHubTab::Git) => {
+                if is_en {
+                  "Inspect remote repository branch graphs, working-tree changes, and Unified / Split diffs."
+                } else {
+                  "查看远端仓库的多分支 SVG 提交拓扑图、工作区未提交变更及 Unified / Split 双栏代码 Diff。"
+                }
+              }
+              (_, CodeHubTab::Pr) => {
                 if is_en {
                   "Review GitHub, GitHub Enterprise, and self-managed GitLab pull/merge requests via Forge."
                 } else {
@@ -224,7 +359,87 @@ pub fn FilesView() -> Element {
             }
           }
         }
-        if !snap.sessions.is_empty() {
+
+        if is_local_scope {
+          div { class: "flex flex-wrap items-center gap-1.5",
+            if !local_projects.is_empty() {
+              div { class: "w-56 sm:w-64",
+                NativeSelect {
+                  size: NativeSelectSize::Sm,
+                  "aria-label": locale.pick("选择本地项目", "Select local project"),
+                  on_value_change: move |dir: String| {
+                    let _ = state.add_or_select_local_project(&dir);
+                    browsed_subdir.set(".".to_string());
+                  },
+                  for proj in local_projects.iter() {
+                    NativeSelectOption {
+                      key: "{proj}",
+                      value: proj.clone(),
+                      selected: active_local.as_deref() == Some(proj.as_str()),
+                      "{local_project_name(proj)} ({proj})"
+                    }
+                  }
+                }
+              }
+            }
+            if desktop::can_pick_local_folder() {
+              Button {
+                variant: ButtonVariant::Primary,
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| pick_and_open_local_project(state, false),
+                {locale.pick("+ 打开本地文件夹…", "+ Open Folder…")}
+              }
+            }
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              onclick: move |_| {
+                let next = !*show_manual_input.peek();
+                show_manual_input.set(next);
+              },
+              {locale.pick("输入路径", "Enter Path")}
+            }
+            if let Some(dir_now) = effective_local_dir.clone() {
+              {
+                let dir_for_term = dir_now.clone();
+                let dir_for_finder = dir_now.clone();
+                rsx! {
+                  Button {
+                    variant: ButtonVariant::Secondary,
+                    size: ButtonSize::Xs,
+                    class: "whitespace-nowrap shrink-0",
+                    onclick: move |_| state.open_local_terminal_at(dir_for_term.clone()),
+                    {locale.pick(">_ 本机终端", ">_ Terminal")}
+                  }
+                  Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Xs,
+                    class: "whitespace-nowrap shrink-0",
+                    onclick: move |_| {
+                      let _ = desktop::reveal_in_finder(&dir_for_finder);
+                    },
+                    "Finder"
+                  }
+                }
+              }
+            }
+            if let Some(cur_proj) = active_local.clone() {
+              Button {
+                variant: ButtonVariant::Ghost,
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                title: locale.pick("从列表移除当前本地项目（不删除磁盘文件）", "Remove from list (files on disk are untouched)"),
+                onclick: move |_| {
+                  state.remove_local_project(&cur_proj);
+                  browsed_subdir.set(".".to_string());
+                },
+                "✕"
+              }
+            }
+          }
+        } else if connected && !snap.sessions.is_empty() {
           div { class: "flex items-center gap-2 sm:w-80",
             NativeSelect {
               size: NativeSelectSize::Sm,
@@ -247,9 +462,143 @@ pub fn FilesView() -> Element {
         }
       }
 
-      if let Some(sid) = active_sid {
+      if is_local_scope && show_manual_input() {
+        div { class: "flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/30 p-2.5 shrink-0",
+          Input {
+            size: InputSize::Sm,
+            class: "dsh-mono flex-1 min-w-52",
+            placeholder: locale.pick("粘贴本地项目绝对路径并按 Enter…", "Paste local project directory path and press Enter…"),
+            value: manual_path(),
+            on_value_change: move |v: String| manual_path.set(v),
+            onkeydown: move |evt: KeyboardEvent| {
+              if evt.key() == Key::Enter {
+                evt.prevent_default();
+                open_manual_local_dir();
+              }
+            },
+          }
+          Button {
+            variant: ButtonVariant::Primary,
+            size: ButtonSize::Xs,
+            onclick: move |_| open_manual_local_dir(),
+            {locale.pick("打开目录", "Open")}
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            onclick: move |_| show_manual_input.set(false),
+            "{locale.t(CopyKey::CommonCancel)}"
+          }
+        }
+      }
+
+      if is_local_scope {
+        if let Some(root_dir) = active_local {
+          div { class: "min-h-0 flex-1 overflow-hidden",
+            match effective_tab {
+              CodeHubTab::Files | CodeHubTab::Pr => rsx! {
+                WorkspaceFilesPanel {
+                  key: "local-files:{root_dir}",
+                  session_id: active_sid.clone().unwrap_or_default(),
+                  local_root: Some(root_dir.clone()),
+                  compact: false,
+                  on_dir_change: move |dir: String| {
+                    browsed_subdir.set(dir);
+                  },
+                }
+              },
+              CodeHubTab::Git => rsx! {
+                GitExplorerPanel {
+                  key: "local-git:{root_dir}",
+                  session_id: active_sid.clone().unwrap_or_default(),
+                  repo_path: effective_local_dir.unwrap_or(root_dir),
+                  local_mode: true,
+                }
+              },
+            }
+          }
+        } else {
+          div { class: "mx-auto flex max-w-xl flex-1 items-center justify-center py-6",
+            Empty {
+              EmptyHeader {
+                EmptyTitle {
+                  {locale.pick("打开一个本地项目文件夹", "Open a Local Project Folder")}
+                }
+                EmptyDescription {
+                  {locale.pick(
+                    "无需把代码放到远端服务器：直接选择你电脑上的项目目录，即可浏览代码/Markdown、查看本地 Git 分支图，并一键在当前目录启动本机 Zsh / Starship 终端。",
+                    "No need to put your code on the remote server: pick any folder on your machine to browse files/Markdown, inspect its local Git graph, and launch your local Zsh / Starship terminal in one click.",
+                  )}
+                }
+              }
+              EmptyActions {
+                if desktop::can_pick_local_folder() {
+                  Button {
+                    variant: ButtonVariant::Primary,
+                    size: ButtonSize::Sm,
+                    onclick: move |_| pick_and_open_local_project(state, false),
+                    {locale.pick("选择本地项目文件夹…", "Choose Local Folder…")}
+                  }
+                }
+                Button {
+                  variant: ButtonVariant::Outline,
+                  size: ButtonSize::Sm,
+                  onclick: move |_| {
+                    let home = default_local_cwd();
+                    let _ = state.add_or_select_local_project(&home);
+                    browsed_subdir.set(".".to_string());
+                  },
+                  {locale.pick("打开主目录 ($HOME)", "Open Home ($HOME)")}
+                }
+                Button {
+                  variant: ButtonVariant::Ghost,
+                  size: ButtonSize::Sm,
+                  onclick: move |_| show_manual_input.set(true),
+                  {locale.pick("手动输入路径", "Enter Path")}
+                }
+              }
+            }
+          }
+        }
+      } else if !connected {
+        div { class: "mx-auto max-w-2xl p-6",
+          Empty {
+            EmptyHeader {
+              EmptyTitle { "{locale.t(CopyKey::CommonNotConnected)}" }
+              EmptyDescription {
+                if is_en {
+                  "Connect to a DSH Server first to browse remote workspace files, or switch to Local Project mode."
+                } else {
+                  "请先连接到一台 DSH Server 以浏览远端工作区文件，或切换到「本机项目 (Local)」直接打开本地目录。"
+                }
+              }
+            }
+            EmptyActions {
+              Button {
+                size: ButtonSize::Sm,
+                onclick: move |_| {
+                  let mut nav = state.nav;
+                  nav.set(NavSection::Hosts);
+                },
+                "{locale.t(CopyKey::CommonGoToHosts)}"
+              }
+              if supports_local {
+                Button {
+                  variant: ButtonVariant::Outline,
+                  size: ButtonSize::Sm,
+                  onclick: move |_| {
+                    let mut sc = state.preferred_files_scope;
+                    sc.set("local".to_string());
+                  },
+                  {locale.pick("切换到本机项目", "Switch to Local Project")}
+                }
+              }
+            }
+          }
+        }
+      } else if let Some(sid) = active_sid {
         div { class: "min-h-0 flex-1 overflow-hidden",
-          match active_tab() {
+          match effective_tab {
             CodeHubTab::Files => rsx! {
               WorkspaceFilesPanel {
                 session_id: sid,
@@ -262,7 +611,7 @@ pub fn FilesView() -> Element {
             CodeHubTab::Git => rsx! {
               GitExplorerPanel {
                 session_id: sid,
-                repo_path: effective_repo_path,
+                repo_path: effective_remote_repo_path,
               }
             },
             CodeHubTab::Pr => rsx! {
@@ -280,9 +629,9 @@ pub fn FilesView() -> Element {
             }
             EmptyDescription {
               if is_en {
-                "Workspace files are scoped to a session; create a workspace and session in Sessions first."
+                "Remote workspace files are scoped to a session; create a workspace and session in Sessions first."
               } else {
-                "工作区文件作用域绑定到会话；请先在「会话」页创建一个工作区和会话。"
+                "远端工作区文件作用域绑定到会话；请先在「会话」页创建一个工作区和会话。"
               }
             }
           }
@@ -303,9 +652,11 @@ pub fn FilesView() -> Element {
 }
 
 /// Reusable Workspace file tree, search, and paginated file content reader.
+/// Supports both remote server sessions (`workspaceFiles/*`) and direct Desktop local roots (`local_root`).
 #[component]
 pub fn WorkspaceFilesPanel(
   session_id: String,
+  #[props(default)] local_root: Option<String>,
   #[props(default)] compact: bool,
   #[props(default)] initial_path: Option<String>,
   #[props(default)] on_select_file: Option<EventHandler<String>>,
@@ -327,20 +678,49 @@ pub fn WorkspaceFilesPanel(
   let mut selected_file_path = use_signal(|| None::<String>);
   let mut show_hidden = use_signal(|| false);
 
+  let mut local_root_sig = use_signal(|| local_root.clone());
+  if *local_root_sig.peek() != local_root {
+    local_root_sig.set(local_root.clone());
+  }
   let mut load_dir = move |sid: String, path: String| {
     let target = if path.trim().is_empty() {
       ".".to_string()
     } else {
       path
     };
+    let lroot = local_root_sig.peek().clone();
     loading_dir.set(true);
     dir_error.set(None);
     spawn(async move {
-      let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
-        loading_dir.set(false);
-        return;
+      let res = if let Some(root) = lroot {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          let (tx, rx) = tokio::sync::oneshot::channel();
+          let t_c = target.clone();
+          let _ = std::thread::Builder::new()
+            .name("dsh-local-readdir".to_string())
+            .spawn(move || {
+              let _ = tx.send(list_local_directory(&root, &t_c));
+            });
+          rx.await
+            .unwrap_or_else(|_| Err("Local directory read cancelled".to_string()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          list_local_directory(&root, &target)
+        }
+      } else {
+        let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
+          loading_dir.set(false);
+          return;
+        };
+        client
+          .list_workspace_files(sid, target.clone())
+          .await
+          .map_err(|e| e.to_string())
       };
-      match client.list_workspace_files(sid, target.clone()).await {
+
+      match res {
         Ok(listing) => {
           let mut items = listing.entries;
           sort_entries(&mut items);
@@ -371,12 +751,13 @@ pub fn WorkspaceFilesPanel(
     });
   };
 
-  // Reload workspace root whenever `session_id` or `initial_path` changes.
+  // Reload workspace root whenever `session_id`, `local_root`, or `initial_path` changes.
   let sid_for_effect = session_id.clone();
+  let lroot_for_effect = local_root.clone();
   let init_path_for_effect = initial_path.clone();
   use_effect(use_reactive(
-    (&sid_for_effect, &init_path_for_effect),
-    move |(sid, maybe_path)| {
+    (&sid_for_effect, &lroot_for_effect, &init_path_for_effect),
+    move |(sid, _lroot, maybe_path)| {
       selected_file_path.set(None);
       search_results.set(None);
       search_query.set(String::new());
@@ -393,9 +774,11 @@ pub fn WorkspaceFilesPanel(
   ));
 
   let sid_search = session_id.clone();
+  let lroot_search = local_root.clone();
   let sid_up = session_id.clone();
   let sid_refresh = session_id.clone();
   let sid_nav = session_id.clone();
+  let lroot_term = local_root.clone();
   let dir_now = current_dir();
   let is_root = dir_now == "." || dir_now.is_empty();
   let (visible_entries, hidden_count) = filter_directory_entries(&entries.read(), show_hidden());
@@ -447,27 +830,52 @@ pub fn WorkspaceFilesPanel(
                   return;
                 }
                 let sid = sid_search.clone();
+                let lroot = lroot_search.clone();
                 searching.set(true);
                 dir_error.set(None);
                 spawn(async move {
-                  if let Some(client) = state.and_then(|s| s.client.peek().clone()) {
+                  let res = if let Some(root) = lroot {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                      let (tx, rx) = tokio::sync::oneshot::channel();
+                      let _ = std::thread::Builder::new()
+                        .name("dsh-local-search".to_string())
+                        .spawn(move || {
+                          let _ = tx.send(search_local_files(&root, &q, 80));
+                        });
+                      rx.await
+                        .unwrap_or_else(|_| Err("Local search worker cancelled".to_string()))
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                      search_local_files(&root, &q, 80)
+                    }
+                  } else if let Some(client) = state.and_then(|s| s.client.peek().clone()) {
                     let req = WorkspaceFileSearchRequest {
                       query: q,
                       excluded_paths: vec![".git".to_string(), "node_modules".to_string()],
                       include_hidden: false,
                       respect_gitignore: true,
                     };
-                    match client.search_workspace_files(sid, req).await {
-                      Ok(res) => search_results.set(Some(res.matches)),
-                      Err(err) => {
-                        let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
-                        let msg = if loc == Locale::EnUs {
-                          format!("Search failed: {err}")
-                        } else {
-                          format!("搜索失败：{err}")
-                        };
-                        dir_error.set(Some(msg));
-                      }
+                    client
+                      .search_workspace_files(sid, req)
+                      .await
+                      .map(|r| r.matches)
+                      .map_err(|e| e.to_string())
+                  } else {
+                    searching.set(false);
+                    return;
+                  };
+                  match res {
+                    Ok(matches) => search_results.set(Some(matches)),
+                    Err(err) => {
+                      let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+                      let msg = if loc == Locale::EnUs {
+                        format!("Search failed: {err}")
+                      } else {
+                        format!("搜索失败：{err}")
+                      };
+                      dir_error.set(Some(msg));
                     }
                   }
                   searching.set(false);
@@ -495,6 +903,25 @@ pub fn WorkspaceFilesPanel(
               }
             }
             div { class: "flex shrink-0 items-center gap-1",
+              if let Some(root) = lroot_term.clone() {
+                {
+                  let term_dir = resolve_local_dir_string(&root, &dir_now);
+                  rsx! {
+                    Button {
+                      variant: ButtonVariant::Ghost,
+                      size: ButtonSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      title: locale.pick("在此目录打开本机终端", "Open Local Terminal in this folder"),
+                      onclick: move |_| {
+                        if let Some(state) = state {
+                          state.open_local_terminal_at(term_dir.clone());
+                        }
+                      },
+                      ">_"
+                    }
+                  }
+                }
+              }
               if hidden_count > 0 || show_hidden() {
                 Button {
                   variant: if show_hidden() { ButtonVariant::Soft } else { ButtonVariant::Ghost },
@@ -671,8 +1098,9 @@ pub fn WorkspaceFilesPanel(
         div { class: "{preview_col_cls}",
           if let Some(rel_path) = selected_file_path.read().clone() {
             FilePreviewPane {
-              key: "{session_id}:{rel_path}",
+              key: "{session_id}:{local_root.as_deref().unwrap_or(\"\")}:{rel_path}",
               session_id: session_id.clone(),
+              local_root: local_root.clone(),
               path: rel_path,
               show_mention_and_download: true,
               on_navigate_file: move |next_path: String| {

@@ -21,10 +21,12 @@ use uuid::Uuid;
 use crate::clipboard;
 use crate::desktop::{
   build_local_terminal_command, build_remote_terminal_command, can_open_external_terminal,
-  is_iterm2_installed, open_in_external_terminal, resolve_external_terminal,
+  can_pick_local_folder, is_iterm2_installed, open_in_external_terminal, pick_local_folder,
+  resolve_external_terminal, reveal_in_finder,
 };
 use crate::hosts::is_loopback_url;
 use crate::i18n::{CopyKey, Locale};
+use crate::local_fs::{is_local_fs_supported, local_project_name};
 use crate::local_pty::{
   LocalPtyEvent, LocalPtyHandle, LocalPtySpawnRequest, LocalShellProfile, default_local_cwd,
   detect_local_shells, is_local_pty_supported, spawn_local_pty,
@@ -195,13 +197,15 @@ pub fn RuntimeView() -> Element {
   let palette = appearance.effective_palette();
   let supports_local = is_local_pty_supported();
 
-  let mut active_tab = use_signal(move || {
-    if !connected && supports_local {
-      "local".to_string()
-    } else {
+  let mut preferred_tab = state.preferred_runtime_tab;
+  let active_tab_val = {
+    let cur = preferred_tab();
+    if cur == "local" && !supports_local {
       "terminals".to_string()
+    } else {
+      cur
     }
-  });
+  };
   let mut selected_session = use_signal(|| snap.active_session_id.clone());
   let mut show_appearance = use_signal(|| false);
 
@@ -271,13 +275,10 @@ pub fn RuntimeView() -> Element {
       }
 
       Tabs {
-        value: active_tab(),
-        on_value_change: move |v| active_tab.set(v),
+        value: active_tab_val,
+        on_value_change: move |v| preferred_tab.set(v),
         div { class: "w-full dsh-tabs-scroll pb-0.5",
           TabsList { class: "inline-flex w-max min-w-full sm:min-w-0",
-            TabsTrigger { value: "terminals",
-              span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabTerminals)}" }
-            }
             if supports_local {
               TabsTrigger { value: "local",
                 span { class: "whitespace-nowrap",
@@ -285,9 +286,18 @@ pub fn RuntimeView() -> Element {
                 }
               }
             }
+            TabsTrigger { value: "terminals",
+              span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabTerminals)}" }
+            }
             TabsTrigger { value: "jobs",
               span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabJobs)}" }
             }
+          }
+        }
+
+        if supports_local {
+          TabsContent { value: "local", class: "pt-3",
+            LocalTerminalPanel {}
           }
         }
 
@@ -298,12 +308,6 @@ pub fn RuntimeView() -> Element {
             TerminalPanel { session_id: sid }
           } else {
             NoSessionSelectedCard { locale }
-          }
-        }
-
-        if supports_local {
-          TabsContent { value: "local", class: "pt-3",
-            LocalTerminalPanel {}
           }
         }
 
@@ -1855,7 +1859,13 @@ pub fn LocalTerminalPanel() -> Element {
       .map(|s| s.path.clone())
       .unwrap_or_default()
   });
-  let mut cwd_input = use_signal(default_local_cwd);
+  let mut cwd_input = use_signal(move || {
+    state
+      .active_local_project
+      .peek()
+      .clone()
+      .unwrap_or_else(default_local_cwd)
+  });
   let mut sessions = use_signal(Vec::<LocalTerminalSession>::new);
   let mut active_id = use_signal(|| None::<String>);
   let term_dims = use_signal(|| (DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS));
@@ -1867,6 +1877,107 @@ pub fn LocalTerminalPanel() -> Element {
   let mut error_msg = use_signal(|| None::<String>);
   let mut show_extra_keys = use_signal(|| false);
   let mut show_cmd_bar = use_signal(|| false);
+
+  let mut spawn_local_session = move |target_cwd: Option<String>, reuse_running_same_cwd: bool| {
+    let cwd_clean = target_cwd
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
+
+    if reuse_running_same_cwd
+      && let Some(ref want) = cwd_clean
+      && let Some(existing_id) = sessions
+        .peek()
+        .iter()
+        .find(|s| s.exited.is_none() && s.cwd == *want)
+        .map(|s| s.id.clone())
+    {
+      active_id.set(Some(existing_id));
+      cwd_input.set(want.clone());
+      return;
+    }
+
+    let shell_path = {
+      let s = selected_shell.peek().trim().to_string();
+      (!s.is_empty()).then_some(s)
+    };
+    let (cols, rows) = *term_dims.peek();
+    match spawn_local_pty(LocalPtySpawnRequest {
+      shell_path,
+      cwd: cwd_clean,
+      cols,
+      rows,
+    }) {
+      Ok((handle, mut rx)) => {
+        let id = format!("local-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let title = handle.shell_name().to_string();
+        let actual_cwd = handle.cwd().to_string();
+        cwd_input.set(actual_cwd.clone());
+        let sess = LocalTerminalSession {
+          id: id.clone(),
+          title,
+          cwd: actual_cwd,
+          cols,
+          rows,
+          exited: None,
+          handle: handle.clone(),
+          screen: VtScreen::new(cols, rows),
+        };
+        sessions.write().push(sess);
+        active_id.set(Some(id.clone()));
+        error_msg.set(None);
+        term_pinned_bottom.set(true);
+
+        spawn(async move {
+          while let Some(evt) = rx.recv().await {
+            match evt {
+              LocalPtyEvent::Output(chunk) => {
+                let pal = state.terminal_appearance.peek().effective_palette();
+                let replies = {
+                  let mut list = sessions.write();
+                  if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+                    s.screen.push_chunk_with_palette(&chunk, &pal);
+                    s.screen.take_replies()
+                  } else {
+                    break;
+                  }
+                };
+                for reply in replies {
+                  let _ = handle.write_bytes(reply.as_bytes());
+                }
+                let next = output_tick.peek().wrapping_add(1);
+                output_tick.set(next);
+              }
+              LocalPtyEvent::Exited(code) => {
+                let mut list = sessions.write();
+                if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+                  s.exited = Some(code);
+                }
+                let next = output_tick.peek().wrapping_add(1);
+                output_tick.set(next);
+                break;
+              }
+            }
+          }
+        });
+      }
+      Err(err) => error_msg.set(Some(err)),
+    }
+  };
+
+  // Consume one-shot directory handoff requests from Files / Preview / Sidebar ("Terminal Here").
+  use_effect(move || {
+    let pending = (state.pending_local_terminal_cwd)();
+    if let Some(dir) = pending {
+      let mut sig = state.pending_local_terminal_cwd;
+      sig.set(None);
+      cwd_input.set(dir.clone());
+      if !cfg!(test) {
+        spawn_local_session(Some(dir), true);
+      }
+    }
+  });
 
   let send_local_bytes = move |data: String| {
     let mut err_sig = error_msg;
@@ -2021,6 +2132,7 @@ pub fn LocalTerminalPanel() -> Element {
       )
     })
     .collect();
+  let saved_local_projects = state.local_projects.read().clone();
   let theme_meta_label = format!("{} · {}px", appearance.active_theme_label(), appearance.font_size_px);
 
   rsx! {
@@ -2056,12 +2168,59 @@ pub fn LocalTerminalPanel() -> Element {
                   }
                 }
               }
-              Input {
-                size: InputSize::Sm,
-                class: "dsh-mono text-xs",
-                placeholder: locale.pick("本机启动目录（默认 $HOME）", "Local working directory (default $HOME)"),
-                value: cwd_input(),
-                on_value_change: move |v: String| cwd_input.set(v),
+              div { class: "flex items-center gap-1.5",
+                Input {
+                  size: InputSize::Sm,
+                  class: "dsh-mono text-xs flex-1 min-w-0",
+                  placeholder: locale.pick("本机启动目录（默认 $HOME）", "Local working directory (default $HOME)"),
+                  value: cwd_input(),
+                  on_value_change: move |v: String| cwd_input.set(v),
+                }
+                if can_pick_local_folder() {
+                  Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Xs,
+                    class: "whitespace-nowrap shrink-0",
+                    title: locale.pick("选择本地项目目录", "Choose local project folder"),
+                    onclick: move |_| {
+                      let default_dir = cwd_input.peek().clone();
+                      let prompt = locale
+                        .pick("选择本机终端启动目录", "Choose Local Terminal Working Directory")
+                        .to_string();
+                      spawn(async move {
+                        let res = {
+                          #[cfg(not(target_arch = "wasm32"))]
+                          {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            let _ = std::thread::Builder::new()
+                              .name("dsh-pick-term-cwd".to_string())
+                              .spawn(move || {
+                                let _ = tx.send(pick_local_folder(&prompt, Some(&default_dir)));
+                              });
+                            rx.await
+                              .unwrap_or_else(|_| Err("Folder chooser cancelled".to_string()))
+                          }
+                          #[cfg(target_arch = "wasm32")]
+                          {
+                            pick_local_folder(&prompt, Some(&default_dir))
+                          }
+                        };
+                        match res {
+                          Ok(Some(folder)) => {
+                            let clean = state
+                              .add_or_select_local_project(&folder)
+                              .unwrap_or(folder);
+                            cwd_input.set(clean.clone());
+                            spawn_local_session(Some(clean), false);
+                          }
+                          Ok(None) => {}
+                          Err(err) => error_msg.set(Some(err)),
+                        }
+                      });
+                    },
+                    {locale.pick("选目录…", "Browse…")}
+                  }
+                }
               }
               div { class: "flex flex-wrap items-center gap-2",
                 Button {
@@ -2069,75 +2228,14 @@ pub fn LocalTerminalPanel() -> Element {
                   size: ButtonSize::Sm,
                   class: "flex-1 whitespace-nowrap",
                   onclick: move |_| {
-                    let shell_path = {
-                      let s = selected_shell.read().trim().to_string();
-                      (!s.is_empty()).then_some(s)
-                    };
                     let cwd = {
                       let c = cwd_input.read().trim().to_string();
                       (!c.is_empty()).then_some(c)
                     };
-                    let (cols, rows) = *term_dims.peek();
-                    match spawn_local_pty(LocalPtySpawnRequest {
-                      shell_path,
-                      cwd,
-                      cols,
-                      rows,
-                    }) {
-                      Ok((handle, mut rx)) => {
-                        let id = format!("local-{}", &Uuid::new_v4().simple().to_string()[..10]);
-                        let title = handle.shell_name().to_string();
-                        let actual_cwd = handle.cwd().to_string();
-                        let sess = LocalTerminalSession {
-                          id: id.clone(),
-                          title: title.clone(),
-                          cwd: actual_cwd,
-                          cols,
-                          rows,
-                          exited: None,
-                          handle: handle.clone(),
-                          screen: VtScreen::new(cols, rows),
-                        };
-                        sessions.write().push(sess);
-                        active_id.set(Some(id.clone()));
-                        error_msg.set(None);
-                        term_pinned_bottom.set(true);
-
-                        spawn(async move {
-                          while let Some(evt) = rx.recv().await {
-                            match evt {
-                              LocalPtyEvent::Output(chunk) => {
-                                let pal = state.terminal_appearance.peek().effective_palette();
-                                let replies = {
-                                  let mut list = sessions.write();
-                                  if let Some(s) = list.iter_mut().find(|s| s.id == id) {
-                                    s.screen.push_chunk_with_palette(&chunk, &pal);
-                                    s.screen.take_replies()
-                                  } else {
-                                    break;
-                                  }
-                                };
-                                for reply in replies {
-                                  let _ = handle.write_bytes(reply.as_bytes());
-                                }
-                                let next = output_tick.peek().wrapping_add(1);
-                                output_tick.set(next);
-                              }
-                              LocalPtyEvent::Exited(code) => {
-                                let mut list = sessions.write();
-                                if let Some(s) = list.iter_mut().find(|s| s.id == id) {
-                                  s.exited = Some(code);
-                                }
-                                let next = output_tick.peek().wrapping_add(1);
-                                output_tick.set(next);
-                                break;
-                              }
-                            }
-                          }
-                        });
-                      }
-                      Err(err) => error_msg.set(Some(err)),
+                    if let Some(ref c) = cwd {
+                      let _ = state.add_or_select_local_project(c);
                     }
+                    spawn_local_session(cwd, false);
                   },
                   {locale.pick("+ 新建本机终端", "+ New Local Terminal")}
                 }
@@ -2155,6 +2253,50 @@ pub fn LocalTerminalPanel() -> Element {
                       }
                     },
                     "{ext_btn_label}"
+                  }
+                }
+              }
+            }
+
+            if !saved_local_projects.is_empty() {
+              div { class: "space-y-1 border-t border-border pt-2.5",
+                div { class: "text-[11px] font-medium text-muted-foreground",
+                  {locale.pick("本地项目快捷启动", "Local Projects Quick Launch")}
+                }
+                div { class: "space-y-1 max-h-36 overflow-y-auto",
+                  for proj in saved_local_projects.iter().take(8) {
+                    {
+                      let p_term = proj.clone();
+                      let p_files = proj.clone();
+                      let pname = local_project_name(proj);
+                      rsx! {
+                        div {
+                          key: "lp-{proj}",
+                          class: "flex items-center justify-between gap-1 rounded border border-border/70 bg-muted/20 px-2 py-1 text-xs",
+                          button {
+                            r#type: "button",
+                            class: "min-w-0 flex-1 truncate text-left hover:text-primary transition-colors",
+                            title: "{proj}",
+                            onclick: move |_| {
+                              let _ = state.add_or_select_local_project(&p_term);
+                              spawn_local_session(Some(p_term.clone()), true);
+                            },
+                            div { class: "truncate font-medium text-foreground", "📁 {pname}" }
+                            div { class: "truncate dsh-mono text-[10px] text-muted-foreground", "{proj}" }
+                          }
+                          if is_local_fs_supported() {
+                            Button {
+                              variant: ButtonVariant::Ghost,
+                              size: ButtonSize::Xs,
+                              class: "px-1.5 whitespace-nowrap shrink-0",
+                              title: locale.pick("浏览本地文件", "Browse local files"),
+                              onclick: move |_| state.open_local_files_at(p_files.clone()),
+                              {locale.pick("文件", "Files")}
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
                 }
               }
@@ -2249,11 +2391,31 @@ pub fn LocalTerminalPanel() -> Element {
                   let close_id = cur_id.clone();
                   let clear_id = cur_id.clone();
                   let copy_id = cur_id.clone();
+                  let files_cwd = cur_cwd.clone();
+                  let finder_cwd = cur_cwd.clone();
                   rsx! {
                     div { class: "flex flex-wrap items-center gap-1.5",
-                      if can_open_external_terminal() {
+                      if is_local_fs_supported() {
                         Button {
                           variant: ButtonVariant::Secondary,
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          onclick: move |_| state.open_local_files_at(files_cwd.clone()),
+                          {locale.pick("浏览文件", "Browse Files")}
+                        }
+                        Button {
+                          variant: ButtonVariant::Outline,
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          onclick: move |_| {
+                            let _ = reveal_in_finder(&finder_cwd);
+                          },
+                          "Finder"
+                        }
+                      }
+                      if can_open_external_terminal() {
+                        Button {
+                          variant: ButtonVariant::Outline,
                           size: ButtonSize::Xs,
                           class: "whitespace-nowrap shrink-0",
                           onclick: move |_| {
