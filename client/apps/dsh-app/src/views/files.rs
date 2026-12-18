@@ -2,25 +2,43 @@
 
 use dioxus::prelude::*;
 use dioxus_shadcn::{
-  Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
-  Button, ButtonSize, ButtonVariant, CardContent, CardHeader, CardTitle, Empty, EmptyActions,
-  EmptyDescription, EmptyHeader, EmptyTitle, Input, InputSize, NativeSelect, NativeSelectOption,
-  NativeSelectSize, Separator,
+  Alert, AlertDescription, AlertStyle, AlertVariant, Button, ButtonSize, ButtonVariant, Empty,
+  EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, Input, InputSize, NativeSelect,
+  NativeSelectOption, NativeSelectSize,
 };
 use dsh_client_rs::{
-  WorkspaceByteRange, WorkspaceByteReadOptions, WorkspaceDirectoryEntry, WorkspaceFileRange,
-  WorkspaceFileSearchMatch, WorkspaceFileSearchRequest, WorkspaceFileText,
+  WorkspaceDirectoryEntry, WorkspaceFileSearchMatch, WorkspaceFileSearchRequest,
 };
 
-use crate::clipboard;
-use crate::download;
 use crate::i18n::{CopyKey, Locale};
-use crate::markdown::HighlightedCodeView;
-use crate::state::{AppState, BannerKind, NavSection};
-use crate::syntax::SyntaxLang;
+use crate::state::{AppState, NavSection};
 use crate::transcript::session_display_title;
+use crate::views::file_preview::FilePreviewPane;
 
-const FILE_PAGE_LINES: u64 = 200;
+/// Directory entries hidden by default to keep workspace trees clean (`.git` & OS metadata).
+pub fn is_default_hidden_entry(name: &str) -> bool {
+  matches!(name, ".git" | ".DS_Store" | ".svn" | ".hg" | "Thumbs.db")
+}
+
+/// Filter workspace directory entries according to `show_hidden`, returning visible items and hidden count.
+pub fn filter_directory_entries(
+  entries: &[WorkspaceDirectoryEntry],
+  show_hidden: bool,
+) -> (Vec<WorkspaceDirectoryEntry>, usize) {
+  if show_hidden {
+    return (entries.to_vec(), 0);
+  }
+  let mut visible = Vec::with_capacity(entries.len());
+  let mut hidden = 0usize;
+  for entry in entries {
+    if is_default_hidden_entry(&entry.name) {
+      hidden += 1;
+    } else {
+      visible.push(entry.clone());
+    }
+  }
+  (visible, hidden)
+}
 
 /// Format a workspace-relative path as a canonical `@file` composer mention token.
 pub fn format_file_at_mention(rel_path: &str) -> String {
@@ -209,9 +227,7 @@ pub fn WorkspaceFilesPanel(
   let mut searching = use_signal(|| false);
 
   let mut selected_file_path = use_signal(|| None::<String>);
-  let mut file_preview = use_signal(|| None::<WorkspaceFileText>);
-  let mut file_error = use_signal(|| None::<String>);
-  let mut loading_file = use_signal(|| false);
+  let mut show_hidden = use_signal(|| false);
 
   let mut load_dir = move |sid: String, path: String| {
     let target = if path.trim().is_empty() {
@@ -254,52 +270,6 @@ pub fn WorkspaceFilesPanel(
     });
   };
 
-  let mut open_file = move |sid: String, rel_path: String, append_from: Option<u64>| {
-    loading_file.set(true);
-    file_error.set(None);
-    if append_from.is_none() {
-      selected_file_path.set(Some(rel_path.clone()));
-    }
-    spawn(async move {
-      let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
-        loading_file.set(false);
-        return;
-      };
-      let range = WorkspaceFileRange {
-        offset: append_from,
-        limit: Some(FILE_PAGE_LINES),
-      };
-      match client.read_workspace_file(sid, rel_path, range).await {
-        Ok(page) => {
-          if append_from.is_some()
-            && let Some(prev) = file_preview.write().as_mut()
-          {
-            if !prev.text.is_empty() && !prev.text.ends_with('\n') && !page.text.is_empty() {
-              prev.text.push('\n');
-            }
-            prev.text.push_str(&page.text);
-            prev.lines = prev.lines.saturating_add(page.lines);
-            prev.eof = page.eof;
-            prev.version = page.version;
-          } else {
-            file_preview.set(Some(page));
-          }
-          loading_file.set(false);
-        }
-        Err(err) => {
-          let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
-          let msg = if loc == Locale::EnUs {
-            format!("Unable to read file as text: {err}")
-          } else {
-            format!("无法以文本方式读取该文件：{err}")
-          };
-          file_error.set(Some(msg));
-          loading_file.set(false);
-        }
-      }
-    });
-  };
-
   // Reload workspace root whenever `session_id` or `initial_path` changes.
   let sid_for_effect = session_id.clone();
   let init_path_for_effect = initial_path.clone();
@@ -307,8 +277,6 @@ pub fn WorkspaceFilesPanel(
     (&sid_for_effect, &init_path_for_effect),
     move |(sid, maybe_path)| {
       selected_file_path.set(None);
-      file_preview.set(None);
-      file_error.set(None);
       search_results.set(None);
       search_query.set(String::new());
       if let Some(target_path) = maybe_path
@@ -316,7 +284,7 @@ pub fn WorkspaceFilesPanel(
       {
         let parent = parent_rel_path(&target_path);
         load_dir(sid.clone(), parent);
-        open_file(sid, target_path, None);
+        selected_file_path.set(Some(target_path));
       } else {
         load_dir(sid, ".".to_string());
       }
@@ -326,8 +294,10 @@ pub fn WorkspaceFilesPanel(
   let sid_search = session_id.clone();
   let sid_up = session_id.clone();
   let sid_refresh = session_id.clone();
+  let sid_nav = session_id.clone();
   let dir_now = current_dir();
   let is_root = dir_now == "." || dir_now.is_empty();
+  let (visible_entries, hidden_count) = filter_directory_entries(&entries.read(), show_hidden());
 
   let external_preview = on_select_file.is_some();
   let grid_cls = if compact || external_preview {
@@ -423,15 +393,36 @@ pub fn WorkspaceFilesPanel(
                 if is_root { "/" } else { "/{dir_now}" }
               }
             }
-            Button {
-              variant: ButtonVariant::Ghost,
-              size: ButtonSize::Xs,
-              loading: loading_dir(),
-              onclick: move |_| {
-                let path = current_dir.read().clone();
-                load_dir(sid_refresh.clone(), path);
-              },
-              "{locale.t(CopyKey::CommonRefresh)}"
+            div { class: "flex shrink-0 items-center gap-1",
+              if hidden_count > 0 || show_hidden() {
+                Button {
+                  variant: if show_hidden() { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap shrink-0",
+                  title: locale.pick(
+                    "切换是否显示 .git 等默认隐藏的系统目录",
+                    "Toggle visibility of default-hidden entries such as .git",
+                  ),
+                  onclick: move |_| show_hidden.set(!show_hidden()),
+                  if show_hidden() {
+                    if is_en { "Hide .git" } else { "隐藏 .git" }
+                  } else if is_en {
+                    "Show hidden ({hidden_count})"
+                  } else {
+                    "显示隐藏 ({hidden_count})"
+                  }
+                }
+              }
+              Button {
+                variant: ButtonVariant::Ghost,
+                size: ButtonSize::Xs,
+                loading: loading_dir(),
+                onclick: move |_| {
+                  let path = current_dir.read().clone();
+                  load_dir(sid_refresh.clone(), path);
+                },
+                "{locale.t(CopyKey::CommonRefresh)}"
+              }
             }
           }
         }
@@ -483,7 +474,7 @@ pub fn WorkspaceFilesPanel(
                           } else if let Some(handler) = &on_select_file {
                             handler.call(m_path.clone());
                           } else {
-                            open_file(sid.clone(), m_path.clone(), None);
+                            selected_file_path.set(Some(m_path.clone()));
                           }
                         },
                         span { class: "truncate dsh-mono text-foreground",
@@ -496,13 +487,33 @@ pub fn WorkspaceFilesPanel(
                 }
               }
             }
-          } else if entries.read().is_empty() && !loading_dir() {
-            div { class: "px-3 py-8 text-center text-xs text-muted-foreground",
-              if is_en { "This directory is empty" } else { "此目录为空" }
+          } else if visible_entries.is_empty() && !loading_dir() {
+            div { class: "px-3 py-8 text-center text-xs text-muted-foreground space-y-2",
+              div {
+                if hidden_count > 0 {
+                  if is_en {
+                    "No visible files ({hidden_count} hidden)"
+                  } else {
+                    "当前无可见文件（已隐藏 {hidden_count} 项）"
+                  }
+                } else if is_en {
+                  "This directory is empty"
+                } else {
+                  "此目录为空"
+                }
+              }
+              if hidden_count > 0 {
+                Button {
+                  variant: ButtonVariant::Outline,
+                  size: ButtonSize::Xs,
+                  onclick: move |_| show_hidden.set(true),
+                  if is_en { "Show hidden files" } else { "显示隐藏文件" }
+                }
+              }
             }
           } else {
             div { class: "space-y-0.5",
-              for entry in entries.read().iter() {
+              for entry in visible_entries.iter() {
                 {
                   let rel = join_rel_path(&dir_now, &entry.name);
                   let is_dir = entry.entry_type == "directory";
@@ -524,7 +535,7 @@ pub fn WorkspaceFilesPanel(
                         } else if let Some(handler) = &on_select_file {
                           handler.call(rel.clone());
                         } else {
-                          open_file(sid.clone(), rel.clone(), None);
+                          selected_file_path.set(Some(rel.clone()));
                         }
                       },
                       span { class: "truncate dsh-mono text-foreground",
@@ -554,216 +565,33 @@ pub fn WorkspaceFilesPanel(
         }
       }
 
-      // Right / Bottom: File Content Viewer (hidden when parent multi-tab workbench owns previews)
+      // Right / Bottom: Shared Rich File Preview Pane (hidden when parent multi-tab workbench owns previews)
       if !external_preview {
-      div { class: "{preview_col_cls}",
-        if let Some(preview) = file_preview.read().clone() {
-          {
-            let sid_more = session_id.clone();
-            let sid_cite = session_id.clone();
-            let sid_dl = session_id.clone();
-            let path_more = selected_file_path.read().clone().unwrap_or_default();
-            let path_copy = path_more.clone();
-            let path_cite = path_more.clone();
-            let path_dl = path_more.clone();
-            let fallback_text_dl = preview.text.clone();
-            let syntax_lang = SyntaxLang::from_path(&path_more);
-            let next_offset = preview.offset.saturating_add(preview.lines);
-            rsx! {
-              CardHeader { class: "flex-row flex-wrap items-center justify-between gap-2 border-b border-border p-3 shrink-0",
-                div { class: "min-w-0",
-                  CardTitle { class: "truncate text-xs dsh-mono",
-                    "{selected_file_path.read().as_deref().unwrap_or(&preview.absolute_path)}"
-                  }
-                  div { class: "truncate text-[11px] text-muted-foreground dsh-mono",
-                    "{preview.absolute_path}"
-                  }
+        div { class: "{preview_col_cls}",
+          if let Some(rel_path) = selected_file_path.read().clone() {
+            FilePreviewPane {
+              key: "{session_id}:{rel_path}",
+              session_id: session_id.clone(),
+              path: rel_path,
+              show_mention_and_download: true,
+              on_navigate_file: move |next_path: String| {
+                let parent = parent_rel_path(&next_path);
+                if parent != *current_dir.peek() {
+                  load_dir(sid_nav.clone(), parent);
                 }
-                div { class: "flex flex-wrap items-center gap-1.5 shrink-0",
-                  if let Some(bytes) = preview.bytes {
-                    Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
-                      "{format_bytes(bytes)}"
-                    }
-                  }
-                  Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
-                    if is_en { "{preview.lines} lines" } else { "{preview.lines} 行" }
-                  }
-                  if !path_copy.is_empty() {
-                    Button {
-                      variant: ButtonVariant::Ghost,
-                      size: ButtonSize::Xs,
-                      onclick: move |_| {
-                        let p = path_copy.clone();
-                        spawn(async move {
-                          let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
-                          match clipboard::copy_text(p.clone()).await {
-                            Ok(()) => {
-                              if let Some(state) = state {
-                                let msg = if loc == Locale::EnUs {
-                                  format!("Copied path: {p}")
-                                } else {
-                                  format!("已复制路径：{p}")
-                                };
-                                state.notify(BannerKind::Success, msg);
-                              }
-                            }
-                            Err(err) => {
-                              if let Some(state) = state {
-                                let msg = if loc == Locale::EnUs {
-                                  format!("Failed to copy path: {err}")
-                                } else {
-                                  format!("复制路径失败：{err}")
-                                };
-                                state.notify(BannerKind::Error, msg);
-                              }
-                            }
-                          }
-                        });
-                      },
-                      if is_en { "Copy Path" } else { "复制路径" }
-                    }
-                    Button {
-                      variant: ButtonVariant::Outline,
-                      size: ButtonSize::Xs,
-                      onclick: move |_| {
-                        let mention = format_file_at_mention(&path_cite);
-                        if mention.is_empty() {
-                          return;
-                        }
-                        if let Some(state) = state {
-                          let existing = state.peek_draft_for_session(Some(&sid_cite));
-                          let next = if existing.is_empty() {
-                            format!("{mention} ")
-                          } else if existing.ends_with(char::is_whitespace) {
-                            format!("{existing}{mention} ")
-                          } else {
-                            format!("{existing} {mention} ")
-                          };
-                          state.set_draft_for_session(Some(&sid_cite), next);
-                          let mut nav = state.nav;
-                          nav.set(NavSection::Chat);
-                          let loc = *state.locale.peek();
-                          let msg = if loc == Locale::EnUs {
-                            format!("Inserted mention {mention} into active session")
-                          } else {
-                            format!("已插入引用 {mention} 至当前会话")
-                          };
-                          state.notify(BannerKind::Info, msg);
-                        }
-                      },
-                      if is_en { "Insert @Mention" } else { "插入 @引用" }
-                    }
-                    Button {
-                      variant: ButtonVariant::Outline,
-                      size: ButtonSize::Xs,
-                      onclick: move |_| {
-                        let sid = sid_dl.clone();
-                        let rel = path_dl.clone();
-                        let fallback_text = fallback_text_dl.clone();
-                        spawn(async move {
-                          let filename = rel
-                            .rsplit('/')
-                            .next()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("workspace-file.txt")
-                            .to_string();
-                          let bytes = if let Some(client) = state.and_then(|s| s.client.peek().clone()) {
-                            match client
-                              .read_workspace_file_bytes(
-                                sid,
-                                rel.clone(),
-                                WorkspaceByteReadOptions {
-                                  range: Some(WorkspaceByteRange {
-                                    offset: Some(0),
-                                    length: Some(20 * 1024 * 1024),
-                                  }),
-                                  base_file: None,
-                                },
-                              )
-                              .await
-                            {
-                              Ok(raw) => raw.data,
-                              Err(_) => fallback_text.into_bytes(),
-                            }
-                          } else {
-                            fallback_text.into_bytes()
-                          };
-                          let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
-                          match download::save_exported_bytes(
-                            &filename,
-                            "application/octet-stream",
-                            &bytes,
-                          ) {
-                            Ok(saved) => {
-                              if let Some(state) = state {
-                                let msg = if loc == Locale::EnUs {
-                                  format!("Downloaded file: {saved}")
-                                } else {
-                                  format!("已下载文件：{saved}")
-                                };
-                                state.notify_with_reveal(BannerKind::Success, msg, saved);
-                              }
-                            }
-                            Err(err) => {
-                              if let Some(state) = state {
-                                state.notify(BannerKind::Error, err);
-                              }
-                            }
-                          }
-                        });
-                      },
-                      if is_en { "Download" } else { "下载" }
-                    }
-                  }
-                }
-              }
-              div { class: "flex-1 overflow-auto bg-muted/20 p-3",
-                HighlightedCodeView {
-                  lang: syntax_lang,
-                  code: preview.text.clone(),
-                  show_line_numbers: true,
-                }
-                if !preview.eof {
-                  div { class: "pt-3",
-                    Separator {}
-                    div { class: "pt-3 flex justify-center",
-                      Button {
-                        variant: ButtonVariant::Outline,
-                        size: ButtonSize::Xs,
-                        loading: loading_file(),
-                        onclick: move |_| {
-                          open_file(sid_more.clone(), path_more.clone(), Some(next_offset));
-                        },
-                        if is_en {
-                          "Load more lines (from line {next_offset})"
-                        } else {
-                          "加载更多行（从第 {next_offset} 行继续）"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
+                selected_file_path.set(Some(next_path));
+              },
             }
-          }
-        } else if let Some(err) = file_error.read().clone() {
-          CardContent { class: "p-4",
-            Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft,
-              AlertDescription { class: "text-xs break-all", "{err}" }
-            }
-          }
-        } else {
-          div { class: "flex h-full items-center justify-center p-6 text-center text-xs text-muted-foreground",
-            if loading_file() {
-              if is_en { "Loading file contents..." } else { "正在读取文件内容..." }
-            } else if is_en {
-              "Select a file on the left to preview its contents."
-            } else {
-              "点击左侧任意文件即可预览内容。"
+          } else {
+            div { class: "flex h-full items-center justify-center p-6 text-center text-xs text-muted-foreground",
+              if is_en {
+                "Select a file on the left to preview its contents."
+              } else {
+                "点击左侧任意文件即可预览内容。"
+              }
             }
           }
         }
-      }
       }
     }
   }
@@ -782,5 +610,40 @@ mod tests {
       "@\"docs/my spec.md\""
     );
     assert_eq!(format_file_at_mention("  "), "");
+  }
+
+  #[test]
+  fn hides_dot_git_and_os_metadata_by_default_until_toggled() {
+    let entries = vec![
+      WorkspaceDirectoryEntry {
+        name: ".git".to_string(),
+        entry_type: "directory".to_string(),
+        size: None,
+      },
+      WorkspaceDirectoryEntry {
+        name: ".gitignore".to_string(),
+        entry_type: "file".to_string(),
+        size: Some(42),
+      },
+      WorkspaceDirectoryEntry {
+        name: ".DS_Store".to_string(),
+        entry_type: "file".to_string(),
+        size: Some(12),
+      },
+      WorkspaceDirectoryEntry {
+        name: "README".to_string(),
+        entry_type: "file".to_string(),
+        size: Some(13),
+      },
+    ];
+
+    let (visible, hidden) = filter_directory_entries(&entries, false);
+    assert_eq!(hidden, 2);
+    let names: Vec<&str> = visible.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec![".gitignore", "README"]);
+
+    let (all_visible, hidden_after) = filter_directory_entries(&entries, true);
+    assert_eq!(hidden_after, 0);
+    assert_eq!(all_visible.len(), 4);
   }
 }

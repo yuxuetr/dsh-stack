@@ -1,0 +1,1173 @@
+//! Shared pure-Rust rich workspace file preview pane reused across the standalone
+//! Workspace Files page and the dockable right-side Chat Workbench.
+//!
+//! Supports Markdown (Preview / Split / Source), interactive JSON tree, RFC 4180
+//! CSV/TSV tables, bounded raster images (up to 5 MiB, excluding SVG) with lightbox,
+//! bounded read-only PDF preview (up to 10 MiB), syntax-highlighted source with
+//! line pagination, and live `watch_workspace_file` remote change notifications.
+
+use dioxus::prelude::*;
+use dioxus_shadcn::{
+  Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
+  Button, ButtonSize, ButtonVariant, Dialog, DialogClose, DialogContent, DialogOverlay,
+  DialogTitle, Separator, Spinner, SpinnerSize,
+};
+use dsh_client_rs::{
+  WorkspaceByteRange, WorkspaceByteReadOptions, WorkspaceFileChange, WorkspaceFileRange,
+  WorkspaceFileText, WorkspaceFileWatchFrame,
+};
+
+use crate::clipboard;
+use crate::download;
+use crate::i18n::{CopyKey, Locale};
+use crate::markdown::{HighlightedCodeView, MarkdownView};
+use crate::state::{AppState, BannerKind, NavSection};
+use crate::syntax::{
+  MAX_PDF_PREVIEW_BYTES, SyntaxLang, delimited_table_kind, encode_pdf_data_uri_for, is_json_path,
+  is_markdown_path, is_pdf_path, parse_delimited_table,
+};
+use crate::views::files::format_file_at_mention;
+
+/// Hard binary preview ceiling (5 MiB) to protect desktop WebView and browser WASM memory.
+pub const MAX_IMAGE_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
+
+const FILE_PAGE_LINES: u64 = 250;
+
+/// Supported safe raster image MIME types (SVG intentionally excluded to avoid embedded script risks).
+pub fn image_mime_for_path(path: &str) -> Option<&'static str> {
+  let lower = path.trim().to_ascii_lowercase();
+  if lower.ends_with(".png") {
+    Some("image/png")
+  } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    Some("image/jpeg")
+  } else if lower.ends_with(".webp") {
+    Some("image/webp")
+  } else if lower.ends_with(".gif") {
+    Some("image/gif")
+  } else {
+    None
+  }
+}
+
+/// Encode image bytes into a bounded RFC 2397 data URI without invoking JS `eval`.
+pub fn encode_image_data_uri(mime: &str, bytes: &[u8]) -> Result<String, String> {
+  encode_image_data_uri_for(mime, bytes, Locale::ZhCn)
+}
+
+/// Encode image bytes into a bounded RFC 2397 data URI with localized validation errors.
+pub fn encode_image_data_uri_for(
+  mime: &str,
+  bytes: &[u8],
+  locale: Locale,
+) -> Result<String, String> {
+  if !matches!(
+    mime,
+    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+  ) {
+    return Err(format!(
+      "{}{mime}",
+      locale.pick("不支持的图片预览 MIME 类型：", "Unsupported image preview MIME type: ")
+    ));
+  }
+  if bytes.is_empty() {
+    return Err(locale.pick("图片文件为空", "Image file is empty").to_string());
+  }
+  if bytes.len() > MAX_IMAGE_PREVIEW_BYTES {
+    let msg = if locale == Locale::EnUs {
+      format!(
+        "Image size ({} bytes) exceeds the 5 MiB safe preview limit",
+        bytes.len()
+      )
+    } else {
+      format!(
+        "图片大小（{} 字节）超过 5 MiB 安全预览上限",
+        bytes.len()
+      )
+    };
+    return Err(msg);
+  }
+  let encoded = base64_encode(bytes);
+  Ok(format!("data:{mime};base64,{encoded}"))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+  const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+  for chunk in input.chunks(3) {
+    let b0 = chunk[0];
+    let b1 = chunk.get(1).copied().unwrap_or(0);
+    let b2 = chunk.get(2).copied().unwrap_or(0);
+    out.push(TABLE[(b0 >> 2) as usize] as char);
+    out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+    if chunk.len() > 1 {
+      out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+    } else {
+      out.push('=');
+    }
+    if chunk.len() > 2 {
+      out.push(TABLE[(b2 & 0x3f) as usize] as char);
+    } else {
+      out.push('=');
+    }
+  }
+  out
+}
+
+fn format_bytes(bytes: u64) -> String {
+  if bytes < 1024 {
+    format!("{bytes} B")
+  } else if bytes < 1024 * 1024 {
+    format!("{:.1} KB", bytes as f64 / 1024.0)
+  } else {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+  }
+}
+
+fn file_basename(path: &str) -> String {
+  let trimmed = path.trim_end_matches('/');
+  match trimmed.rsplit_once('/') {
+    Some((_, name)) if !name.is_empty() => name.to_string(),
+    _ if !trimmed.is_empty() => trimmed.to_string(),
+    _ => "workspace-file.txt".to_string(),
+  }
+}
+
+/// Loaded content payload rendered by [`FilePreviewPane`].
+#[derive(Debug, Clone)]
+pub enum FilePreviewPayload {
+  Text(WorkspaceFileText),
+  Image {
+    data_uri: String,
+    mime: &'static str,
+    bytes: usize,
+    version: String,
+  },
+  Pdf {
+    data_uri: String,
+    bytes: usize,
+    version: String,
+    raw_bytes: Vec<u8>,
+  },
+}
+
+impl PartialEq for FilePreviewPayload {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Text(a), Self::Text(b)) => {
+        a.absolute_path == b.absolute_path
+          && a.version == b.version
+          && a.offset == b.offset
+          && a.lines == b.lines
+          && a.eof == b.eof
+          && a.text == b.text
+      }
+      (
+        Self::Image {
+          data_uri: a_uri,
+          mime: a_mime,
+          bytes: a_bytes,
+          version: a_ver,
+        },
+        Self::Image {
+          data_uri: b_uri,
+          mime: b_mime,
+          bytes: b_bytes,
+          version: b_ver,
+        },
+      ) => a_uri == b_uri && a_mime == b_mime && a_bytes == b_bytes && a_ver == b_ver,
+      (
+        Self::Pdf {
+          data_uri: a_uri,
+          bytes: a_bytes,
+          version: a_ver,
+          ..
+        },
+        Self::Pdf {
+          data_uri: b_uri,
+          bytes: b_bytes,
+          version: b_ver,
+          ..
+        },
+      ) => a_uri == b_uri && a_bytes == b_bytes && a_ver == b_ver,
+      _ => false,
+    }
+  }
+}
+
+/// Active view mode for text files that support structured/rendered preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextPreviewMode {
+  Structured,
+  Split,
+  Source,
+}
+
+/// Unified rich file preview component for both standalone Files and right-side Workbench.
+#[component]
+pub fn FilePreviewPane(
+  session_id: String,
+  path: String,
+  #[props(default = true)] show_mention_and_download: bool,
+  #[props(default)] on_navigate_file: Option<EventHandler<String>>,
+  #[props(default)] initial_payload: Option<FilePreviewPayload>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let is_en = locale == Locale::EnUs;
+
+  let has_seed = initial_payload.is_some();
+  let mut payload = use_signal(move || initial_payload);
+  let mut loading = use_signal(move || !has_seed);
+  let mut loading_more = use_signal(|| false);
+  let mut error_msg = use_signal(|| None::<String>);
+  let mut remote_notice = use_signal(|| None::<String>);
+  let mut reload_tick = use_signal(|| 0u64);
+  let mut watch_seq = use_signal(|| 0u64);
+  let mut text_mode = use_signal(|| TextPreviewMode::Structured);
+  let mut lightbox_open = use_signal(|| false);
+
+  let sid_load = session_id.clone();
+  let path_load = path.clone();
+  use_effect(use_reactive(
+    (&sid_load, &path_load, &reload_tick),
+    move |(sid, p, tick)| {
+      if has_seed && tick() == 0 {
+        loading.set(false);
+        return;
+      }
+      loading.set(true);
+      error_msg.set(None);
+      remote_notice.set(None);
+      text_mode.set(TextPreviewMode::Structured);
+      spawn(async move {
+        let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
+          loading.set(false);
+          return;
+        };
+        let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+        if let Some(mime) = image_mime_for_path(&p) {
+          let opts = WorkspaceByteReadOptions {
+            range: Some(WorkspaceByteRange {
+              offset: Some(0),
+              length: Some((MAX_IMAGE_PREVIEW_BYTES + 1) as u64),
+            }),
+            base_file: None,
+          };
+          match client.read_workspace_file_bytes(sid, p, opts).await {
+            Ok(bin) => {
+              if !bin.eof || bin.data.len() > MAX_IMAGE_PREVIEW_BYTES {
+                payload.set(None);
+                error_msg.set(Some(
+                  loc
+                    .pick(
+                      "图片超过 5 MiB 安全预览上限，无法直接内联展示。",
+                      "Image exceeds the 5 MiB safe preview limit and cannot be displayed inline.",
+                    )
+                    .to_string(),
+                ));
+              } else {
+                match encode_image_data_uri_for(mime, &bin.data, loc) {
+                  Ok(data_uri) => {
+                    payload.set(Some(FilePreviewPayload::Image {
+                      data_uri,
+                      mime,
+                      bytes: bin.data.len(),
+                      version: bin.version,
+                    }));
+                  }
+                  Err(err) => {
+                    payload.set(None);
+                    error_msg.set(Some(err));
+                  }
+                }
+              }
+            }
+            Err(err) => {
+              payload.set(None);
+              error_msg.set(Some(format!(
+                "{}{err}",
+                loc.pick("读取远端图片失败：", "Failed to read remote image: ")
+              )));
+            }
+          }
+        } else if is_pdf_path(&p) {
+          let opts = WorkspaceByteReadOptions {
+            range: Some(WorkspaceByteRange {
+              offset: Some(0),
+              length: Some((MAX_PDF_PREVIEW_BYTES + 1) as u64),
+            }),
+            base_file: None,
+          };
+          match client.read_workspace_file_bytes(sid, p, opts).await {
+            Ok(bin) => {
+              if !bin.eof || bin.data.len() > MAX_PDF_PREVIEW_BYTES {
+                payload.set(None);
+                error_msg.set(Some(
+                  loc
+                    .pick(
+                      "PDF 超过 10 MiB 安全预览上限，无法直接内联展示。",
+                      "PDF exceeds the 10 MiB safe preview limit and cannot be displayed inline.",
+                    )
+                    .to_string(),
+                ));
+              } else {
+                match encode_pdf_data_uri_for(&bin.data, loc == Locale::EnUs) {
+                  Ok(data_uri) => {
+                    payload.set(Some(FilePreviewPayload::Pdf {
+                      data_uri,
+                      bytes: bin.data.len(),
+                      version: bin.version,
+                      raw_bytes: bin.data,
+                    }));
+                  }
+                  Err(err) => {
+                    payload.set(None);
+                    error_msg.set(Some(err));
+                  }
+                }
+              }
+            }
+            Err(err) => {
+              payload.set(None);
+              error_msg.set(Some(format!(
+                "{}{err}",
+                loc.pick("读取远端 PDF 失败：", "Failed to read remote PDF: ")
+              )));
+            }
+          }
+        } else {
+          let range = WorkspaceFileRange {
+            offset: None,
+            limit: Some(FILE_PAGE_LINES),
+          };
+          match client.read_workspace_file(sid, p, range).await {
+            Ok(page) => payload.set(Some(FilePreviewPayload::Text(page))),
+            Err(err) => {
+              payload.set(None);
+              error_msg.set(Some(format!(
+                "{}{err}",
+                loc.pick("无法以文本方式读取该文件：", "Failed to read file as text: ")
+              )));
+            }
+          }
+        }
+        loading.set(false);
+      });
+    },
+  ));
+
+  // Subscribe to `workspaceFiles/changes` (`watch_workspace_file`) for live refresh hints.
+  let sid_watch = session_id.clone();
+  let path_watch = path.clone();
+  use_effect(use_reactive((&sid_watch, &path_watch), move |(sid, p)| {
+    let my_wseq = watch_seq.peek().wrapping_add(1);
+    watch_seq.set(my_wseq);
+    spawn(async move {
+      let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
+        return;
+      };
+      let Ok(mut stream) = client.watch_workspace_file(sid, p).await else {
+        return;
+      };
+      while let Some(item) = stream.next_item().await {
+        if *watch_seq.peek() != my_wseq {
+          return;
+        }
+        match item {
+          Ok(WorkspaceFileWatchFrame::Ready) => {}
+          Ok(WorkspaceFileWatchFrame::Change { change }) => {
+            let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+            match change {
+              WorkspaceFileChange::Present { version, .. } => {
+                let current_ver = match payload.peek().as_ref() {
+                  Some(FilePreviewPayload::Text(t)) => Some(t.version.clone()),
+                  Some(FilePreviewPayload::Image { version, .. })
+                  | Some(FilePreviewPayload::Pdf { version, .. }) => Some(version.clone()),
+                  None => None,
+                };
+                if current_ver.as_deref() != Some(version.as_str()) {
+                  remote_notice.set(Some(
+                    loc
+                      .pick(
+                        "远端文件已发生变更，点击刷新查看最新内容。",
+                        "Remote file changed. Click Refresh to load the latest content.",
+                      )
+                      .to_string(),
+                  ));
+                }
+              }
+              WorkspaceFileChange::Absent { .. } => {
+                remote_notice.set(Some(
+                  loc
+                    .pick("远端文件已被删除或移动。", "Remote file was deleted or moved.")
+                    .to_string(),
+                ));
+              }
+            }
+          }
+          Err(_) => break,
+        }
+      }
+    });
+  }));
+
+  let current_payload = payload.read().clone();
+  let abs_path = match current_payload.as_ref() {
+    Some(FilePreviewPayload::Text(t)) if !t.absolute_path.is_empty() => Some(t.absolute_path.clone()),
+    _ => None,
+  };
+  let size_bytes = match current_payload.as_ref() {
+    Some(FilePreviewPayload::Text(t)) => t.bytes,
+    Some(FilePreviewPayload::Image { bytes, .. })
+    | Some(FilePreviewPayload::Pdf { bytes, .. }) => Some(*bytes as u64),
+    None => None,
+  };
+  let line_count = match current_payload.as_ref() {
+    Some(FilePreviewPayload::Text(t)) => Some(t.lines),
+    _ => None,
+  };
+  let fallback_text_dl = match current_payload.as_ref() {
+    Some(FilePreviewPayload::Text(t)) => Some(t.text.clone()),
+    _ => None,
+  };
+
+  let path_copy = path.clone();
+  let path_cite = path.clone();
+  let sid_cite = session_id.clone();
+  let path_dl = path.clone();
+  let sid_dl = session_id.clone();
+  let sid_more = session_id.clone();
+  let path_more = path.clone();
+
+  rsx! {
+    div { class: "flex h-full min-h-0 flex-col overflow-hidden",
+      div { class: "flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-2 text-xs shrink-0",
+        div { class: "min-w-0 flex-1",
+          div { class: "truncate font-semibold text-foreground dsh-mono", "{path}" }
+          if let Some(abs) = abs_path {
+            div { class: "truncate text-[11px] text-muted-foreground dsh-mono", "{abs}" }
+          }
+        }
+        div { class: "flex flex-wrap shrink-0 items-center gap-1.5",
+          if let Some(bytes) = size_bytes {
+            Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+              "{format_bytes(bytes)}"
+            }
+          }
+          if let Some(lines) = line_count {
+            Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+              if is_en { "{lines} lines" } else { "{lines} 行" }
+            }
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| {
+              let p = path_copy.clone();
+              spawn(async move {
+                let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+                match clipboard::copy_text(p.clone()).await {
+                  Ok(()) => {
+                    if let Some(state) = state {
+                      let msg = if loc == Locale::EnUs {
+                        format!("Copied path: {p}")
+                      } else {
+                        format!("已复制路径：{p}")
+                      };
+                      state.notify(BannerKind::Success, msg);
+                    }
+                  }
+                  Err(err) => {
+                    if let Some(state) = state {
+                      let msg = if loc == Locale::EnUs {
+                        format!("Failed to copy path: {err}")
+                      } else {
+                        format!("复制路径失败：{err}")
+                      };
+                      state.notify(BannerKind::Error, msg);
+                    }
+                  }
+                }
+              });
+            },
+            {locale.pick("复制路径", "Copy Path")}
+          }
+          if show_mention_and_download {
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              onclick: move |_| {
+                let mention = format_file_at_mention(&path_cite);
+                if mention.is_empty() {
+                  return;
+                }
+                if let Some(state) = state {
+                  let existing = state.peek_draft_for_session(Some(&sid_cite));
+                  let next = if existing.is_empty() {
+                    format!("{mention} ")
+                  } else if existing.ends_with(char::is_whitespace) {
+                    format!("{existing}{mention} ")
+                  } else {
+                    format!("{existing} {mention} ")
+                  };
+                  state.set_draft_for_session(Some(&sid_cite), next);
+                  let mut nav = state.nav;
+                  nav.set(NavSection::Chat);
+                  let loc = *state.locale.peek();
+                  let msg = if loc == Locale::EnUs {
+                    format!("Inserted mention {mention} into active session")
+                  } else {
+                    format!("已插入引用 {mention} 至当前会话")
+                  };
+                  state.notify(BannerKind::Info, msg);
+                }
+              },
+              {locale.pick("插入 @引用", "Insert @Mention")}
+            }
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              onclick: move |_| {
+                let sid = sid_dl.clone();
+                let rel = path_dl.clone();
+                let fallback = fallback_text_dl.clone();
+                spawn(async move {
+                  let filename = file_basename(&rel);
+                  let bytes = if let Some(client) = state.and_then(|s| s.client.peek().clone()) {
+                    match client
+                      .read_workspace_file_bytes(
+                        sid,
+                        rel.clone(),
+                        WorkspaceByteReadOptions {
+                          range: Some(WorkspaceByteRange {
+                            offset: Some(0),
+                            length: Some(20 * 1024 * 1024),
+                          }),
+                          base_file: None,
+                        },
+                      )
+                      .await
+                    {
+                      Ok(raw) => raw.data,
+                      Err(_) => fallback.unwrap_or_default().into_bytes(),
+                    }
+                  } else {
+                    fallback.unwrap_or_default().into_bytes()
+                  };
+                  let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+                  match download::save_exported_bytes(
+                    &filename,
+                    "application/octet-stream",
+                    &bytes,
+                  ) {
+                    Ok(saved) => {
+                      if let Some(state) = state {
+                        let msg = if loc == Locale::EnUs {
+                          format!("Downloaded file: {saved}")
+                        } else {
+                          format!("已下载文件：{saved}")
+                        };
+                        state.notify_with_reveal(BannerKind::Success, msg, saved);
+                      }
+                    }
+                    Err(err) => {
+                      if let Some(state) = state {
+                        state.notify(BannerKind::Error, err);
+                      }
+                    }
+                  }
+                });
+              },
+              {locale.pick("下载", "Download")}
+            }
+          }
+          Button {
+            variant: ButtonVariant::Outline,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            loading: loading(),
+            onclick: move |_| {
+              let next = reload_tick.peek().wrapping_add(1);
+              reload_tick.set(next);
+            },
+            "{locale.t(CopyKey::CommonRefresh)}"
+          }
+        }
+      }
+
+      if let Some(notice) = remote_notice.read().clone() {
+        div { class: "flex items-center justify-between gap-2 border-b border-border bg-primary/10 px-3 py-1.5 text-xs shrink-0",
+          span { class: "text-foreground", "🔔 {notice}" }
+          Button {
+            variant: ButtonVariant::Primary,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| {
+              let next = reload_tick.peek().wrapping_add(1);
+              reload_tick.set(next);
+            },
+            {locale.pick("立即刷新", "Refresh Now")}
+          }
+        }
+      }
+
+      div { class: "min-h-0 flex-1 overflow-auto bg-muted/15 p-3",
+        if loading() {
+          div { class: "flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground",
+            Spinner { size: SpinnerSize::Sm }
+            span { {locale.pick("正在读取远端文件...", "Loading remote file...")} }
+          }
+        } else if let Some(err) = error_msg.read().clone() {
+          Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-3",
+            AlertDescription { class: "text-xs break-all", "{err}" }
+          }
+        } else if let Some(data) = current_payload {
+          match data {
+            FilePreviewPayload::Image {
+              data_uri,
+              mime,
+              bytes,
+              ..
+            } => rsx! {
+              div { class: "flex flex-col items-center gap-3",
+                div { class: "flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground",
+                  Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs, "{mime}" }
+                  span { "{bytes} {locale.pick(\"字节\", \"bytes\")}" }
+                  Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Xs,
+                    class: "whitespace-nowrap shrink-0",
+                    onclick: move |_| lightbox_open.set(true),
+                    {locale.pick("🔍 放大预览", "🔍 Zoom In")}
+                  }
+                }
+                button {
+                  r#type: "button",
+                  class: "cursor-zoom-in rounded-md focus:outline-none focus:ring-2 focus:ring-primary/50",
+                  title: locale.pick("点击放大查看原图", "Click to view full-size image"),
+                  onclick: move |_| lightbox_open.set(true),
+                  img {
+                    src: "{data_uri}",
+                    alt: "{path}",
+                    class: "max-h-[68vh] max-w-full rounded-md border border-border object-contain bg-background",
+                  }
+                }
+                Dialog {
+                  open: Some(lightbox_open()),
+                  on_open_change: move |next: bool| lightbox_open.set(next),
+                  DialogOverlay {}
+                  DialogContent { class: "max-w-[92vw] max-h-[92vh] flex flex-col gap-3 overflow-hidden",
+                    DialogClose { "✕" }
+                    DialogTitle { class: "dsh-mono text-xs truncate pr-8",
+                      "{path} ({mime}, {bytes} {locale.pick(\"字节\", \"bytes\")})"
+                    }
+                    div { class: "flex min-h-40 flex-1 items-center justify-center overflow-auto rounded-md bg-muted/30 p-2",
+                      img {
+                        src: "{data_uri}",
+                        alt: "{path}",
+                        class: "max-h-[78vh] max-w-full object-contain",
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            FilePreviewPayload::Pdf {
+              data_uri,
+              bytes,
+              raw_bytes,
+              ..
+            } => {
+              let download_name = file_basename(&path);
+              rsx! {
+                div { class: "flex h-full min-h-[60vh] flex-col gap-2",
+                  div { class: "flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground",
+                    div { class: "flex items-center gap-2",
+                      Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                        {locale.pick("PDF · 只读预览", "PDF · Read-only")}
+                      }
+                      span { "{bytes} {locale.pick(\"字节\", \"bytes\")}" }
+                    }
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      onclick: move |_| {
+                        let data = raw_bytes.clone();
+                        let name = download_name.clone();
+                        spawn(async move {
+                          let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+                          match download::save_exported_bytes(&name, "application/pdf", &data) {
+                            Ok(saved) => {
+                              if let Some(state) = state {
+                                state.notify_with_reveal(
+                                  BannerKind::Success,
+                                  format!("{}{saved}", loc.pick("已保存 PDF：", "Saved PDF: ")),
+                                  saved,
+                                );
+                              }
+                            }
+                            Err(err) => {
+                              if let Some(state) = state {
+                                state.notify(BannerKind::Error, err);
+                              }
+                            }
+                          }
+                        });
+                      },
+                      {locale.pick("下载 PDF", "Download PDF")}
+                    }
+                  }
+                  iframe {
+                    src: "{data_uri}",
+                    title: "{path}",
+                    class: "min-h-[64vh] w-full flex-1 rounded-md border border-border bg-background",
+                  }
+                }
+              }
+            }
+            FilePreviewPayload::Text(file) => {
+              let next_offset = file.offset.saturating_add(file.lines);
+              let syntax_lang = SyntaxLang::from_path(&path);
+              let csv_meta = delimited_table_kind(&path);
+              let is_markdown = is_markdown_path(&path);
+              let parsed_json = if is_json_path(&path) {
+                serde_json::from_str::<serde_json::Value>(&file.text).ok()
+              } else {
+                None
+              };
+              let has_structured_view = csv_meta.is_some() || parsed_json.is_some() || is_markdown;
+              let structured_label = if let Some((_, lbl)) = csv_meta {
+                format!("{lbl} {}", locale.pick("表格", "Table"))
+              } else if parsed_json.is_some() {
+                locale.pick("JSON 树", "JSON Tree").to_string()
+              } else {
+                locale.pick("Markdown 预览", "Markdown Preview").to_string()
+              };
+              let active_mode = if !has_structured_view {
+                TextPreviewMode::Source
+              } else if !is_markdown && text_mode() == TextPreviewMode::Split {
+                TextPreviewMode::Structured
+              } else {
+                text_mode()
+              };
+              let lang_badge = if is_markdown && syntax_lang == SyntaxLang::Plain {
+                "markdown"
+              } else {
+                syntax_lang.label()
+              };
+              let _ = &on_navigate_file;
+
+              rsx! {
+                div { class: "space-y-2.5",
+                  div { class: "flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground",
+                    div { class: "flex items-center gap-2",
+                      Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                        "{lang_badge}"
+                      }
+                      span {
+                        if is_en {
+                          "Loaded {file.lines} lines"
+                        } else {
+                          "已加载 {file.lines} 行"
+                        }
+                      }
+                    }
+                    div { class: "flex flex-wrap items-center gap-1.5",
+                      if has_structured_view {
+                        Button {
+                          variant: if active_mode == TextPreviewMode::Structured { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          onclick: move |_| text_mode.set(TextPreviewMode::Structured),
+                          "{structured_label}"
+                        }
+                        if is_markdown {
+                          Button {
+                            variant: if active_mode == TextPreviewMode::Split { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                            size: ButtonSize::Xs,
+                            class: "whitespace-nowrap shrink-0",
+                            onclick: move |_| text_mode.set(TextPreviewMode::Split),
+                            {locale.pick("分屏", "Split")}
+                          }
+                        }
+                        Button {
+                          variant: if active_mode == TextPreviewMode::Source { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          onclick: move |_| text_mode.set(TextPreviewMode::Source),
+                          {locale.pick("高亮源码", "Source")}
+                        }
+                      }
+                      if !file.eof {
+                        Button {
+                          variant: ButtonVariant::Outline,
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          loading: loading_more(),
+                          onclick: move |_| {
+                            let sid = sid_more.clone();
+                            let p = path_more.clone();
+                            loading_more.set(true);
+                            spawn(async move {
+                              if let Some(client) = state.and_then(|s| s.client.peek().clone())
+                                && let Ok(page) = client
+                                  .read_workspace_file(
+                                    sid,
+                                    p,
+                                    WorkspaceFileRange {
+                                      offset: Some(next_offset),
+                                      limit: Some(FILE_PAGE_LINES),
+                                    },
+                                  )
+                                  .await
+                                && let Some(FilePreviewPayload::Text(prev)) = payload.write().as_mut()
+                              {
+                                if !prev.text.is_empty() && !prev.text.ends_with('\n') && !page.text.is_empty() {
+                                  prev.text.push('\n');
+                                }
+                                prev.text.push_str(&page.text);
+                                prev.lines = prev.lines.saturating_add(page.lines);
+                                prev.eof = page.eof;
+                                prev.version = page.version;
+                              }
+                              loading_more.set(false);
+                            });
+                          },
+                          {locale.pick("加载更多", "Load More")}
+                        }
+                      }
+                    }
+                  }
+
+                  match active_mode {
+                    TextPreviewMode::Structured => {
+                      if let Some((delim, lbl)) = csv_meta {
+                        rsx! {
+                          CsvTablePreview {
+                            content: file.text.clone(),
+                            delimiter: delim,
+                            kind_label: lbl.to_string(),
+                          }
+                        }
+                      } else if let Some(val) = parsed_json {
+                        rsx! { JsonTreePreview { value: val } }
+                      } else {
+                        rsx! {
+                          div { class: "rounded-md border border-border bg-background p-4",
+                            MarkdownView { content: file.text.clone() }
+                          }
+                        }
+                      }
+                    }
+                    TextPreviewMode::Split => rsx! {
+                      div { class: "grid grid-cols-1 gap-3 xl:grid-cols-2",
+                        div { class: "min-w-0 overflow-x-auto rounded-md border border-border bg-background p-3",
+                          HighlightedCodeView {
+                            lang: syntax_lang,
+                            code: file.text.clone(),
+                            show_line_numbers: true,
+                          }
+                        }
+                        div { class: "min-w-0 rounded-md border border-border bg-background p-4",
+                          MarkdownView { content: file.text.clone() }
+                        }
+                      }
+                    },
+                    TextPreviewMode::Source => rsx! {
+                      div { class: "overflow-x-auto rounded-md border border-border bg-background p-3",
+                        HighlightedCodeView {
+                          lang: syntax_lang,
+                          code: file.text.clone(),
+                          show_line_numbers: true,
+                        }
+                      }
+                    },
+                  }
+
+                  if !file.eof {
+                    div { class: "pt-1",
+                      Separator {}
+                      div { class: "pt-2.5 flex justify-center",
+                        Button {
+                          variant: ButtonVariant::Outline,
+                          size: ButtonSize::Xs,
+                          loading: loading_more(),
+                          onclick: move |_| {
+                            let sid = session_id.clone();
+                            let p = path.clone();
+                            loading_more.set(true);
+                            spawn(async move {
+                              if let Some(client) = state.and_then(|s| s.client.peek().clone())
+                                && let Ok(page) = client
+                                  .read_workspace_file(
+                                    sid,
+                                    p,
+                                    WorkspaceFileRange {
+                                      offset: Some(next_offset),
+                                      limit: Some(FILE_PAGE_LINES),
+                                    },
+                                  )
+                                  .await
+                                && let Some(FilePreviewPayload::Text(prev)) = payload.write().as_mut()
+                              {
+                                if !prev.text.is_empty() && !prev.text.ends_with('\n') && !page.text.is_empty() {
+                                  prev.text.push('\n');
+                                }
+                                prev.text.push_str(&page.text);
+                                prev.lines = prev.lines.saturating_add(page.lines);
+                                prev.eof = page.eof;
+                                prev.version = page.version;
+                              }
+                              loading_more.set(false);
+                            });
+                          },
+                          if is_en {
+                            "Load more lines (from line {next_offset})"
+                          } else {
+                            "加载更多行（从第 {next_offset} 行继续）"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Structured CSV / TSV table preview with bounded row count.
+#[component]
+pub fn CsvTablePreview(content: String, delimiter: char, kind_label: String) -> Element {
+  let locale = try_use_context::<AppState>()
+    .map(|s| (s.locale)())
+    .unwrap_or(Locale::ZhCn);
+  let parsed = parse_delimited_table(&content, delimiter, 300);
+  if parsed.headers.is_empty() && parsed.rows.is_empty() {
+    return rsx! {
+      div { class: "rounded-md border border-border bg-muted/20 p-4 text-xs text-muted-foreground",
+        if locale == Locale::EnUs {
+          "This {kind_label} file is empty or has no valid rows."
+        } else {
+          "该 {kind_label} 文件为空或不包含有效行。"
+        }
+      }
+    };
+  }
+  rsx! {
+    div { class: "space-y-2",
+      div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
+        span {
+          if locale == Locale::EnUs {
+            "{kind_label} · {parsed.headers.len()} cols · {parsed.total_rows} rows"
+          } else {
+            "{kind_label} · {parsed.headers.len()} 列 · 共 {parsed.total_rows} 行数据"
+          }
+        }
+        if parsed.truncated {
+          span { class: "text-amber-600 dark:text-amber-400",
+            if locale == Locale::EnUs {
+              "Truncated, showing first {parsed.rows.len()} rows"
+            } else {
+              "已截断，仅渲染前 {parsed.rows.len()} 行"
+            }
+          }
+        }
+      }
+      div { class: "overflow-x-auto rounded-md border border-border bg-background",
+        table { class: "w-full border-collapse text-xs",
+          thead { class: "sticky top-0 bg-muted/70 text-foreground",
+            tr {
+              th { class: "w-10 border-b border-r border-border px-2 py-1.5 text-right font-mono text-[10px] text-muted-foreground",
+                "#"
+              }
+              for (ci, header) in parsed.headers.iter().enumerate() {
+                th {
+                  key: "{ci}",
+                  class: "border-b border-border px-2.5 py-1.5 text-left font-semibold whitespace-nowrap",
+                  "{header}"
+                }
+              }
+            }
+          }
+          tbody {
+            for (ri, row) in parsed.rows.iter().enumerate() {
+              tr { key: "{ri}", class: "border-t border-border/60 even:bg-muted/20 hover:bg-accent/40",
+                td { class: "border-r border-border/60 px-2 py-1 text-right font-mono text-[10px] text-muted-foreground",
+                  "{ri + 1}"
+                }
+                for (ci, cell) in row.iter().enumerate() {
+                  td { key: "{ci}", class: "px-2.5 py-1 align-top whitespace-pre-wrap break-words max-w-[260px]",
+                    "{cell}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Interactive collapsible JSON tree viewer (defaults to expanding the top 2 levels).
+#[component]
+pub fn JsonTreePreview(value: serde_json::Value) -> Element {
+  let locale = try_use_context::<AppState>()
+    .map(|s| (s.locale)())
+    .unwrap_or(Locale::ZhCn);
+  let mut copied = use_signal(|| false);
+  let pretty = serde_json::to_string_pretty(&value).unwrap_or_default();
+  rsx! {
+    div { class: "space-y-2",
+      div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
+        span {
+          {locale.pick(
+            "可折叠 JSON 结构视图（点击对象或数组节点展开/收起）",
+            "Collapsible JSON tree (click object or array nodes to expand/collapse)",
+          )}
+        }
+        Button {
+          variant: ButtonVariant::Ghost,
+          size: ButtonSize::Xs,
+          class: "whitespace-nowrap shrink-0",
+          onclick: move |_| {
+            let text = pretty.clone();
+            spawn(async move {
+              if clipboard::copy_text(text).await.is_ok() {
+                copied.set(true);
+              }
+            });
+          },
+          {if copied() {
+            locale.pick("✓ 已复制格式化 JSON", "✓ Copied formatted JSON")
+          } else {
+            locale.pick("复制格式化 JSON", "Copy Formatted JSON")
+          }}
+        }
+      }
+      div { class: "overflow-x-auto rounded-md border border-border bg-background p-3 dsh-mono text-xs leading-relaxed",
+        JsonTreeNode { key_name: None, value, depth: 0 }
+      }
+    }
+  }
+}
+
+#[component]
+fn JsonTreeNode(key_name: Option<String>, value: serde_json::Value, depth: usize) -> Element {
+  let mut expanded = use_signal(move || depth < 2);
+  let indent_cls = if depth > 0 { "pl-4 border-l border-border/60" } else { "" };
+
+  match value {
+    serde_json::Value::Object(map) => {
+      let count = map.len();
+      let is_open = expanded();
+      rsx! {
+        div { class: "{indent_cls}",
+          button {
+            r#type: "button",
+            class: "inline-flex items-center gap-1 rounded px-1 py-0.5 text-left hover:bg-accent/60",
+            onclick: move |_| expanded.set(!is_open),
+            span { class: "w-3 text-[10px] text-muted-foreground",
+              if is_open { "▾" } else { "▸" }
+            }
+            if let Some(k) = key_name.as_deref() {
+              span { class: "text-blue-600 dark:text-blue-400", "\"{k}\"" }
+              span { class: "text-muted-foreground", ":" }
+            }
+            span { class: "text-muted-foreground",
+              if is_open { "{{" } else { "{{ {count} keys }}" }
+            }
+          }
+          if is_open {
+            div { class: "space-y-0.5",
+              for (k, v) in map.into_iter() {
+                JsonTreeNode { key: "{k}", key_name: Some(k), value: v, depth: depth + 1 }
+              }
+            }
+            div { class: "pl-4 text-muted-foreground", "}}" }
+          }
+        }
+      }
+    }
+    serde_json::Value::Array(items) => {
+      let count = items.len();
+      let is_open = expanded();
+      rsx! {
+        div { class: "{indent_cls}",
+          button {
+            r#type: "button",
+            class: "inline-flex items-center gap-1 rounded px-1 py-0.5 text-left hover:bg-accent/60",
+            onclick: move |_| expanded.set(!is_open),
+            span { class: "w-3 text-[10px] text-muted-foreground",
+              if is_open { "▾" } else { "▸" }
+            }
+            if let Some(k) = key_name.as_deref() {
+              span { class: "text-blue-600 dark:text-blue-400", "\"{k}\"" }
+              span { class: "text-muted-foreground", ":" }
+            }
+            span { class: "text-muted-foreground",
+              if is_open { "[" } else { "[ {count} items ]" }
+            }
+          }
+          if is_open {
+            div { class: "space-y-0.5",
+              for (idx, item) in items.into_iter().enumerate() {
+                JsonTreeNode { key: "{idx}", key_name: None, value: item, depth: depth + 1 }
+              }
+            }
+            div { class: "pl-4 text-muted-foreground", "]" }
+          }
+        }
+      }
+    }
+    primitive => {
+      let (val_cls, rendered) = match primitive {
+        serde_json::Value::String(s) => (
+          "text-emerald-600 dark:text-emerald-400",
+          serde_json::to_string(&s).unwrap_or(s),
+        ),
+        serde_json::Value::Number(n) => ("text-amber-600 dark:text-amber-300", n.to_string()),
+        serde_json::Value::Bool(b) => ("text-purple-600 dark:text-purple-400 font-medium", b.to_string()),
+        serde_json::Value::Null => ("text-purple-600 dark:text-purple-400 italic", "null".to_string()),
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => ("", String::new()),
+      };
+      rsx! {
+        div { class: "flex items-start gap-1 py-0.5 {indent_cls}",
+          span { class: "w-3 shrink-0" }
+          if let Some(k) = key_name.as_deref() {
+            span { class: "shrink-0 text-blue-600 dark:text-blue-400", "\"{k}\"" }
+            span { class: "shrink-0 text-muted-foreground", ":" }
+          }
+          span { class: "break-all {val_cls}", "{rendered}" }
+        }
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn detects_markdown_including_extensionless_docs() {
+    assert!(is_markdown_path("README"));
+    assert!(is_markdown_path("repo/README"));
+    assert!(is_markdown_path("docs/CHANGELOG"));
+    assert!(is_markdown_path("LICENSE"));
+    assert!(is_markdown_path("docs/guide.md"));
+    assert!(is_markdown_path("docs/spec.markdown"));
+    assert!(is_markdown_path("pages/intro.mdx"));
+    assert!(!is_markdown_path("src/main.rs"));
+    assert!(!is_markdown_path("README.txt"));
+  }
+}

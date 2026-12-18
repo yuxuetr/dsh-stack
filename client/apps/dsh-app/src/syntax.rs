@@ -709,6 +709,38 @@ pub fn delimited_table_kind(path: &str) -> Option<(char, &'static str)> {
   }
 }
 
+/// Detect whether `path` is a Markdown document (including extensionless `README`, `CHANGELOG`, `LICENSE`, etc.).
+pub fn is_markdown_path(path: &str) -> bool {
+  let trimmed = path.trim();
+  if trimmed.is_empty() {
+    return false;
+  }
+  let file_name = trimmed
+    .rsplit(['/', '\\'])
+    .next()
+    .unwrap_or(trimmed)
+    .to_ascii_lowercase();
+  if file_name.ends_with(".md")
+    || file_name.ends_with(".markdown")
+    || file_name.ends_with(".mdx")
+    || file_name.ends_with(".mkd")
+  {
+    return true;
+  }
+  matches!(
+    file_name.as_str(),
+    "readme"
+      | "changelog"
+      | "changes"
+      | "contributing"
+      | "security"
+      | "license"
+      | "notice"
+      | "authors"
+      | "code_of_conduct"
+  )
+}
+
 /// Detect whether `path` is a JSON file suitable for collapsible tree preview.
 pub fn is_json_path(path: &str) -> bool {
   let lower = path.trim().to_ascii_lowercase();
@@ -799,17 +831,37 @@ pub fn parse_delimited_table(input: &str, delimiter: char, max_rows: usize) -> D
 
 /// Validate PDF header magic and size limit, returning an RFC 2397 data URI for read-only preview.
 pub fn encode_pdf_data_uri(bytes: &[u8]) -> Result<String, String> {
+  encode_pdf_data_uri_for(bytes, false)
+}
+
+/// Localized variant of [`encode_pdf_data_uri`].
+pub fn encode_pdf_data_uri_for(bytes: &[u8], is_en: bool) -> Result<String, String> {
   if bytes.is_empty() {
-    return Err("PDF 文件为空".to_string());
+    return Err(if is_en {
+      "PDF file is empty".to_string()
+    } else {
+      "PDF 文件为空".to_string()
+    });
   }
   if bytes.len() > MAX_PDF_PREVIEW_BYTES {
-    return Err(format!(
-      "PDF 大小（{} 字节）超过 10 MiB 安全预览上限",
-      bytes.len()
-    ));
+    return Err(if is_en {
+      format!(
+        "PDF size ({} bytes) exceeds the 10 MiB safe preview limit",
+        bytes.len()
+      )
+    } else {
+      format!(
+        "PDF 大小（{} 字节）超过 10 MiB 安全预览上限",
+        bytes.len()
+      )
+    });
   }
   if !bytes.starts_with(b"%PDF-") {
-    return Err("文件内容不是有效的 PDF 文档（缺少 %PDF- 文件头）".to_string());
+    return Err(if is_en {
+      "File content is not a valid PDF document (missing %PDF- header)".to_string()
+    } else {
+      "文件内容不是有效的 PDF 文档（缺少 %PDF- 文件头）".to_string()
+    });
   }
   Ok(format!(
     "data:application/pdf;base64,{}",

@@ -1,6 +1,7 @@
 pub mod chat;
 pub mod command_palette;
 pub mod extensions;
+pub mod file_preview;
 pub mod files;
 pub mod hosts;
 pub mod modals;
