@@ -15,6 +15,7 @@ use crate::state::{AppState, NavSection};
 use crate::transcript::session_display_title;
 use crate::views::file_preview::FilePreviewPane;
 use crate::views::git::GitExplorerPanel;
+use crate::views::pr::PrReviewPanel;
 
 /// Top-level tab active inside the Workspace Code Center (`NavSection::Files`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,18 +266,8 @@ pub fn FilesView() -> Element {
               }
             },
             CodeHubTab::Pr => rsx! {
-              div { class: "flex h-full items-center justify-center rounded-md border border-dashed border-border bg-card p-8 text-center",
-                div { class: "max-w-md space-y-2",
-                  div { class: "text-sm font-semibold text-foreground",
-                    {locale.pick("PR / MR 审查中心即将接入 Forge", "PR / MR Review Center (Forge)")}
-                  }
-                  div { class: "text-xs text-muted-foreground",
-                    {locale.pick(
-                      "在服务端启用 DSH_ENABLE_FORGE=1 并登录 gh / glab CLI 后，即可在此查看与审阅 GitHub / 私有 GitLab 合并请求。",
-                      "Enable DSH_ENABLE_FORGE=1 on the server and sign in with gh / glab CLI to review GitHub and self-managed GitLab pull/merge requests here.",
-                    )}
-                  }
-                }
+              PrReviewPanel {
+                session_id: sid,
               }
             },
           }

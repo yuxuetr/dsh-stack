@@ -1230,6 +1230,22 @@ flowchart LR
           repo_path: "/workspaces/demo".to_string(),
           initial_seed: Some(sample_git_seed()),
         }
+        crate::views::pr::PrReviewPanel {
+          session_id: "sess-1".to_string(),
+          initial_seed: Some(sample_pr_seed(crate::views::pr::PrDetailTab::Overview, true)),
+        }
+        crate::views::pr::PrReviewPanel {
+          session_id: "sess-1".to_string(),
+          initial_seed: Some(sample_pr_seed(crate::views::pr::PrDetailTab::Changes, false)),
+        }
+        crate::views::pr::PrReviewPanel {
+          session_id: "sess-1".to_string(),
+          initial_seed: Some(sample_pr_seed(crate::views::pr::PrDetailTab::Checks, false)),
+        }
+        crate::views::pr::PrReviewPanel {
+          session_id: "sess-1".to_string(),
+          initial_seed: Some(sample_pr_seed(crate::views::pr::PrDetailTab::Commits, false)),
+        }
         crate::views::notifications::NotificationsTab {
           initial_data: Some(dsh_client_rs::NotificationsStateResponse {
             config: dsh_client_rs::NotificationConfigView {
@@ -1622,5 +1638,310 @@ flowchart LR
     assert!(en.contains("Unified"), "missing en unified diff mode");
     assert!(en.contains("Split"), "missing en split diff mode");
     assert!(en.contains("Cite to Chat"), "missing en cite commit action");
+  }
+
+  fn sample_pr_seed(
+    tab: crate::views::pr::PrDetailTab,
+    show_host_manager: bool,
+  ) -> crate::views::pr::PrReviewSeed {
+    use std::collections::BTreeMap;
+
+    let repo = dsh_client_rs::ForgeRepository {
+      forge: "gitlab".to_string(),
+      host: "gitlab.internal.example".to_string(),
+      owner: "platform/core".to_string(),
+      name: "gateway".to_string(),
+    };
+    let cr_ref = dsh_client_rs::ChangeRequestRef {
+      repository: repo.clone(),
+      number: 42,
+    };
+    let url = "https://gitlab.internal.example/platform/core/gateway/-/merge_requests/42".to_string();
+
+    let summary = dsh_client_rs::ChangeRequestSummary {
+      cr_ref: cr_ref.clone(),
+      state: "open".to_string(),
+      url: url.clone(),
+      title: "feat: support enterprise HTTPS GitLab".to_string(),
+      draft: false,
+      author: Some(dsh_client_rs::ForgeCommentAuthor {
+        login: "alice".to_string(),
+        avatar_url: None,
+        bot: false,
+      }),
+      head_sha: "deadbeef01234567".to_string(),
+      checks_rollup: "success".to_string(),
+      review_decision: "review-required".to_string(),
+      viewer_review: None,
+      viewer_request: Some(dsh_client_rs::ChangeRequestViewerRequest { team: None }),
+      updated_at: "2026-12-18T05:30:00Z".to_string(),
+      created_at: "2026-12-17T08:00:00Z".to_string(),
+    };
+
+    let snapshot = dsh_client_rs::ChangeRequestSnapshot {
+      cr_ref: cr_ref.clone(),
+      url: url.clone(),
+      title: summary.title.clone(),
+      state: "open".to_string(),
+      draft: false,
+      state_changes: Some(vec!["draft".to_string(), "close".to_string()]),
+      author: Some("alice".to_string()),
+      head_branch: "feat/private-gitlab".to_string(),
+      head_sha: "deadbeef01234567".to_string(),
+      base_branch: "main".to_string(),
+      base_sha: Some("1111222233334444".to_string()),
+      additions: 24,
+      deletions: 3,
+      mergeability: "mergeable".to_string(),
+      merge_ready: true,
+      merge_methods: vec!["squash".to_string(), "merge".to_string()],
+      auto_merge: Some(dsh_client_rs::ChangeRequestAutoMerge {
+        enabled: false,
+        method: None,
+        enabled_by: None,
+        can_enable: true,
+        can_disable: false,
+      }),
+      branch_updates: vec!["rebase".to_string()],
+      review_decision: "review-required".to_string(),
+      reviewers: vec![dsh_client_rs::ChangeRequestReviewer {
+        kind: "user".to_string(),
+        login: "bob".to_string(),
+        avatar_url: None,
+        requested: true,
+        code_owner: false,
+        verdict: None,
+        reviewed_sha: None,
+      }],
+      reviewers_truncated: false,
+      can_request_reviews: true,
+      checks: vec![dsh_client_rs::ChangeRequestCheck {
+        name: "rust-ci / test".to_string(),
+        state: "success".to_string(),
+        url: Some("https://gitlab.internal.example/platform/core/gateway/-/jobs/99".to_string()),
+        workflow: Some("CI Pipeline".to_string()),
+        started_at: Some("2026-12-18T05:00:00Z".to_string()),
+        completed_at: Some("2026-12-18T05:05:00Z".to_string()),
+        rerun: None,
+      }],
+      checks_rollup: "success".to_string(),
+      checks_truncated: false,
+      can_rerun_checks: true,
+      unresolved_threads: 1,
+      threads_truncated: false,
+      closing_issues: vec![],
+      closing_issues_truncated: false,
+      updated_at: "2026-12-18T05:30:00Z".to_string(),
+      closed_at: None,
+    };
+
+    let mut lists = BTreeMap::new();
+    lists.insert(
+      "review-requested".to_string(),
+      dsh_client_rs::ForgeReviewList {
+        items: Some(vec![summary]),
+        total: 1,
+        fetched_at: Some(1_734_500_000_000),
+        failure: None,
+      },
+    );
+
+    let mut readiness = BTreeMap::new();
+    readiness.insert(
+      "gitlab:gitlab.internal.example".to_string(),
+      dsh_client_rs::ForgeReadiness {
+        state: "ready".to_string(),
+        message: None,
+        sign_in: None,
+      },
+    );
+
+    crate::views::pr::PrReviewSeed {
+      providers: vec![
+        dsh_client_rs::ForgeProviderHosts {
+          forge: "github".to_string(),
+          hosts: vec!["github.com".to_string()],
+        },
+        dsh_client_rs::ForgeProviderHosts {
+          forge: "gitlab".to_string(),
+          hosts: vec!["gitlab.com".to_string(), "gitlab.internal.example".to_string()],
+        },
+      ],
+      readiness,
+      review_frame: dsh_client_rs::ForgeReviewFrame {
+        hosts: vec![dsh_client_rs::ForgeReviewHost {
+          forge: "gitlab".to_string(),
+          host: "gitlab.internal.example".to_string(),
+          viewer: Some("bob".to_string()),
+          sign_in: None,
+          lists,
+        }],
+        reading: false,
+      },
+      selected_url: Some(url.clone()),
+      change_request: Some(dsh_client_rs::ForgeReviewChangeRequest {
+        url,
+        cr_ref,
+        forge: Some(dsh_client_rs::ForgeDescription {
+          forge: "gitlab".to_string(),
+          label: "GitLab".to_string(),
+          change_request_noun: "merge-request".to_string(),
+        }),
+        update: None,
+        snapshot: Some(snapshot),
+        review_revision: 1,
+      }),
+      description: Some(dsh_client_rs::ChangeRequestDescription {
+        body: "## Enterprise GitLab\n\nAdds custom CA bundle support.".to_string(),
+        labels: vec![dsh_client_rs::ChangeRequestLabel {
+          name: "forge".to_string(),
+          color: Some("2563eb".to_string()),
+        }],
+        labels_truncated: false,
+        images: BTreeMap::new(),
+        images_expire_at: None,
+        created_at: "2026-12-17T08:00:00Z".to_string(),
+      }),
+      activity: Some(dsh_client_rs::ChangeRequestActivity {
+        items: vec![dsh_client_rs::ChangeRequestActivityItem {
+          kind: "comment".to_string(),
+          at: "2026-12-18T05:10:00Z".to_string(),
+          actor: Some(dsh_client_rs::ForgeCommentAuthor {
+            login: "bob".to_string(),
+            avatar_url: None,
+            bot: false,
+          }),
+          body: Some("Verified with internal CA root.".to_string()),
+          ..Default::default()
+        }],
+        truncated: false,
+        viewer_can_comment: true,
+      }),
+      diff: Some(dsh_client_rs::ForgeChangeRequestDiff {
+        head_sha: "deadbeef01234567".to_string(),
+        files: vec![dsh_client_rs::ForgeDiffFile {
+          path: "server/entrypoint.sh".to_string(),
+          previous_path: None,
+          status: "modified".to_string(),
+          binary: false,
+          oversized: false,
+          untracked: false,
+          submodule: false,
+          additions: 1,
+          deletions: 0,
+          hunks: vec![dsh_client_rs::ForgeDiffHunk {
+            old_start: 10,
+            old_lines: 1,
+            new_start: 10,
+            new_lines: 2,
+            lines: vec![
+              " export GLAB_CONFIG_DIR".to_string(),
+              "+export SSL_CERT_FILE=\"${COMBINED_CA_BUNDLE}\"".to_string(),
+            ],
+          }],
+          layer: "implementation".to_string(),
+          digest: "d1".to_string(),
+        }],
+        local_ahead: None,
+        file_urls: BTreeMap::new(),
+      }),
+      commits: Some(dsh_client_rs::ForgeCommitList {
+        head_sha: "deadbeef01234567".to_string(),
+        commits: vec![dsh_client_rs::ForgeCommit {
+          sha: "deadbeef01234567".to_string(),
+          parent: Some("1111222233334444".to_string()),
+          title: "feat: combine enterprise CA roots".to_string(),
+          author: Some("alice".to_string()),
+          authored_at: "2026-12-18T04:50:00Z".to_string(),
+        }],
+        truncated: false,
+      }),
+      threads: Some(dsh_client_rs::ForgeReviewData {
+        head_sha: "deadbeef01234567".to_string(),
+        viewer: Some("bob".to_string()),
+        threads: vec![dsh_client_rs::ForgeReviewThread {
+          id: "thr-1".to_string(),
+          path: "server/entrypoint.sh".to_string(),
+          side: "R".to_string(),
+          subject: "line".to_string(),
+          current: Some(dsh_client_rs::ForgeAnchor {
+            commit: "deadbeef01234567".to_string(),
+            start_line: 11,
+            end_line: 11,
+          }),
+          original: None,
+          diff_hunk: None,
+          resolved: false,
+          viewer_can_reply: true,
+          viewer_can_resolve: true,
+          comments: vec![dsh_client_rs::ForgeReviewComment {
+            id: "tc-1".to_string(),
+            author: Some(dsh_client_rs::ForgeCommentAuthor {
+              login: "bob".to_string(),
+              avatar_url: None,
+              bot: false,
+            }),
+            body: "Nice CA bundle handling.".to_string(),
+            created_at: "2026-12-18T05:15:00Z".to_string(),
+            pending: false,
+            url: None,
+            viewer_can_edit: false,
+            viewer_can_delete: false,
+          }],
+        }],
+        truncated: false,
+        pending_review: None,
+        viewer_can_review: true,
+        review_events: vec![
+          "comment".to_string(),
+          "approve".to_string(),
+          "request-changes".to_string(),
+        ],
+      }),
+      show_host_manager,
+      active_detail_tab: tab,
+    }
+  }
+
+  #[test]
+  fn ssr_renders_pr_review_panel_with_self_managed_gitlab_diff_and_threads() {
+    use crate::i18n::Locale;
+    use crate::views::pr::{PrDetailTab, PrReviewPanel};
+
+    fn render_pr(loc: Locale, tab: PrDetailTab, show_hosts: bool) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(target, detail_tab, hosts_open): (Locale, PrDetailTab, bool)| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            PrReviewPanel {
+              session_id: "sess-1".to_string(),
+              initial_seed: Some(sample_pr_seed(detail_tab, hosts_open)),
+            }
+          }
+        },
+        (loc, tab, show_hosts),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh_overview = render_pr(Locale::ZhCn, PrDetailTab::Overview, true);
+    assert!(zh_overview.contains("gitlab.internal.example"), "missing self-managed gitlab host");
+    assert!(zh_overview.contains("多平台宿主机与企业自托管 HTTPS 配置"), "missing zh host manager heading");
+    assert!(zh_overview.contains("引用 PR/MR 到会话"), "missing zh cite PR action");
+    assert!(zh_overview.contains("Verified with internal CA root."), "missing activity comment");
+
+    let zh_changes = render_pr(Locale::ZhCn, PrDetailTab::Changes, false);
+    assert!(zh_changes.contains("双栏对比"), "missing reused split diff mode");
+    assert!(zh_changes.contains("行级评审讨论"), "missing zh review threads heading");
+    assert!(zh_changes.contains("标记已解决"), "missing zh resolve thread button");
+    assert!(zh_changes.contains("提交整体评审结论"), "missing zh submit review card");
+
+    let en_changes = render_pr(Locale::EnUs, PrDetailTab::Changes, false);
+    assert!(en_changes.contains("Review Threads"), "missing en review threads heading");
+    assert!(en_changes.contains("Submit Review"), "missing en submit review button");
+    assert!(en_changes.contains("Cite PR/MR to Chat"), "missing en cite PR action");
   }
 }

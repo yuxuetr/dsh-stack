@@ -8,6 +8,7 @@ pub mod git_graph;
 pub mod hosts;
 pub mod modals;
 pub mod notifications;
+pub mod pr;
 pub mod runtime;
 pub mod schedule;
 pub mod settings;
