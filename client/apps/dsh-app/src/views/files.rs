@@ -22,7 +22,7 @@ use crate::state::{AppState, BannerKind, NavSection};
 use crate::transcript::session_display_title;
 use crate::views::file_preview::FilePreviewPane;
 use crate::views::git::GitExplorerPanel;
-use crate::views::pr::PrReviewPanel;
+use crate::views::pr::{LocalPrPanel, PrReviewPanel};
 
 /// Top-level tab active inside the Workspace Code Center (`NavSection::Files`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,12 +212,7 @@ pub fn FilesView() -> Element {
   let mut manual_path = use_signal(String::new);
   let mut show_manual_input = use_signal(|| false);
 
-  // Keep local mode on Files or Git (PR/MR requires a connected remote Forge session).
-  let effective_tab = if is_local_scope && active_tab() == CodeHubTab::Pr {
-    CodeHubTab::Files
-  } else {
-    active_tab()
-  };
+  let effective_tab = active_tab();
 
   let effective_remote_repo_path = {
     let sub = browsed_subdir();
@@ -308,14 +303,12 @@ pub fn FilesView() -> Element {
                 onclick: move |_| active_tab.set(CodeHubTab::Git),
                 "Git"
               }
-              if !is_local_scope {
-                Button {
-                  variant: if effective_tab == CodeHubTab::Pr { ButtonVariant::Soft } else { ButtonVariant::Ghost },
-                  size: ButtonSize::Xs,
-                  class: "whitespace-nowrap shrink-0",
-                  onclick: move |_| active_tab.set(CodeHubTab::Pr),
-                  "PR / MR"
-                }
+              Button {
+                variant: if effective_tab == CodeHubTab::Pr { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| active_tab.set(CodeHubTab::Pr),
+                "PR / MR"
               }
             }
           }
@@ -349,7 +342,14 @@ pub fn FilesView() -> Element {
                   "查看远端仓库的多分支 SVG 提交拓扑图、工作区未提交变更及 Unified / Split 双栏代码 Diff。"
                 }
               }
-              (_, CodeHubTab::Pr) => {
+              (true, CodeHubTab::Pr) => {
+                if is_en {
+                  "Review GitHub, GHES, GitLab, and self-managed HTTPS GitLab PR / MR directly via local gh / glab CLI."
+                } else {
+                  "直接调用本机 gh / glab CLI 审查当前本地仓库在 GitHub、GHES 或企业私有 GitLab 上的 PR / MR 与 Diff。"
+                }
+              }
+              (false, CodeHubTab::Pr) => {
                 if is_en {
                   "Review GitHub, GitHub Enterprise, and self-managed GitLab pull/merge requests via Forge."
                 } else {
@@ -497,7 +497,7 @@ pub fn FilesView() -> Element {
         if let Some(root_dir) = active_local {
           div { class: "min-h-0 flex-1 overflow-hidden",
             match effective_tab {
-              CodeHubTab::Files | CodeHubTab::Pr => rsx! {
+              CodeHubTab::Files => rsx! {
                 WorkspaceFilesPanel {
                   key: "local-files:{root_dir}",
                   session_id: active_sid.clone().unwrap_or_default(),
@@ -514,6 +514,12 @@ pub fn FilesView() -> Element {
                   session_id: active_sid.clone().unwrap_or_default(),
                   repo_path: effective_local_dir.unwrap_or(root_dir),
                   local_mode: true,
+                }
+              },
+              CodeHubTab::Pr => rsx! {
+                LocalPrPanel {
+                  key: "local-pr:{root_dir}",
+                  repo_path: effective_local_dir.unwrap_or(root_dir),
                 }
               },
             }

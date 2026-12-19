@@ -18,7 +18,14 @@ use dsh_client_rs::{
 use serde_json::{Value, json};
 
 use crate::clipboard;
+use crate::desktop;
 use crate::i18n::Locale;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::local_forge::list_local_change_requests;
+use crate::local_forge::{
+  LocalForgeKind, LocalForgeProbe, LocalPrDetail, LocalPrSummary, format_local_pr_chat_citation,
+  get_local_change_request_detail, get_local_change_request_diff, probe_local_forge,
+};
 use crate::markdown::MarkdownView;
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::views::git::format_file_diff_chat_citation;
@@ -2325,6 +2332,686 @@ pub fn PrReviewPanel(
                 "在左侧选择一个 PR / MR，或在上方粘贴完整 PR / MR 链接查看详情、Diff 与评审线程。",
                 "Select a PR / MR on the left, or paste any PR / MR URL above to inspect details, diffs, and review threads.",
               )}
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Optional deterministic seed state for offline bilingual SSR tests of [`LocalPrPanel`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalPrSeed {
+  pub probe: LocalForgeProbe,
+  pub items: Vec<LocalPrSummary>,
+  pub selected_number: Option<u64>,
+  pub detail: Option<LocalPrDetail>,
+  pub diff_files: Vec<GitDiffFile>,
+  pub active_tab: PrDetailTab,
+}
+
+/// Direct Desktop Local-First PR / MR review panel invoking local `gh` / `glab` CLIs
+/// (inherits your Mac's corporate VPN, proxy, custom CA certs, and existing CLI sessions).
+#[component]
+pub fn LocalPrPanel(
+  repo_path: String,
+  #[props(default)] initial_seed: Option<LocalPrSeed>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let is_en = locale == Locale::EnUs;
+
+  let has_seed = initial_seed.is_some();
+  let seed_probe = initial_seed.as_ref().map(|s| s.probe.clone());
+  let seed_items = initial_seed
+    .as_ref()
+    .map(|s| s.items.clone())
+    .unwrap_or_default();
+  let seed_sel = initial_seed.as_ref().and_then(|s| s.selected_number);
+  let seed_detail = initial_seed.as_ref().and_then(|s| s.detail.clone());
+  let seed_diff = initial_seed
+    .as_ref()
+    .map(|s| s.diff_files.clone())
+    .unwrap_or_default();
+  let seed_tab = initial_seed
+    .as_ref()
+    .map(|s| s.active_tab)
+    .unwrap_or(PrDetailTab::Overview);
+
+  let mut probe = use_signal(move || seed_probe);
+  let mut items = use_signal(move || seed_items);
+  let mut selected_number = use_signal(move || seed_sel);
+  let mut detail = use_signal(move || seed_detail);
+  let mut diff_files = use_signal(move || seed_diff);
+  let mut diff_truncated = use_signal(|| false);
+  let mut active_tab = use_signal(move || seed_tab);
+  let mut state_filter = use_signal(|| "open".to_string());
+  let mut search_query = use_signal(String::new);
+  let mut kind_override = use_signal(|| None::<LocalForgeKind>);
+  let mut reload_tick = use_signal(|| 0u64);
+  let mut loading = use_signal(move || !has_seed);
+  let mut loading_detail = use_signal(|| false);
+  let mut error_msg = use_signal(|| None::<String>);
+
+  let path_for_list = repo_path.clone();
+  use_effect(use_reactive(
+    (&path_for_list, &state_filter, &kind_override, &reload_tick),
+    move |(path, filter_sig, override_sig, tick_sig)| {
+      let filter_val = filter_sig();
+      let ov = override_sig();
+      let tick = tick_sig();
+      if has_seed && tick == 0 && filter_val == "open" && ov.is_none() {
+        loading.set(false);
+        return;
+      }
+      loading.set(true);
+      error_msg.set(None);
+      spawn(async move {
+        let res: Result<(LocalForgeProbe, Vec<LocalPrSummary>, Option<String>), String> = {
+          #[cfg(not(target_arch = "wasm32"))]
+          {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let p_c = path.clone();
+            let f_c = filter_val.clone();
+            let _ = std::thread::Builder::new()
+              .name("dsh-local-forge-list".to_string())
+              .spawn(move || {
+                let outcome = match probe_local_forge(&p_c, ov) {
+                  Ok(pr) => {
+                    if pr.authenticated
+                      && let Some(ref repo) = pr.repo
+                    {
+                      match list_local_change_requests(&p_c, repo, &f_c) {
+                        Ok(list) => Ok((pr, list, None)),
+                        Err(err) => Ok((pr, Vec::new(), Some(err))),
+                      }
+                    } else {
+                      Ok((pr, Vec::new(), None))
+                    }
+                  }
+                  Err(err) => Err(err),
+                };
+                let _ = tx.send(outcome);
+              });
+            rx.await.unwrap_or_else(|_| Err("Local Forge worker cancelled".to_string()))
+          }
+          #[cfg(target_arch = "wasm32")]
+          {
+            probe_local_forge(&path, ov).map(|pr| (pr, Vec::new(), None))
+          }
+        };
+
+        match res {
+          Ok((pr, list, list_err)) => {
+            let keep_sel = selected_number
+              .peek()
+              .filter(|n| list.iter().any(|item| item.number == *n));
+            let next_sel = keep_sel.or_else(|| list.first().map(|i| i.number));
+            probe.set(Some(pr));
+            items.set(list);
+            selected_number.set(next_sel);
+            if next_sel.is_none() {
+              detail.set(None);
+              diff_files.set(Vec::new());
+            }
+            error_msg.set(list_err);
+          }
+          Err(err) => {
+            error_msg.set(Some(err));
+          }
+        }
+        loading.set(false);
+      });
+    },
+  ));
+
+  let path_for_detail = repo_path.clone();
+  use_effect(use_reactive(
+    (&path_for_detail, &selected_number, &reload_tick),
+    move |(path, sel_sig, tick_sig)| {
+      let Some(num) = sel_sig() else {
+        detail.set(None);
+        diff_files.set(Vec::new());
+        return;
+      };
+      let tick = tick_sig();
+      if has_seed && tick == 0 && detail.peek().as_ref().is_some_and(|d| d.summary.number == num) {
+        loading_detail.set(false);
+        return;
+      }
+      let Some(repo) = probe.peek().as_ref().and_then(|p| p.repo.clone()) else {
+        return;
+      };
+      if !probe.peek().as_ref().is_some_and(|p| p.authenticated) {
+        return;
+      }
+      loading_detail.set(true);
+      spawn(async move {
+        let res = {
+          #[cfg(not(target_arch = "wasm32"))]
+          {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let p_c = path.clone();
+            let r_c = repo.clone();
+            let _ = std::thread::Builder::new()
+              .name("dsh-local-forge-detail".to_string())
+              .spawn(move || {
+                let d_res = get_local_change_request_detail(&p_c, &r_c, num);
+                let diff_res = get_local_change_request_diff(&p_c, &r_c, num);
+                let _ = tx.send((d_res, diff_res));
+              });
+            rx.await.unwrap_or_else(|_| {
+              let msg = "Local Forge detail worker cancelled".to_string();
+              (Err(msg.clone()), Err(msg))
+            })
+          }
+          #[cfg(target_arch = "wasm32")]
+          {
+            (
+              get_local_change_request_detail(&path, &repo, num),
+              get_local_change_request_diff(&path, &repo, num),
+            )
+          }
+        };
+
+        if *selected_number.peek() == Some(num) {
+          match res.0 {
+            Ok(d) => detail.set(Some(d)),
+            Err(err) => error_msg.set(Some(err)),
+          }
+          match res.1 {
+            Ok((files, trunc)) => {
+              diff_files.set(files);
+              diff_truncated.set(trunc);
+            }
+            Err(_) => {
+              diff_files.set(Vec::new());
+              diff_truncated.set(false);
+            }
+          }
+          loading_detail.set(false);
+        }
+      });
+    },
+  ));
+
+  let probe_val = probe.read().clone();
+  let repo_opt = probe_val.as_ref().and_then(|p| p.repo.clone());
+  let needle = search_query.read().trim().to_ascii_lowercase();
+  let filtered_items: Vec<LocalPrSummary> = items
+    .read()
+    .iter()
+    .filter(|item| {
+      if needle.is_empty() {
+        return true;
+      }
+      item.title.to_ascii_lowercase().contains(&needle)
+        || item.author.to_ascii_lowercase().contains(&needle)
+        || item.head_branch.to_ascii_lowercase().contains(&needle)
+        || format!("#{}", item.number).contains(&needle)
+    })
+    .cloned()
+    .collect();
+  let cur_sel = selected_number();
+  let cur_detail = detail.read().clone();
+  let cur_diff = diff_files.read().clone();
+  let cur_tab = active_tab();
+
+  let send_text_to_chat = move |snippet: String| {
+    let Some(st) = state else {
+      return;
+    };
+    let active_sid = st.snapshot.peek().active_session_id.clone();
+    let existing = st.peek_draft_for_session(active_sid.as_deref());
+    let combined = if existing.trim().is_empty() {
+      snippet
+    } else {
+      format!("{existing}\n\n{snippet}")
+    };
+    st.set_draft_for_session(active_sid.as_deref(), combined);
+    let mut nav = st.nav;
+    nav.set(NavSection::Chat);
+    let loc = *st.locale.peek();
+    st.notify(
+      BannerKind::Success,
+      loc.pick("已插入到会话输入框", "Inserted into chat composer"),
+    );
+  };
+
+  rsx! {
+    div { class: "flex h-full flex-col gap-3 overflow-hidden",
+      // Top local forge bar
+      div { class: "flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 shrink-0",
+        div { class: "flex flex-wrap items-center gap-2 min-w-0",
+          if let Some(ref repo) = repo_opt {
+            Badge {
+              variant: BadgeVariant::Info,
+              style: BadgeStyle::Soft,
+              size: BadgeSize::Xs,
+              "{repo.kind.label()} ({repo.kind.cli_name()})"
+            }
+            span { class: "truncate dsh-mono text-xs font-medium text-foreground max-w-72",
+              "{repo.host}/{repo.owner_repo}"
+            }
+          } else {
+            span { class: "text-xs text-muted-foreground",
+              {locale.pick("正在检测本机 Git 远端仓库…", "Detecting local Git remote repository…")}
+            }
+          }
+          if let Some(ref p) = probe_val
+            && p.repo.is_some()
+          {
+            Badge {
+              variant: if p.authenticated { BadgeVariant::Success } else { BadgeVariant::Warning },
+              style: BadgeStyle::Soft,
+              size: BadgeSize::Xs,
+              if p.authenticated {
+                {locale.pick("本机 CLI 已认证", "Local CLI Ready")}
+              } else {
+                {locale.pick("未登录 / 需安装 CLI", "CLI Setup Needed")}
+              }
+            }
+          }
+        }
+
+        div { class: "flex flex-wrap items-center gap-1.5",
+          if repo_opt.is_some() {
+            div { class: "w-28",
+              NativeSelect {
+                size: NativeSelectSize::Sm,
+                "aria-label": locale.pick("切换本地 CLI 后端", "Switch local CLI backend"),
+                on_value_change: move |v: String| {
+                  let next = match v.as_str() {
+                    "gh" => Some(LocalForgeKind::GitHub),
+                    "glab" => Some(LocalForgeKind::GitLab),
+                    _ => None,
+                  };
+                  kind_override.set(next);
+                },
+                NativeSelectOption {
+                  value: "auto".to_string(),
+                  selected: kind_override().is_none(),
+                  {locale.pick("自动识别", "Auto CLI")}
+                }
+                NativeSelectOption {
+                  value: "gh".to_string(),
+                  selected: kind_override() == Some(LocalForgeKind::GitHub),
+                  "GitHub (gh)"
+                }
+                NativeSelectOption {
+                  value: "glab".to_string(),
+                  selected: kind_override() == Some(LocalForgeKind::GitLab),
+                  "GitLab (glab)"
+                }
+              }
+            }
+            div { class: "w-28",
+              NativeSelect {
+                size: NativeSelectSize::Sm,
+                "aria-label": locale.pick("筛选 PR / MR 状态", "Filter PR / MR state"),
+                on_value_change: move |v: String| state_filter.set(v),
+                NativeSelectOption { value: "open".to_string(), selected: state_filter() == "open", {locale.pick("开放中", "Open")} }
+                NativeSelectOption { value: "merged".to_string(), selected: state_filter() == "merged", {locale.pick("已合并", "Merged")} }
+                NativeSelectOption { value: "closed".to_string(), selected: state_filter() == "closed", {locale.pick("已关闭", "Closed")} }
+                NativeSelectOption { value: "all".to_string(), selected: state_filter() == "all", {locale.pick("全部", "All")} }
+              }
+            }
+          }
+          Button {
+            variant: ButtonVariant::Outline,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            disabled: loading(),
+            onclick: move |_| {
+              let next = reload_tick.peek().wrapping_add(1);
+              reload_tick.set(next);
+            },
+            {locale.pick("刷新", "Refresh")}
+          }
+        }
+      }
+
+      if let Some(err) = error_msg.read().clone() {
+        Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-2.5 shrink-0",
+          AlertDescription { class: "text-xs break-all", "{err}" }
+        }
+      }
+
+      if loading() && probe_val.is_none() {
+        div { class: "flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground",
+          Spinner { size: SpinnerSize::Sm }
+          span { {locale.pick("正在检查本机 gh / glab CLI 与远端 PR / MR…", "Checking local gh / glab CLI and pull/merge requests…")} }
+        }
+      } else if let Some(ref pr) = probe_val && !pr.is_git_repo {
+        div { class: "flex flex-1 items-center justify-center rounded-lg border border-dashed border-border p-8 text-center text-xs text-muted-foreground",
+          {locale.pick("当前本地目录不是 Git 仓库，无法读取 PR / MR。", "Selected local folder is not a Git repository.")}
+        }
+      } else if let Some(ref pr) = probe_val && pr.repo.is_none() {
+        div { class: "flex flex-1 items-center justify-center rounded-lg border border-dashed border-border p-8 text-center text-xs text-muted-foreground",
+          {locale.pick("未检测到 GitHub / GitLab 远端 origin 地址。", "No GitHub or GitLab Git remote URL was detected in this repository.")}
+        }
+      } else if let Some(ref pr) = probe_val && !pr.authenticated {
+        {
+          let repo = pr.repo.clone();
+          let login_cmd = repo
+            .as_ref()
+            .map(|r| r.kind.login_command(&r.host))
+            .unwrap_or_else(|| "gh auth login".to_string());
+          let cli_name = repo.as_ref().map(|r| r.kind.cli_name()).unwrap_or("gh");
+          let cmd_copy = login_cmd.clone();
+          let term_dir = repo_path.clone();
+          rsx! {
+            div { class: "mx-auto flex max-w-xl flex-1 flex-col items-center justify-center gap-3 rounded-lg border border-border bg-card p-6 text-center",
+              div { class: "text-sm font-semibold text-foreground",
+                if pr.cli_path.is_none() {
+                  if is_en {
+                    "Install local {cli_name} CLI to review PR / MR directly"
+                  } else {
+                    "安装本机 {cli_name} CLI 后即可直接审查本地仓库 PR / MR"
+                  }
+                } else if is_en {
+                  "Sign in with local {cli_name} CLI (inherits your Mac VPN & CA certs)"
+                } else {
+                  "请先在本机登录 {cli_name} CLI（自动继承你电脑的 VPN、代理与企业证书）"
+                }
+              }
+              if !pr.auth_summary.is_empty() {
+                div { class: "dsh-mono text-[11px] text-muted-foreground break-all",
+                  "{pr.auth_summary}"
+                }
+              }
+              div { class: "w-full rounded-md border border-border bg-muted/40 px-3 py-2 dsh-mono text-xs text-foreground select-all",
+                if pr.cli_path.is_none() {
+                  "brew install {cli_name} && {login_cmd}"
+                } else {
+                  "{login_cmd}"
+                }
+              }
+              div { class: "flex flex-wrap items-center justify-center gap-2",
+                Button {
+                  variant: ButtonVariant::Outline,
+                  size: ButtonSize::Xs,
+                  onclick: move |_| {
+                    let text = cmd_copy.clone();
+                    spawn(async move {
+                      let _ = clipboard::copy_text(text).await;
+                    });
+                  },
+                  {locale.pick("复制命令", "Copy Command")}
+                }
+                if let Some(st) = state {
+                  Button {
+                    variant: ButtonVariant::Primary,
+                    size: ButtonSize::Xs,
+                    onclick: move |_| st.open_quick_terminal_at(term_dir.clone()),
+                    {locale.pick("在底部终端登录", "Open Quick Terminal to Sign In")}
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        // Two-pane list + detail layout
+        div { class: "grid min-h-0 flex-1 gap-3 lg:grid-cols-12 overflow-hidden",
+          // Left list
+          div { class: "flex min-h-0 flex-col rounded-lg border border-border bg-card lg:col-span-4 overflow-hidden",
+            div { class: "border-b border-border p-2.5 shrink-0",
+              Input {
+                size: InputSize::Sm,
+                placeholder: locale.pick("搜索标题、作者、分支或 #编号…", "Filter by title, author, branch, or #number…"),
+                value: search_query(),
+                on_value_change: move |v| search_query.set(v),
+              }
+            }
+            div { class: "min-h-0 flex-1 overflow-y-auto p-2 space-y-1.5",
+              if loading() {
+                div { class: "flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground",
+                  Spinner { size: SpinnerSize::Sm }
+                  span { {locale.pick("加载列表中…", "Loading list…")} }
+                }
+              } else if filtered_items.is_empty() {
+                div { class: "rounded-md border border-dashed border-border p-6 text-center text-xs text-muted-foreground",
+                  {locale.pick("当前筛选条件下暂无 PR / MR。", "No pull/merge requests match the current filter.")}
+                }
+              } else {
+                for item in filtered_items.iter() {
+                  {
+                    let num = item.number;
+                    let is_sel = cur_sel == Some(num);
+                    let cls = if is_sel {
+                      "w-full rounded-md border border-primary/50 bg-accent p-2.5 text-left text-xs space-y-1"
+                    } else {
+                      "w-full rounded-md border border-border bg-background p-2.5 text-left text-xs space-y-1 hover:bg-accent/40 transition-colors"
+                    };
+                    let state_variant = match item.state.as_str() {
+                      "open" => BadgeVariant::Success,
+                      "merged" => BadgeVariant::Info,
+                      _ => BadgeVariant::Secondary,
+                    };
+                    rsx! {
+                      button {
+                        key: "lpr-{num}",
+                        r#type: "button",
+                        class: "{cls}",
+                        onclick: move |_| selected_number.set(Some(num)),
+                        div { class: "flex items-center justify-between gap-1.5",
+                          span { class: "dsh-mono text-[11px] font-semibold text-primary", "#{item.number}" }
+                          div { class: "flex items-center gap-1",
+                            if item.is_draft {
+                              Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs, "draft" }
+                            }
+                            Badge { variant: state_variant, style: BadgeStyle::Soft, size: BadgeSize::Xs, "{item.state}" }
+                          }
+                        }
+                        div { class: "line-clamp-2 font-medium text-foreground", "{item.title}" }
+                        div { class: "flex items-center justify-between gap-2 text-[10px] text-muted-foreground",
+                          span { class: "truncate dsh-mono", "{item.head_branch} -> {item.base_branch}" }
+                          span { class: "shrink-0", "@{item.author}" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Right detail pane
+          div { class: "flex min-h-0 flex-col rounded-lg border border-border bg-card lg:col-span-8 overflow-hidden",
+            if loading_detail() && cur_detail.is_none() {
+              div { class: "flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground",
+                Spinner { size: SpinnerSize::Sm }
+                span { {locale.pick("正在加载详情与 Diff…", "Loading detail and diff…")} }
+              }
+            } else if let Some(d) = cur_detail {
+              {
+                let d_cite = d.clone();
+                let repo_cite = repo_opt.clone();
+                let open_url = d.summary.url.clone();
+                let noun = repo_opt.as_ref().map(|r| r.kind.noun()).unwrap_or("PR");
+                rsx! {
+                  div { class: "border-b border-border px-3.5 py-2.5 space-y-2 shrink-0",
+                    div { class: "flex flex-wrap items-start justify-between gap-2",
+                      div { class: "min-w-0 space-y-0.5",
+                        div { class: "flex flex-wrap items-center gap-1.5",
+                          Badge { variant: BadgeVariant::Default, style: BadgeStyle::Soft, size: BadgeSize::Xs, "{noun} #{d.summary.number}" }
+                          span { class: "text-sm font-semibold text-foreground break-words", "{d.summary.title}" }
+                        }
+                        div { class: "flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground dsh-mono",
+                          span { "@{d.summary.author}" }
+                          span { "{d.summary.head_branch} -> {d.summary.base_branch}" }
+                          if d.additions > 0 || d.deletions > 0 {
+                            span { class: "text-emerald-600 dark:text-emerald-400", "+{d.additions}" }
+                            span { class: "text-destructive", "-{d.deletions}" }
+                          }
+                          if d.changed_files > 0 {
+                            span { "{d.changed_files} files" }
+                          }
+                          span { "{format_iso_short(&d.summary.updated_at)}" }
+                        }
+                      }
+                      div { class: "flex shrink-0 items-center gap-1.5",
+                        if desktop::is_safe_external_url(&open_url) {
+                          Button {
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Xs,
+                            class: "whitespace-nowrap shrink-0",
+                            onclick: move |_| {
+                              let _ = desktop::open_external_url(&open_url);
+                            },
+                            {locale.pick("在浏览器打开", "Open in Browser")}
+                          }
+                        }
+                        if state.is_some() {
+                          Button {
+                            variant: ButtonVariant::Secondary,
+                            size: ButtonSize::Xs,
+                            class: "whitespace-nowrap shrink-0",
+                            onclick: move |_| {
+                              if let Some(ref repo) = repo_cite {
+                                send_text_to_chat(format_local_pr_chat_citation(repo, &d_cite, locale));
+                              }
+                            },
+                            {locale.pick("发到会话审阅", "Cite to Chat")}
+                          }
+                        }
+                      }
+                    }
+
+                    div { class: "flex items-center gap-1",
+                      Button {
+                        variant: if cur_tab == PrDetailTab::Overview { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                        size: ButtonSize::Xs,
+                        onclick: move |_| active_tab.set(PrDetailTab::Overview),
+                        {locale.pick("概览与讨论", "Overview")}
+                      }
+                      Button {
+                        variant: if cur_tab == PrDetailTab::Changes { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                        size: ButtonSize::Xs,
+                        onclick: move |_| active_tab.set(PrDetailTab::Changes),
+                        "{locale.pick(\"变更 Diff\", \"Changes\")} ({cur_diff.len()})"
+                      }
+                      Button {
+                        variant: if cur_tab == PrDetailTab::Checks { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+                        size: ButtonSize::Xs,
+                        onclick: move |_| active_tab.set(PrDetailTab::Checks),
+                        "{locale.pick(\"CI 检查\", \"Checks\")} ({d.checks.len()})"
+                      }
+                    }
+                  }
+
+                  div { class: "min-h-0 flex-1 overflow-y-auto p-3.5 space-y-4",
+                    match cur_tab {
+                      PrDetailTab::Overview => rsx! {
+                        div { class: "space-y-4",
+                          if d.body.trim().is_empty() {
+                            div { class: "text-xs italic text-muted-foreground",
+                              {locale.pick("（无描述正文）", "(No description provided)")}
+                            }
+                          } else {
+                            MarkdownView { content: d.body.clone() }
+                          }
+
+                          if !d.comments.is_empty() {
+                            div { class: "space-y-2 border-t border-border pt-3",
+                              div { class: "text-xs font-semibold text-foreground",
+                                "{locale.pick(\"讨论评论\", \"Comments\")} ({d.comments.len()})"
+                              }
+                              for (idx, c) in d.comments.iter().enumerate() {
+                                div {
+                                  key: "lc-{idx}",
+                                  class: "rounded-md border border-border bg-muted/20 p-3 space-y-1.5",
+                                  div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
+                                    span { class: "font-medium text-foreground", "@{c.author}" }
+                                    span { class: "dsh-mono", "{format_iso_short(&c.created_at)}" }
+                                  }
+                                  MarkdownView { content: c.body.clone() }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      PrDetailTab::Changes => rsx! {
+                        div { class: "space-y-3",
+                          if diff_truncated() {
+                            Alert { variant: AlertVariant::Info, style: AlertStyle::Soft, class: "p-2",
+                              AlertDescription { class: "text-xs",
+                                {locale.pick("Diff 体积较大，已按安全上限截断展示。", "Diff exceeded safe preview ceiling and was truncated.")}
+                              }
+                            }
+                          }
+                          if cur_diff.is_empty() {
+                            div { class: "rounded-md border border-dashed border-border p-6 text-center text-xs text-muted-foreground",
+                              {locale.pick("未获取到文本变更 Diff。", "No text diff available for this change request.")}
+                            }
+                          } else {
+                            UnifiedSplitDiffView {
+                              files: cur_diff.clone(),
+                              truncated: diff_truncated(),
+                              on_insert_file_diff: move |file: GitDiffFile| {
+                                send_text_to_chat(format_file_diff_chat_citation(&file, locale));
+                              },
+                            }
+                          }
+                        }
+                      },
+                      PrDetailTab::Checks | PrDetailTab::Commits => rsx! {
+                        if d.checks.is_empty() {
+                          div { class: "rounded-md border border-dashed border-border p-6 text-center text-xs text-muted-foreground",
+                            {locale.pick("暂无 CI 检查或流水线记录。", "No CI checks or pipeline runs reported.")}
+                          }
+                        } else {
+                          div { class: "space-y-1.5",
+                            for (idx, chk) in d.checks.iter().enumerate() {
+                              {
+                                let badge_var = match chk.conclusion.as_str() {
+                                  "success" | "passed" => BadgeVariant::Success,
+                                  "failure" | "failed" | "timed_out" => BadgeVariant::Destructive,
+                                  "in_progress" | "running" | "pending" | "queued" => BadgeVariant::Warning,
+                                  _ => BadgeVariant::Secondary,
+                                };
+                                let url_opt = chk
+                                  .details_url
+                                  .clone()
+                                  .filter(|u| desktop::is_safe_external_url(u));
+                                rsx! {
+                                  div {
+                                    key: "lchk-{idx}",
+                                    class: "flex items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 text-xs",
+                                    div { class: "min-w-0 flex items-center gap-2",
+                                      Badge { variant: badge_var, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                                        if !chk.conclusion.is_empty() { "{chk.conclusion}" } else { "{chk.status}" }
+                                      }
+                                      span { class: "truncate font-medium text-foreground", "{chk.name}" }
+                                    }
+                                    if let Some(u) = url_opt {
+                                      Button {
+                                        variant: ButtonVariant::Ghost,
+                                        size: ButtonSize::Xs,
+                                        onclick: move |_| {
+                                          let _ = desktop::open_external_url(&u);
+                                        },
+                                        {locale.pick("详情", "Details")}
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                    }
+                  }
+                }
+              }
+            } else {
+              div { class: "flex flex-1 items-center justify-center p-8 text-center text-xs text-muted-foreground",
+                {locale.pick("在左侧选择一个 PR / MR 查看描述、Diff 与 CI 检查。", "Select a PR / MR on the left to inspect its overview, diff, and CI checks.")}
+              }
             }
           }
         }

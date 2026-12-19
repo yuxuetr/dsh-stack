@@ -9,6 +9,7 @@ pub mod download;
 pub mod hosts;
 pub mod i18n;
 pub mod ios_scene;
+pub mod local_forge;
 pub mod local_fs;
 pub mod local_pty;
 pub mod markdown;
@@ -2066,9 +2067,115 @@ flowchart LR
     assert!(en.contains("Local Project"), "missing en local project toggle");
     assert!(en.contains("Remote Server"), "missing en remote server toggle");
     assert!(en.contains("Local Projects Quick Launch"), "missing en local projects quick launch");
+    assert!(en.contains("PR / MR"), "missing local PR/MR tab");
     assert!(
       !en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
       "en-US local project surfaces leaked CJK characters"
+    );
+  }
+
+  #[test]
+  fn ssr_renders_local_pr_panel_in_both_locales_with_zero_en_cjk_leak() {
+    use crate::i18n::Locale;
+    use crate::local_forge::{
+      LocalForgeKind, LocalForgeProbe, LocalForgeRepo, LocalPrCheck, LocalPrComment, LocalPrDetail,
+      LocalPrSummary,
+    };
+    use crate::views::pr::{LocalPrPanel, LocalPrSeed, PrDetailTab};
+
+    let seed = LocalPrSeed {
+      probe: LocalForgeProbe {
+        is_git_repo: true,
+        repo: Some(LocalForgeRepo {
+          kind: LocalForgeKind::GitLab,
+          host: "gitlab.corp.example".to_string(),
+          owner_repo: "platform/core".to_string(),
+          remote_url: "https://gitlab.corp.example/platform/core.git".to_string(),
+        }),
+        cli_path: Some("/opt/homebrew/bin/glab".to_string()),
+        authenticated: true,
+        auth_summary: "Logged in".to_string(),
+      },
+      items: vec![LocalPrSummary {
+        number: 21,
+        title: "Enable self-managed CA bundle".to_string(),
+        state: "open".to_string(),
+        is_draft: false,
+        author: "alice".to_string(),
+        head_branch: "feat/ca".to_string(),
+        base_branch: "main".to_string(),
+        updated_at: "2026-12-19T05:00:00Z".to_string(),
+        url: "https://gitlab.corp.example/platform/core/-/merge_requests/21".to_string(),
+        labels: vec!["security".to_string()],
+      }],
+      selected_number: Some(21),
+      detail: Some(LocalPrDetail {
+        summary: LocalPrSummary {
+          number: 21,
+          title: "Enable self-managed CA bundle".to_string(),
+          state: "open".to_string(),
+          is_draft: false,
+          author: "alice".to_string(),
+          head_branch: "feat/ca".to_string(),
+          base_branch: "main".to_string(),
+          updated_at: "2026-12-19T05:00:00Z".to_string(),
+          url: "https://gitlab.corp.example/platform/core/-/merge_requests/21".to_string(),
+          labels: vec!["security".to_string()],
+        },
+        body: "Adds enterprise CA support.".to_string(),
+        additions: 12,
+        deletions: 3,
+        changed_files: 1,
+        review_decision: String::new(),
+        mergeable: "mergeable".to_string(),
+        checks: vec![LocalPrCheck {
+          name: "Pipeline #88".to_string(),
+          status: "success".to_string(),
+          conclusion: "success".to_string(),
+          details_url: Some(
+            "https://gitlab.corp.example/platform/core/-/pipelines/88".to_string(),
+          ),
+        }],
+        comments: vec![LocalPrComment {
+          author: "bob".to_string(),
+          body: "Looks good!".to_string(),
+          created_at: "2026-12-19T05:10:00Z".to_string(),
+        }],
+      }),
+      diff_files: Vec::new(),
+      active_tab: PrDetailTab::Overview,
+    };
+
+    fn render_for(loc: Locale, seed: LocalPrSeed) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(target, s): (Locale, LocalPrSeed)| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            LocalPrPanel {
+              repo_path: "/tmp/example-repo".to_string(),
+              initial_seed: Some(s),
+            }
+          }
+        },
+        (loc, seed),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_for(Locale::ZhCn, seed.clone());
+    assert!(zh.contains("本机 CLI 已认证"));
+    assert!(zh.contains("发到会话审阅"));
+    assert!(zh.contains("gitlab.corp.example/platform/core"));
+
+    let en = render_for(Locale::EnUs, seed);
+    assert!(en.contains("Local CLI Ready"));
+    assert!(en.contains("Cite to Chat"));
+    assert!(
+      !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US LocalPrPanel"
     );
   }
 }
