@@ -45,10 +45,12 @@ dioxus-shadcn = { git = "https://github.com/dioxuspress/dioxus-ui", rev = "ce8b8
 dsh-client-rs = { path = "../../crates/dsh-client-rs" }
 calamine = { version = "0.40", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
+roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync"] }
 unicode-width = "0.2"
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 uuid = { version = "1", features = ["v4"] }

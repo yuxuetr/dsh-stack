@@ -2,10 +2,11 @@
 //! Workspace Files page and the dockable right-side Chat Workbench.
 //!
 //! Supports Markdown (Preview / Split / Source), HTML dual-mode sandboxed preview,
-//! pure-Rust spreadsheets (.xlsx/.xls/.xlsb/.ods), interactive JSON tree, RFC 4180
-//! CSV/TSV tables, bounded raster images (up to 5 MiB, excluding SVG) with lightbox,
-//! bounded read-only PDF preview (up to 10 MiB), syntax-highlighted source with
-//! line pagination, and live `watch_workspace_file` remote change notifications.
+//! pure-Rust spreadsheets (.xlsx/.xls/.xlsb/.ods), lightweight DOCX/PPTX/EPUB
+//! readers, interactive JSON tree, RFC 4180 CSV/TSV tables, bounded raster images
+//! (up to 5 MiB, excluding SVG) with lightbox, bounded read-only PDF preview
+//! (up to 10 MiB) with metadata inspection, syntax-highlighted source with line
+//! pagination, and live `watch_workspace_file` remote change notifications.
 
 use std::time::Duration;
 
@@ -22,6 +23,10 @@ use dsh_client_rs::{
 
 use crate::clipboard;
 use crate::desktop;
+use crate::doc_preview::{
+  DocxBlock, MAX_RICH_DOC_PREVIEW_BYTES, ParsedDocx, ParsedEpub, ParsedPptx, ParsedRichDoc,
+  inspect_pdf_metadata, parse_rich_doc_bytes_for, rich_doc_kind_for_path,
+};
 use crate::download;
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::{
@@ -167,6 +172,12 @@ pub enum FilePreviewPayload {
     version: String,
     raw_bytes: Vec<u8>,
   },
+  RichDoc {
+    parsed: ParsedRichDoc,
+    bytes: usize,
+    version: String,
+    raw_bytes: Vec<u8>,
+  },
 }
 
 impl PartialEq for FilePreviewPayload {
@@ -216,6 +227,20 @@ impl PartialEq for FilePreviewPayload {
           ..
         },
         Self::Spreadsheet {
+          parsed: b_parsed,
+          bytes: b_bytes,
+          version: b_ver,
+          ..
+        },
+      ) => a_parsed == b_parsed && a_bytes == b_bytes && a_ver == b_ver,
+      (
+        Self::RichDoc {
+          parsed: a_parsed,
+          bytes: a_bytes,
+          version: a_ver,
+          ..
+        },
+        Self::RichDoc {
           parsed: b_parsed,
           bytes: b_bytes,
           version: b_ver,
@@ -483,6 +508,65 @@ pub fn FilePreviewPane(
                 )));
               }
             }
+          } else if rich_doc_kind_for_path(&p).is_some() {
+            let res = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let r_c = root.clone();
+                let p_c = p.clone();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-local-doc".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(read_local_file_bytes(
+                      &r_c,
+                      &p_c,
+                      MAX_RICH_DOC_PREVIEW_BYTES,
+                    ));
+                  });
+                rx.await
+                  .unwrap_or_else(|_| Err("Local document read cancelled".to_string()))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                read_local_file_bytes(&root, &p, MAX_RICH_DOC_PREVIEW_BYTES)
+              }
+            };
+            match res {
+              Ok(bin) => {
+                if !bin.eof || bin.data.len() > MAX_RICH_DOC_PREVIEW_BYTES {
+                  payload.set(None);
+                  error_msg.set(Some(
+                    loc
+                      .pick(
+                        "文档超过 15 MiB 安全预览上限，请使用默认应用打开。",
+                        "Document exceeds the 15 MiB safe preview limit. Open externally instead.",
+                      )
+                      .to_string(),
+                  ));
+                } else {
+                  match parse_rich_doc_bytes_for(&p, &bin.data, loc == Locale::EnUs) {
+                    Ok(parsed) => payload.set(Some(FilePreviewPayload::RichDoc {
+                      parsed,
+                      bytes: bin.data.len(),
+                      version: bin.version,
+                      raw_bytes: bin.data,
+                    })),
+                    Err(err) => {
+                      payload.set(None);
+                      error_msg.set(Some(err));
+                    }
+                  }
+                }
+              }
+              Err(err) => {
+                payload.set(None);
+                error_msg.set(Some(format!(
+                  "{}{err}",
+                  loc.pick("读取本地文档失败：", "Failed to read local document: ")
+                )));
+              }
+            }
           } else {
             let initial_limit = if is_html_path(&p) {
               HTML_INITIAL_LINES
@@ -667,6 +751,49 @@ pub fn FilePreviewPane(
               )));
             }
           }
+        } else if rich_doc_kind_for_path(&p).is_some() {
+          let opts = WorkspaceByteReadOptions {
+            range: Some(WorkspaceByteRange {
+              offset: Some(0),
+              length: Some((MAX_RICH_DOC_PREVIEW_BYTES + 1) as u64),
+            }),
+            base_file: None,
+          };
+          match client.read_workspace_file_bytes(sid, p.clone(), opts).await {
+            Ok(bin) => {
+              if !bin.eof || bin.data.len() > MAX_RICH_DOC_PREVIEW_BYTES {
+                payload.set(None);
+                error_msg.set(Some(
+                  loc
+                    .pick(
+                      "文档超过 15 MiB 安全预览上限，无法直接内联展示。",
+                      "Document exceeds the 15 MiB safe preview limit and cannot be displayed inline.",
+                    )
+                    .to_string(),
+                ));
+              } else {
+                match parse_rich_doc_bytes_for(&p, &bin.data, loc == Locale::EnUs) {
+                  Ok(parsed) => payload.set(Some(FilePreviewPayload::RichDoc {
+                    parsed,
+                    bytes: bin.data.len(),
+                    version: bin.version,
+                    raw_bytes: bin.data,
+                  })),
+                  Err(err) => {
+                    payload.set(None);
+                    error_msg.set(Some(err));
+                  }
+                }
+              }
+            }
+            Err(err) => {
+              payload.set(None);
+              error_msg.set(Some(format!(
+                "{}{err}",
+                loc.pick("读取远端文档失败：", "Failed to read remote document: ")
+              )));
+            }
+          }
         } else {
           let initial_limit = if is_html_path(&p) {
             HTML_INITIAL_LINES
@@ -716,7 +843,8 @@ pub fn FilePreviewPane(
               Some(FilePreviewPayload::Text(t)) => Some(t.version.clone()),
               Some(FilePreviewPayload::Image { version, .. })
               | Some(FilePreviewPayload::Pdf { version, .. })
-              | Some(FilePreviewPayload::Spreadsheet { version, .. }) => Some(version.clone()),
+              | Some(FilePreviewPayload::Spreadsheet { version, .. })
+              | Some(FilePreviewPayload::RichDoc { version, .. }) => Some(version.clone()),
               None => None,
             };
             let Some(loaded_ver) = current_ver else {
@@ -789,7 +917,8 @@ pub fn FilePreviewPane(
                   Some(FilePreviewPayload::Text(t)) => Some(t.version.clone()),
                   Some(FilePreviewPayload::Image { version, .. })
                   | Some(FilePreviewPayload::Pdf { version, .. })
-                  | Some(FilePreviewPayload::Spreadsheet { version, .. }) => Some(version.clone()),
+                  | Some(FilePreviewPayload::Spreadsheet { version, .. })
+                  | Some(FilePreviewPayload::RichDoc { version, .. }) => Some(version.clone()),
                   None => None,
                 };
                 if current_ver.as_deref() != Some(version.as_str()) {
@@ -830,7 +959,8 @@ pub fn FilePreviewPane(
     Some(FilePreviewPayload::Text(t)) => t.bytes,
     Some(FilePreviewPayload::Image { bytes, .. })
     | Some(FilePreviewPayload::Pdf { bytes, .. })
-    | Some(FilePreviewPayload::Spreadsheet { bytes, .. }) => Some(*bytes as u64),
+    | Some(FilePreviewPayload::Spreadsheet { bytes, .. })
+    | Some(FilePreviewPayload::RichDoc { bytes, .. }) => Some(*bytes as u64),
     None => None,
   };
   let line_count = match current_payload.as_ref() {
@@ -857,6 +987,7 @@ pub fn FilePreviewPane(
   let local_root_more2 = local_root.clone();
   let local_abs_finder = abs_path.clone();
   let local_abs_open = abs_path.clone();
+  let local_abs_pdf_open = if is_local { abs_path.clone() } else { None };
   let local_term_dir = local_root
     .as_deref()
     .map(|root| resolve_local_dir_string(root, &path));
@@ -1321,43 +1452,100 @@ pub fn FilePreviewPane(
               ..
             } => {
               let download_name = file_basename(&path);
+              let pdf_meta = inspect_pdf_metadata(&raw_bytes);
+              let pdf_local_open = local_abs_pdf_open.clone();
+              let pdf_raw_open = raw_bytes.clone();
+              let pdf_name_open = download_name.clone();
               rsx! {
                 div { class: "flex h-full min-h-[60vh] flex-col gap-2",
-                  div { class: "flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground",
-                    div { class: "flex items-center gap-2",
+                  div { class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card/70 px-2.5 py-1.5 text-[11px] text-muted-foreground",
+                    div { class: "flex flex-wrap items-center gap-1.5",
                       Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
-                        {locale.pick("PDF · 只读预览", "PDF · Read-only")}
+                        if let Some(ver) = pdf_meta.version.as_deref() {
+                          "PDF {ver}"
+                        } else {
+                          {locale.pick("PDF · 只读预览", "PDF · Read-only")}
+                        }
                       }
-                      span { "{bytes} {locale.pick(\"字节\", \"bytes\")}" }
+                      if let Some(pages) = pdf_meta.page_count_hint {
+                        Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+                          if is_en { "~{pages} pages" } else { "约 {pages} 页" }
+                        }
+                      }
+                      span { "{format_bytes(bytes as u64)}" }
                     }
-                    Button {
-                      variant: ButtonVariant::Outline,
-                      size: ButtonSize::Xs,
-                      class: "whitespace-nowrap shrink-0",
-                      onclick: move |_| {
-                        let data = raw_bytes.clone();
-                        let name = download_name.clone();
-                        spawn(async move {
-                          let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
-                          match download::save_exported_bytes(&name, "application/pdf", &data) {
-                            Ok(saved) => {
-                              if let Some(state) = state {
-                                state.notify_with_reveal(
-                                  BannerKind::Success,
-                                  format!("{}{saved}", loc.pick("已保存 PDF：", "Saved PDF: ")),
-                                  saved,
-                                );
+                    div { class: "flex flex-wrap items-center gap-1.5",
+                      if let Some(local_p) = pdf_local_open {
+                        Button {
+                          variant: ButtonVariant::Secondary,
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          onclick: move |_| {
+                            let _ = desktop::open_local_path_default(&local_p);
+                          },
+                          {locale.pick("外部 PDF 应用打开", "Open Externally")}
+                        }
+                      } else if cfg!(all(feature = "desktop", not(target_os = "ios"), not(target_os = "android"))) {
+                        Button {
+                          variant: ButtonVariant::Secondary,
+                          size: ButtonSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          onclick: move |_| {
+                            let data = pdf_raw_open.clone();
+                            let name = pdf_name_open.clone();
+                            spawn(async move {
+                              let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+                              match download::save_exported_bytes(&name, "application/pdf", &data) {
+                                Ok(saved) => {
+                                  let _ = desktop::open_local_path_default(&saved);
+                                  if let Some(st) = state {
+                                    st.notify_with_reveal(
+                                      BannerKind::Success,
+                                      format!("{}{saved}", loc.pick("已保存并打开 PDF：", "Saved & opened PDF: ")),
+                                      saved,
+                                    );
+                                  }
+                                }
+                                Err(err) => {
+                                  if let Some(st) = state {
+                                    st.notify(BannerKind::Error, err);
+                                  }
+                                }
+                              }
+                            });
+                          },
+                          {locale.pick("保存并外部打开", "Save & Open")}
+                        }
+                      }
+                      Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
+                        onclick: move |_| {
+                          let data = raw_bytes.clone();
+                          let name = download_name.clone();
+                          spawn(async move {
+                            let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+                            match download::save_exported_bytes(&name, "application/pdf", &data) {
+                              Ok(saved) => {
+                                if let Some(state) = state {
+                                  state.notify_with_reveal(
+                                    BannerKind::Success,
+                                    format!("{}{saved}", loc.pick("已保存 PDF：", "Saved PDF: ")),
+                                    saved,
+                                  );
+                                }
+                              }
+                              Err(err) => {
+                                if let Some(state) = state {
+                                  state.notify(BannerKind::Error, err);
+                                }
                               }
                             }
-                            Err(err) => {
-                              if let Some(state) = state {
-                                state.notify(BannerKind::Error, err);
-                              }
-                            }
-                          }
-                        });
-                      },
-                      {locale.pick("下载 PDF", "Download PDF")}
+                          });
+                        },
+                        {locale.pick("下载 PDF", "Download PDF")}
+                      }
                     }
                   }
                   iframe {
@@ -1375,6 +1563,19 @@ pub fn FilePreviewPane(
               ..
             } => rsx! {
               SpreadsheetPreview {
+                path: path.clone(),
+                parsed,
+                bytes,
+                raw_bytes,
+              }
+            },
+            FilePreviewPayload::RichDoc {
+              parsed,
+              bytes,
+              raw_bytes,
+              ..
+            } => rsx! {
+              RichDocPreview {
                 path: path.clone(),
                 parsed,
                 bytes,
@@ -1925,6 +2126,370 @@ pub fn HtmlSandboxPreview(
         "referrerpolicy": "no-referrer",
         title: "{path}",
         class: "min-h-[62vh] w-full rounded-md border border-border bg-white",
+      }
+    }
+  }
+}
+
+/// Pure-Rust preview renderer for `.docx`, `.pptx`, and `.epub` documents.
+#[component]
+pub fn RichDocPreview(
+  path: String,
+  parsed: ParsedRichDoc,
+  bytes: usize,
+  raw_bytes: Vec<u8>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let is_en = locale == Locale::EnUs;
+  let kind = parsed.kind();
+  let dl_name = file_basename(&path);
+
+  let download_btn = rsx! {
+    Button {
+      variant: ButtonVariant::Outline,
+      size: ButtonSize::Xs,
+      class: "whitespace-nowrap shrink-0",
+      onclick: move |_| {
+        let data = raw_bytes.clone();
+        let name = dl_name.clone();
+        let mime = kind.mime_type();
+        spawn(async move {
+          let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+          match download::save_exported_bytes(&name, mime, &data) {
+            Ok(saved) => {
+              if let Some(st) = state {
+                st.notify_with_reveal(
+                  BannerKind::Success,
+                  format!("{}{saved}", loc.pick("已保存文件：", "Saved file: ")),
+                  saved,
+                );
+              }
+            }
+            Err(err) => {
+              if let Some(st) = state {
+                st.notify(BannerKind::Error, err);
+              }
+            }
+          }
+        });
+      },
+      {locale.pick("下载原文件", "Download Original")}
+    }
+  };
+
+  match parsed {
+    ParsedRichDoc::Docx(docx) => rsx! {
+      DocxReadingView { docx, bytes, is_en, locale, download_btn }
+    },
+    ParsedRichDoc::Pptx(pptx) => rsx! {
+      PptxSlideDeckView { pptx, bytes, is_en, locale, download_btn }
+    },
+    ParsedRichDoc::Epub(epub) => rsx! {
+      EpubReaderView { path, epub, bytes, is_en, locale, download_btn }
+    },
+  }
+}
+
+#[component]
+fn DocxReadingView(
+  docx: ParsedDocx,
+  bytes: usize,
+  is_en: bool,
+  locale: Locale,
+  download_btn: Element,
+) -> Element {
+  rsx! {
+    div { class: "space-y-3",
+      div { class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card/70 px-3 py-1.5 text-[11px] text-muted-foreground",
+        div { class: "flex flex-wrap items-center gap-1.5",
+          Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs, "DOCX" }
+          if let Some(title) = docx.title.as_deref() {
+            span { class: "font-medium text-foreground", "{title}" }
+          }
+          if let Some(author) = docx.author.as_deref() {
+            span { "· {author}" }
+          }
+          span {
+            if is_en {
+              "· {docx.blocks.len()} blocks · {format_bytes(bytes as u64)}"
+            } else {
+              "· {docx.blocks.len()} 个内容块 · {format_bytes(bytes as u64)}"
+            }
+          }
+        }
+        {download_btn}
+      }
+      if docx.truncated {
+        div { class: "rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300",
+          {locale.pick("文档较长，已截断至前 1200 个内容块展示。", "Long document truncated to the first 1,200 blocks.")}
+        }
+      }
+      div { class: "mx-auto max-w-4xl space-y-2.5 rounded-md border border-border bg-background p-5 text-sm leading-relaxed text-foreground",
+        if docx.blocks.is_empty() {
+          p { class: "text-xs text-muted-foreground",
+            {locale.pick("该 Word 文档不包含可提取的文本内容。", "No extractable text blocks found in this DOCX file.")}
+          }
+        }
+        for (idx, block) in docx.blocks.iter().enumerate() {
+          match block {
+            DocxBlock::Heading { level, text } => {
+              let cls = match level {
+                1 => "text-lg font-bold tracking-tight pt-2 border-b border-border/60 pb-1",
+                2 => "text-base font-semibold tracking-tight pt-1.5",
+                3 => "text-sm font-semibold pt-1",
+                _ => "text-xs font-semibold uppercase tracking-wide text-muted-foreground pt-1",
+              };
+              rsx! { div { key: "{idx}", class: "{cls}", "{text}" } }
+            }
+            DocxBlock::Paragraph(text) => rsx! {
+              p { key: "{idx}", class: "whitespace-pre-wrap break-words", "{text}" }
+            },
+            DocxBlock::ListItem { level, text } => {
+              let pad = match level {
+                0 => "pl-3",
+                1 => "pl-6",
+                2 => "pl-9",
+                _ => "pl-12",
+              };
+              rsx! {
+                div { key: "{idx}", class: "flex items-start gap-2 {pad}",
+                  span { class: "text-muted-foreground select-none", "•" }
+                  span { class: "whitespace-pre-wrap break-words", "{text}" }
+                }
+              }
+            }
+            DocxBlock::Table { rows } => rsx! {
+              div { key: "{idx}", class: "my-2 overflow-x-auto rounded-md border border-border",
+                table { class: "w-full border-collapse text-xs",
+                  tbody {
+                    for (ri, row) in rows.iter().enumerate() {
+                      tr {
+                        key: "{ri}",
+                        class: if ri == 0 {
+                          "bg-muted/60 font-semibold text-foreground"
+                        } else {
+                          "border-t border-border/60 even:bg-muted/20"
+                        },
+                        for (ci, cell) in row.iter().enumerate() {
+                          td {
+                            key: "{ci}",
+                            class: "border-r last:border-r-0 border-border/60 px-2.5 py-1.5 align-top whitespace-pre-wrap break-words",
+                            "{cell}"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+          }
+        }
+      }
+    }
+  }
+}
+
+#[component]
+fn PptxSlideDeckView(
+  pptx: ParsedPptx,
+  bytes: usize,
+  is_en: bool,
+  locale: Locale,
+  download_btn: Element,
+) -> Element {
+  let mut show_notes = use_signal(|| true);
+  rsx! {
+    div { class: "space-y-3",
+      div { class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card/70 px-3 py-1.5 text-[11px] text-muted-foreground",
+        div { class: "flex flex-wrap items-center gap-1.5",
+          Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs, "PPTX" }
+          if let Some(title) = pptx.title.as_deref() {
+            span { class: "font-medium text-foreground", "{title}" }
+          }
+          span {
+            if is_en {
+              "· {pptx.slides.len()} slide(s) · {format_bytes(bytes as u64)}"
+            } else {
+              "· 共 {pptx.slides.len()} 页幻灯片 · {format_bytes(bytes as u64)}"
+            }
+          }
+        }
+        div { class: "flex items-center gap-1.5",
+          Button {
+            variant: if show_notes() { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| show_notes.set(!show_notes()),
+            {locale.pick("演讲者备注", "Speaker Notes")}
+          }
+          {download_btn}
+        }
+      }
+      if pptx.truncated {
+        div { class: "rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300",
+          {locale.pick("幻灯片数量超过上限，仅展示前 200 页。", "Presentation truncated to the first 200 slides.")}
+        }
+      }
+      div { class: "mx-auto max-w-4xl space-y-3",
+        for slide in pptx.slides.iter() {
+          div {
+            key: "{slide.number}",
+            class: "rounded-lg border border-border bg-background p-4 shadow-xs space-y-2.5",
+            div { class: "flex items-center justify-between gap-2 border-b border-border/60 pb-2",
+              div { class: "font-semibold text-sm text-foreground",
+                if let Some(t) = slide.title.as_deref() {
+                  "{t}"
+                } else if is_en {
+                  "Slide {slide.number}"
+                } else {
+                  "第 {slide.number} 页"
+                }
+              }
+              Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+                "#{slide.number}"
+              }
+            }
+            if slide.paragraphs.is_empty() {
+              p { class: "text-xs italic text-muted-foreground",
+                {locale.pick("（本页无额外正文文本）", "(No body text on this slide)")}
+              }
+            } else {
+              ul { class: "space-y-1.5 pl-4 list-disc text-xs leading-relaxed text-foreground",
+                for (pi, line) in slide.paragraphs.iter().enumerate() {
+                  li { key: "{pi}", class: "whitespace-pre-wrap break-words", "{line}" }
+                }
+              }
+            }
+            if show_notes()
+              && let Some(notes) = slide.notes.as_deref()
+            {
+              div { class: "rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-[11px] text-muted-foreground space-y-1",
+                div { class: "font-semibold text-foreground/80",
+                  {locale.pick("演讲者备注", "Speaker Notes")}
+                }
+                p { class: "whitespace-pre-wrap break-words", "{notes}" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+#[component]
+fn EpubReaderView(
+  path: String,
+  epub: ParsedEpub,
+  bytes: usize,
+  is_en: bool,
+  locale: Locale,
+  download_btn: Element,
+) -> Element {
+  let mut active_chapter = use_signal(|| 0usize);
+  let mut toc_open = use_signal(|| true);
+  let path_reset = path.clone();
+  use_effect(use_reactive(&path_reset, move |_| {
+    active_chapter.set(0);
+  }));
+
+  let total = epub.chapters.len();
+  let idx = active_chapter().min(total.saturating_sub(1));
+  let chapter = epub.chapters.get(idx);
+
+  rsx! {
+    div { class: "flex h-full min-h-[62vh] flex-col gap-2.5",
+      div { class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card/70 px-3 py-1.5 text-[11px] text-muted-foreground",
+        div { class: "flex flex-wrap items-center gap-1.5 min-w-0",
+          Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs, "EPUB" }
+          span { class: "font-medium text-foreground truncate max-w-[260px]", "{epub.title}" }
+          if let Some(author) = epub.author.as_deref() {
+            span { "· {author}" }
+          }
+          if let Some(lang) = epub.language.as_deref() {
+            Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs, "{lang}" }
+          }
+          span {
+            if is_en {
+              "· {total} chapter(s) · {format_bytes(bytes as u64)}"
+            } else {
+              "· {total} 章 · {format_bytes(bytes as u64)}"
+            }
+          }
+        }
+        div { class: "flex flex-wrap items-center gap-1.5 shrink-0",
+          Button {
+            variant: if toc_open() { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| toc_open.set(!toc_open()),
+            {locale.pick("章节目录", "Chapters")}
+          }
+          Button {
+            variant: ButtonVariant::Outline,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            disabled: idx == 0,
+            onclick: move |_| active_chapter.set(idx.saturating_sub(1)),
+            {locale.pick("上一章", "Prev")}
+          }
+          Button {
+            variant: ButtonVariant::Outline,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            disabled: idx + 1 >= total,
+            onclick: move |_| active_chapter.set((idx + 1).min(total.saturating_sub(1))),
+            {locale.pick("下一章", "Next")}
+          }
+          {download_btn}
+        }
+      }
+
+      if epub.truncated {
+        div { class: "rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300",
+          {locale.pick("电子书章节较多，已载入前 120 章。", "Book truncated to the first 120 spine chapters.")}
+        }
+      }
+
+      div { class: "flex min-h-[58vh] flex-1 flex-col gap-2.5 md:flex-row",
+        if toc_open() {
+          div { class: "w-full md:w-56 shrink-0 max-h-[62vh] overflow-y-auto rounded-md border border-border bg-card/60 p-2 space-y-1",
+            div { class: "px-1.5 py-1 text-[11px] font-semibold text-muted-foreground",
+              {locale.pick("章节目录", "Chapters")}
+            }
+            for (ci, ch) in epub.chapters.iter().enumerate() {
+              button {
+                key: "{ci}-{ch.id}",
+                r#type: "button",
+                class: if ci == idx {
+                  "block w-full truncate rounded bg-primary/15 px-2 py-1.5 text-left text-xs font-medium text-primary"
+                } else {
+                  "block w-full truncate rounded px-2 py-1.5 text-left text-xs text-foreground/85 hover:bg-accent"
+                },
+                title: "{ch.title}",
+                onclick: move |_| active_chapter.set(ci),
+                "{ci + 1}. {ch.title}"
+              }
+            }
+          }
+        }
+        div { class: "flex min-w-0 flex-1 flex-col gap-1.5",
+          if let Some(ch) = chapter {
+            div { class: "flex items-center justify-between text-[11px] text-muted-foreground px-1",
+              span { class: "font-medium text-foreground truncate", "{ch.title}" }
+              span { class: "dsh-mono shrink-0", "{idx + 1} / {total}" }
+            }
+            iframe {
+              "sandbox": "",
+              srcdoc: "{ch.sanitized_html}",
+              "referrerpolicy": "no-referrer",
+              title: "{ch.title}",
+              class: "min-h-[56vh] w-full flex-1 rounded-md border border-border bg-white",
+            }
+          }
+        }
       }
     }
   }

@@ -5,6 +5,7 @@ pub mod attachments;
 pub mod clipboard;
 pub mod composer;
 pub mod desktop;
+pub mod doc_preview;
 pub mod download;
 pub mod hosts;
 pub mod i18n;
@@ -2349,5 +2350,129 @@ flowchart LR
       !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
       "leaked CJK in en-US spreadsheet preview"
     );
+  }
+
+  #[test]
+  fn ssr_renders_docx_pptx_epub_and_pdf_metadata_in_both_locales() {
+    use crate::doc_preview::{
+      DocxBlock, EpubChapter, ParsedDocx, ParsedEpub, ParsedPptx, ParsedRichDoc, PptxSlide,
+    };
+    use crate::i18n::Locale;
+    use crate::views::file_preview::{FilePreviewPane, FilePreviewPayload};
+
+    fn render_payload(loc: Locale, path: &str, payload: FilePreviewPayload) -> String {
+      let owned_path = path.to_string();
+      let mut dom = VirtualDom::new_with_props(
+        |(target, p, pl): (Locale, String, FilePreviewPayload)| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            FilePreviewPane {
+              session_id: "sess-1".to_string(),
+              path: p,
+              initial_payload: Some(pl),
+            }
+          }
+        },
+        (loc, owned_path, payload),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let docx_payload = FilePreviewPayload::RichDoc {
+      parsed: ParsedRichDoc::Docx(ParsedDocx {
+        title: Some("Design Doc".to_string()),
+        author: Some("Alice".to_string()),
+        blocks: vec![
+          DocxBlock::Heading {
+            level: 1,
+            text: "Summary".to_string(),
+          },
+          DocxBlock::Paragraph("Body paragraph".to_string()),
+          DocxBlock::ListItem {
+            level: 0,
+            text: "Bullet item".to_string(),
+          },
+          DocxBlock::Table {
+            rows: vec![vec!["ColA".to_string(), "ColB".to_string()]],
+          },
+        ],
+        truncated: false,
+      }),
+      bytes: 2048,
+      version: "v1".to_string(),
+      raw_bytes: vec![1, 2],
+    };
+    let zh_docx = render_payload(Locale::ZhCn, "docs/design.docx", docx_payload.clone());
+    assert!(zh_docx.contains("DOCX"));
+    assert!(zh_docx.contains("Design Doc"));
+    assert!(zh_docx.contains("下载原文件"));
+    let en_docx = render_payload(Locale::EnUs, "docs/design.docx", docx_payload);
+    assert!(en_docx.contains("Download Original"));
+    assert!(!en_docx.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let pptx_payload = FilePreviewPayload::RichDoc {
+      parsed: ParsedRichDoc::Pptx(ParsedPptx {
+        title: Some("Roadmap".to_string()),
+        author: None,
+        slides: vec![PptxSlide {
+          number: 1,
+          title: Some("Slide One".to_string()),
+          paragraphs: vec!["Key takeaway".to_string()],
+          notes: Some("Speaker reminder".to_string()),
+        }],
+        truncated: false,
+      }),
+      bytes: 4096,
+      version: "v1".to_string(),
+      raw_bytes: vec![1, 2],
+    };
+    let zh_pptx = render_payload(Locale::ZhCn, "deck.pptx", pptx_payload.clone());
+    assert!(zh_pptx.contains("PPTX"));
+    assert!(zh_pptx.contains("演讲者备注"));
+    let en_pptx = render_payload(Locale::EnUs, "deck.pptx", pptx_payload);
+    assert!(en_pptx.contains("Speaker Notes"));
+    assert!(!en_pptx.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let epub_payload = FilePreviewPayload::RichDoc {
+      parsed: ParsedRichDoc::Epub(ParsedEpub {
+        title: "Rust Guide".to_string(),
+        author: Some("Bob".to_string()),
+        language: Some("en".to_string()),
+        chapters: vec![EpubChapter {
+          id: "ch1".to_string(),
+          title: "Chapter 1".to_string(),
+          href: "ch1.xhtml".to_string(),
+          sanitized_html: "<p>Hello</p>".to_string(),
+          plain_excerpt: "Hello".to_string(),
+        }],
+        truncated: false,
+      }),
+      bytes: 8192,
+      version: "v1".to_string(),
+      raw_bytes: vec![1, 2],
+    };
+    let zh_epub = render_payload(Locale::ZhCn, "guide.epub", epub_payload.clone());
+    assert!(zh_epub.contains("EPUB"));
+    assert!(zh_epub.contains("章节目录"));
+    assert!(zh_epub.contains("sandbox=\"\""));
+    let en_epub = render_payload(Locale::EnUs, "guide.epub", epub_payload);
+    assert!(en_epub.contains("Chapters"));
+    assert!(en_epub.contains("sandbox=\"\""));
+    assert!(!en_epub.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let pdf_raw = b"%PDF-1.7\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n".to_vec();
+    let pdf_payload = FilePreviewPayload::Pdf {
+      data_uri: "data:application/pdf;base64,JVBERi0=".to_string(),
+      bytes: pdf_raw.len(),
+      version: "v1".to_string(),
+      raw_bytes: pdf_raw,
+    };
+    let en_pdf = render_payload(Locale::EnUs, "paper.pdf", pdf_payload);
+    assert!(en_pdf.contains("PDF 1.7"));
+    assert!(en_pdf.contains("~2 pages"));
+    assert!(!en_pdf.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
   }
 }
