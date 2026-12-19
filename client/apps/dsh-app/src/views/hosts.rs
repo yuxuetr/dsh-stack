@@ -20,8 +20,8 @@ use crate::hosts::{
 use crate::i18n::{CopyKey, Locale};
 use crate::ime_input::Input;
 use crate::local_agent::{
-  LocalAgentStatus, is_local_agent_supported, probe_local_agent, read_local_agent_token,
-  start_local_agent, stop_local_agent, upsert_local_agent_host_profile,
+  LocalAgentStatus, probe_local_agent, read_local_agent_token, start_local_agent,
+  stop_local_agent, upsert_local_agent_host_profile,
 };
 use crate::state::{
   AppState, BannerKind, NavSection, connect_host, connection_state_label_for, disconnect_host,
@@ -157,7 +157,7 @@ pub fn HostsView() -> Element {
   let local_agent_err = use_signal(|| None::<String>);
 
   let refresh_local_agent = move || {
-    if !is_local_agent_supported() || cfg!(test) {
+    if !state.peek_capabilities().local_agent_host || cfg!(test) {
       return;
     }
     let mut st_sig = local_agent_status;
@@ -184,11 +184,15 @@ pub fn HostsView() -> Element {
   };
 
   use_effect(move || {
-    if is_local_agent_supported() && !cfg!(test) && local_agent_status.peek().is_none() {
+    if state.peek_capabilities().local_agent_host
+      && !cfg!(test)
+      && local_agent_status.peek().is_none()
+    {
       refresh_local_agent();
     }
   });
 
+  let caps = state.capabilities();
   let store = state.hosts.read().clone();
   let active_host = store.active_host().cloned();
   let conn_state = state.connection_state.read().clone();
@@ -428,7 +432,7 @@ pub fn HostsView() -> Element {
       }
 
       // Optional Desktop Loopback Local Agent Node (127.0.0.1)
-      if is_local_agent_supported() {
+      if caps.local_agent_host {
         {
           let agent_st = local_agent_status.read().clone().unwrap_or_default();
           let agent_running = agent_st.running;

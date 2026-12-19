@@ -16,12 +16,7 @@ pub const DEFAULT_LOCAL_AGENT_PORT: u16 = 23081;
 
 /// Whether launching a local loopback `dsh-api-server` node is supported on this build target.
 pub const fn is_local_agent_supported() -> bool {
-  cfg!(all(
-    feature = "desktop",
-    unix,
-    not(target_os = "ios"),
-    not(target_os = "android")
-  ))
+  crate::platform::ClientCapabilities::current().local_agent_host
 }
 
 /// Live status snapshot of the local loopback `dsh-api-server` node.

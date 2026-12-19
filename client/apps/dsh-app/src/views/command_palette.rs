@@ -12,8 +12,7 @@ use dsh_client_rs::SessionSearchItem;
 
 use crate::desktop::{DesktopMenuAction, can_pick_local_folder};
 use crate::i18n::{CopyKey, Locale};
-use crate::local_fs::{is_local_fs_supported, local_project_name};
-use crate::local_pty::is_local_pty_supported;
+use crate::local_fs::local_project_name;
 use crate::state::{AppState, NavSection, connect_host};
 use crate::transcript::session_display_title;
 
@@ -66,6 +65,7 @@ pub fn CommandPalette(
     });
   }));
 
+  let caps = state.capabilities();
   let quick_actions: Vec<(&str, &str, &str, DesktopMenuAction)> = vec![
     (
       "action:new-session",
@@ -120,8 +120,8 @@ pub fn CommandPalette(
   .filter(|(_, label, _, action)| {
     let available = match action {
       DesktopMenuAction::RefreshSnapshot | DesktopMenuAction::Reconnect => connected,
-      DesktopMenuAction::OpenLocalFolder => is_local_fs_supported() || can_pick_local_folder(),
-      DesktopMenuAction::ToggleQuickTerminal => is_local_pty_supported(),
+      DesktopMenuAction::OpenLocalFolder => caps.local_workspace_tools || can_pick_local_folder(),
+      DesktopMenuAction::ToggleQuickTerminal => caps.local_pty,
       _ => true,
     };
     available && command_matches(label, &q)
@@ -160,7 +160,7 @@ pub fn CommandPalette(
     .take(12)
     .collect();
 
-  let matching_local_projects: Vec<(String, String)> = if is_local_fs_supported() {
+  let matching_local_projects: Vec<(String, String)> = if caps.local_workspace_tools {
     state
       .local_projects
       .read()

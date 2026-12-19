@@ -30,10 +30,8 @@ use crate::desktop::{
 };
 use crate::hosts::is_loopback_url;
 use crate::i18n::{CopyKey, Locale};
-use crate::local_fs::{is_local_fs_supported, local_project_name};
-use crate::local_pty::{
-  LocalShellProfile, default_local_cwd, detect_local_shells, is_local_pty_supported,
-};
+use crate::local_fs::local_project_name;
+use crate::local_pty::{LocalShellProfile, default_local_cwd, detect_local_shells};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::state::{PTY_FRAME_INTERVAL_MS, coalesce_delay_ms};
 use crate::state::{AppState, BannerKind, NavSection};
@@ -262,7 +260,8 @@ pub fn RuntimeView() -> Element {
   let snap = state.snapshot.read().clone();
   let appearance = state.terminal_appearance.read().clone();
   let palette = appearance.effective_palette();
-  let supports_local = is_local_pty_supported();
+  let caps = state.capabilities();
+  let supports_local = caps.local_pty;
 
   let mut preferred_tab = state.preferred_runtime_tab;
   let active_tab_val = {
@@ -2257,6 +2256,7 @@ pub fn LocalTerminalPanel() -> Element {
     })
     .collect();
   let saved_local_projects = state.local_projects.read().clone();
+  let supports_local_files = state.capabilities().local_workspace_tools;
   let theme_meta_label = format!("{} · {}px", appearance.active_theme_label(), appearance.font_size_px);
 
   rsx! {
@@ -2408,7 +2408,7 @@ pub fn LocalTerminalPanel() -> Element {
                             div { class: "truncate font-medium text-foreground", "📁 {pname}" }
                             div { class: "truncate dsh-mono text-[10px] text-muted-foreground", "{proj}" }
                           }
-                          if is_local_fs_supported() {
+                          if supports_local_files {
                             Button {
                               variant: ButtonVariant::Ghost,
                               size: ButtonSize::Xs,
@@ -2519,7 +2519,7 @@ pub fn LocalTerminalPanel() -> Element {
                   let finder_cwd = cur_cwd.clone();
                   rsx! {
                     div { class: "flex flex-wrap items-center gap-1.5",
-                      if is_local_fs_supported() {
+                      if supports_local_files {
                         Button {
                           variant: ButtonVariant::Secondary,
                           size: ButtonSize::Xs,

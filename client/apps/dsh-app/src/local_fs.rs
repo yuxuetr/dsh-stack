@@ -39,12 +39,7 @@ const SEARCH_SKIP_DIRS: &[&str] = &[
 
 /// Whether direct local filesystem & local Git inspection is supported on this build target.
 pub const fn is_local_fs_supported() -> bool {
-  cfg!(all(
-    feature = "desktop",
-    unix,
-    not(target_os = "ios"),
-    not(target_os = "android")
-  ))
+  crate::platform::ClientCapabilities::current().local_workspace_tools
 }
 
 /// Extract a short display title for a local project directory path.

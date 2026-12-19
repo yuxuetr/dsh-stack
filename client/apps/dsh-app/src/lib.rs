@@ -16,6 +16,7 @@ pub mod local_forge;
 pub mod local_fs;
 pub mod local_pty;
 pub mod markdown;
+pub mod platform;
 pub mod state;
 pub mod syntax;
 pub mod terminal_theme;

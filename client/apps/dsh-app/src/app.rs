@@ -17,8 +17,7 @@ use crate::desktop::{
   use_desktop_window_events,
 };
 use crate::i18n::{CopyKey, Locale};
-use crate::local_fs::{is_local_fs_supported, local_project_name};
-use crate::local_pty::is_local_pty_supported;
+use crate::local_fs::local_project_name;
 use crate::state::{
   AppState, BannerAction, BannerKind, NavSection, connect_host, connection_state_label_for,
   create_quick_session, refresh_snapshot,
@@ -477,11 +476,12 @@ pub fn App() -> Element {
       request_dock_attention(true);
     }
   }));
+  let caps = state.capabilities();
   let show_macos_titlebar_inset = has_macos_unified_titlebar() && !window_fullscreen();
   let local_projects = state.local_projects.read().clone();
   let active_local_project = state.active_local_project.read().clone();
   let files_badge_count = snap.workspaces.len()
-    + if is_local_fs_supported() {
+    + if caps.local_workspace_tools {
       local_projects.len()
     } else {
       0
@@ -536,6 +536,7 @@ pub fn App() -> Element {
       div {
         class: "flex h-[100dvh] w-full overflow-hidden bg-background text-foreground dsh-app-root dsh-safe-x outline-none",
         "data-locale": locale.code(),
+        "data-form-factor": caps.form_factor.code(),
         onkeydown: move |evt: KeyboardEvent| {
           // macOS Desktop handles menu accelerators natively via AppKit (`muda`);
           // other targets (Web, Linux, Windows) handle the same shortcuts here.
@@ -705,7 +706,7 @@ pub fn App() -> Element {
               }
             }
 
-            if !rail_collapsed && is_local_fs_supported() {
+            if !rail_collapsed && caps.local_workspace_tools {
               Separator {}
               SidebarGroup {
                 div { class: "flex items-center justify-between px-2 pb-0.5",
@@ -916,7 +917,7 @@ pub fn App() -> Element {
             div {
               class: "flex shrink-0 items-center gap-1.5 sm:gap-2",
               onmousedown: move |evt: MouseEvent| evt.stop_propagation(),
-              if is_local_pty_supported() && current_nav != NavSection::Runtime {
+              if caps.local_pty && current_nav != NavSection::Runtime {
                 {
                   let qopen = (state.quick_terminal_open)();
                   rsx! {
@@ -1027,7 +1028,7 @@ pub fn App() -> Element {
             }
           }
 
-          if is_local_pty_supported()
+          if caps.local_pty
             && (state.quick_terminal_open)()
             && current_nav != NavSection::Runtime
           {

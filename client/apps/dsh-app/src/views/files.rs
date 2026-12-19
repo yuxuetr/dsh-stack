@@ -15,8 +15,7 @@ use dsh_client_rs::{
 use crate::desktop;
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::{
-  is_local_fs_supported, list_local_directory, local_project_name, resolve_local_dir_string,
-  search_local_files,
+  list_local_directory, local_project_name, resolve_local_dir_string, search_local_files,
 };
 use crate::local_pty::default_local_cwd;
 use crate::state::{AppState, BannerKind, InternalDraggedFile, NavSection};
@@ -185,7 +184,8 @@ pub fn FilesView() -> Element {
   let is_en = locale == Locale::EnUs;
   let snap = state.snapshot.read().clone();
   let connected = state.client.read().is_some();
-  let supports_local = is_local_fs_supported();
+  let caps = state.capabilities();
+  let supports_local = caps.local_workspace_tools;
   let local_projects = state.local_projects.read().clone();
   let active_local = state.active_local_project.read().clone();
 

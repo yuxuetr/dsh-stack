@@ -17,10 +17,8 @@ use uuid::Uuid;
 
 use crate::hosts::{ComposerSendMode, HostsStore, load_hosts_store, save_hosts_store};
 use crate::i18n::{CopyKey, Locale};
-use crate::local_fs::is_local_fs_supported;
-use crate::local_pty::{
-  LocalPtyEvent, LocalPtyHandle, LocalPtySpawnRequest, is_local_pty_supported, spawn_local_pty,
-};
+use crate::local_pty::{LocalPtyEvent, LocalPtyHandle, LocalPtySpawnRequest, spawn_local_pty};
+use crate::platform::{ClientCapabilities, ClientFormFactor};
 use crate::terminal_theme::TerminalAppearance;
 use crate::vt_screen::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, VtScreen};
 
@@ -433,11 +431,20 @@ pub struct AppState {
   pub quick_terminal_open: Signal<bool>,
   pub quick_terminal_height_px: Signal<u16>,
   pub dragged_file: Signal<Option<InternalDraggedFile>>,
+  pub form_factor: Signal<ClientFormFactor>,
 }
 
 impl AppState {
-  /// Initialize signals inside the root `App` component.
+  /// Initialize signals inside the root `App` component using the build target's default
+  /// [`ClientFormFactor`].
   pub fn init() -> Self {
+    Self::init_with_form_factor(ClientFormFactor::current())
+  }
+
+  /// Initialize signals with an explicit [`ClientFormFactor`] (used by tests to exercise
+  /// Desktop, Mobile, and Web layouts deterministically).
+  pub fn init_with_form_factor(form_factor: ClientFormFactor) -> Self {
+    let caps = ClientCapabilities::for_form_factor(form_factor);
     let loaded_hosts = load_hosts_store();
     let initial_theme = Theme::parse(loaded_hosts.theme_name());
     let initial_locale = Locale::parse(loaded_hosts.locale_code());
@@ -449,16 +456,8 @@ impl AppState {
       .active_local_project
       .clone()
       .or_else(|| initial_local_projects.first().cloned());
-    let initial_runtime_tab = if is_local_pty_supported() {
-      "local".to_string()
-    } else {
-      "terminals".to_string()
-    };
-    let initial_files_scope = if is_local_fs_supported() {
-      "local".to_string()
-    } else {
-      "remote".to_string()
-    };
+    let initial_runtime_tab = caps.default_runtime_tab().to_string();
+    let initial_files_scope = caps.default_files_scope().to_string();
     let initial_nav = match loaded_hosts.active_host() {
       Some(host) if host.has_token() && host.auto_connect => NavSection::Chat,
       _ => NavSection::Hosts,
@@ -494,7 +493,18 @@ impl AppState {
       quick_terminal_open: use_signal(|| false),
       quick_terminal_height_px: use_signal(|| 280u16),
       dragged_file: use_signal(|| None),
+      form_factor: use_signal(|| form_factor),
     }
+  }
+
+  /// Reactively resolve the active [`ClientCapabilities`] for UI rendering.
+  pub fn capabilities(self) -> ClientCapabilities {
+    ClientCapabilities::for_form_factor((self.form_factor)())
+  }
+
+  /// Non-reactively resolve [`ClientCapabilities`] inside event handlers and async tasks.
+  pub fn peek_capabilities(self) -> ClientCapabilities {
+    ClientCapabilities::for_form_factor(*self.form_factor.peek())
   }
 
   /// Reactively read the composer draft belonging to `session_id`.
@@ -591,7 +601,7 @@ impl AppState {
   /// Toggle the collapsible bottom Quick Local Terminal drawer (`Ctrl+\``), auto-spawning
   /// a shell in the active local project directory when no local session is running yet.
   pub fn toggle_quick_terminal(mut self) {
-    if !is_local_pty_supported() {
+    if !self.peek_capabilities().local_pty {
       return;
     }
     if *self.nav.peek() == NavSection::Runtime {
@@ -624,7 +634,7 @@ impl AppState {
     if trimmed.is_empty() {
       return;
     }
-    if !is_local_pty_supported() || *self.nav.peek() == NavSection::Runtime {
+    if !self.peek_capabilities().local_pty || *self.nav.peek() == NavSection::Runtime {
       self.open_local_terminal_at(trimmed.to_string());
       return;
     }

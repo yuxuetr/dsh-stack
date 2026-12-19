@@ -30,12 +30,7 @@ pub enum LocalPtyEvent {
 
 /// Whether this build target supports in-process local PTY spawning (macOS / Linux Desktop).
 pub const fn is_local_pty_supported() -> bool {
-  cfg!(all(
-    feature = "desktop",
-    unix,
-    not(target_os = "ios"),
-    not(target_os = "android")
-  ))
+  crate::platform::ClientCapabilities::current().local_pty
 }
 
 /// Resolve the default starting directory for new local terminal tabs (`$HOME` fallback to cwd / `/`).
