@@ -7,12 +7,12 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use dioxus_shadcn::Theme;
 use dsh_client_rs::{
-  AgentPresetRow, ApprovalRequestPayload, AskUserQuestionRequestPayload, BundleInfo,
-  ConnectionState, CotTranslationSnapshot, DshClient, HealthStatus, McpManagedServerView,
-  ModelCatalog, PermissionCatalog, PluginInventorySnapshot, RemoteEventDownlinkFrame,
-  ScheduleCatalogEntry, SessionAutoResumeView, SessionCreateRequest, SessionHandoffRecord,
-  SessionListRequest, SessionSummary, WorkspaceFollowFrame, WorkspaceView, parse_pairing_deep_link,
-  redeem_pair_code,
+  AgentPresetRow, ApprovalRequestPayload, AskUserQuestionRequestPayload, BridgeNodeInfo,
+  BundleInfo, ConnectionConfig, ConnectionState, CotTranslationSnapshot, DshClient, HealthStatus,
+  McpManagedServerView, ModelCatalog, PermissionCatalog, PluginInventorySnapshot,
+  RemoteEventDownlinkFrame, ScheduleCatalogEntry, SessionAutoResumeView, SessionCreateRequest,
+  SessionHandoffRecord, SessionListRequest, SessionSummary, WorkspaceFollowFrame, WorkspaceView,
+  parse_pairing_deep_link, redeem_pair_code,
 };
 use uuid::Uuid;
 
@@ -175,6 +175,7 @@ pub struct ServerSnapshot {
   pub auto_resume: Option<SessionAutoResumeView>,
   pub cot_translation: Option<CotTranslationSnapshot>,
   pub active_handoffs: Vec<SessionHandoffRecord>,
+  pub bridge_nodes: Vec<BridgeNodeInfo>,
 }
 
 impl ServerSnapshot {
@@ -472,6 +473,7 @@ pub struct AppState {
   pub dragged_file: Signal<Option<InternalDraggedFile>>,
   pub form_factor: Signal<ClientFormFactor>,
   pub published_handoff_ids: Signal<Vec<String>>,
+  pub active_bridge_node: Signal<Option<(String, String)>>,
 }
 
 impl AppState {
@@ -535,6 +537,7 @@ impl AppState {
       dragged_file: use_signal(|| None),
       form_factor: use_signal(|| form_factor),
       published_handoff_ids: use_signal(Vec::new),
+      active_bridge_node: use_signal(|| None),
     }
   }
 
@@ -1141,6 +1144,7 @@ pub fn disconnect_host(mut state: AppState) {
     old_client.close();
   }
   state.connecting.set(false);
+  state.active_bridge_node.set(None);
   state.connection_state.set(ConnectionState::Disconnected);
   state.snapshot.set(ServerSnapshot::default());
   state.last_error.set(None);
@@ -1204,6 +1208,7 @@ pub async fn connect_host(mut state: AppState, host_id: String) {
 
   state.connecting.set(true);
   state.last_error.set(None);
+  state.active_bridge_node.set(None);
   state.connection_state.set(ConnectionState::Connecting);
   state.snapshot.set(ServerSnapshot::default());
 
@@ -1376,6 +1381,174 @@ pub async fn connect_host(mut state: AppState, host_id: String) {
   );
 }
 
+/// Connect through the active cloud relay host to an online bridged Desktop node (`node_id`),
+/// reusing every existing RPC, file/Git browser, approval flow, and `/api/remote.mux` stream.
+pub async fn connect_bridge_node(
+  mut state: AppState,
+  node_id: String,
+  node_name: String,
+) -> bool {
+  let locale = *state.locale.peek();
+  let relay_host = {
+    let store = state.hosts.peek();
+    store
+      .active_host()
+      .filter(|h| !is_loopback_url(&h.base_url))
+      .or_else(|| store.hosts.iter().find(|h| !is_loopback_url(&h.base_url) && h.has_token()))
+      .or_else(|| store.active_host())
+      .cloned()
+  };
+  let Some(relay) = relay_host else {
+    state.notify(
+      BannerKind::Error,
+      locale.pick("未找到可用的云端中继服务器配置", "No cloud relay host profile available"),
+    );
+    return false;
+  };
+
+  let token = {
+    let trimmed = relay.bearer_token.trim();
+    if trimmed.is_empty() {
+      None
+    } else {
+      Some(trimmed.to_string())
+    }
+  };
+  let cfg = match ConnectionConfig::for_bridge_node(&relay.base_url, &node_id, token) {
+    Ok(c) => c,
+    Err(err) => {
+      state.notify(BannerKind::Error, format!("{err}"));
+      return false;
+    }
+  };
+  let client = match DshClient::new_with_options(cfg, relay.bypass_proxy) {
+    Ok(c) => c,
+    Err(err) => {
+      state.notify(BannerKind::Error, format!("{err}"));
+      return false;
+    }
+  };
+
+  let prev_nodes = state.snapshot.peek().bridge_nodes.clone();
+  let my_seq = state.connection_seq.peek().wrapping_add(1);
+  state.connection_seq.set(my_seq);
+  if let Some(old_client) = state.client.write().take() {
+    old_client.close();
+  }
+
+  state.connecting.set(true);
+  state.last_error.set(None);
+  state.active_bridge_node.set(Some((node_id.clone(), node_name.clone())));
+  state.connection_state.set(ConnectionState::Connecting);
+  state.snapshot.set(ServerSnapshot {
+    bridge_nodes: prev_nodes,
+    ..Default::default()
+  });
+  state.client.set(Some(client.clone()));
+
+  {
+    let mut rx = client.subscribe_connection_state();
+    let mut watcher_state = state;
+    spawn(async move {
+      loop {
+        if *watcher_state.connection_seq.peek() != my_seq {
+          break;
+        }
+        let current = rx.borrow().clone();
+        watcher_state.connection_state.set(current);
+        if rx.changed().await.is_err() {
+          break;
+        }
+      }
+    });
+  }
+
+  match client.healthz().await {
+    Ok(health) => {
+      if *state.connection_seq.peek() != my_seq {
+        return false;
+      }
+      state.snapshot.write().health = Some(health);
+    }
+    Err(err) => {
+      if *state.connection_seq.peek() != my_seq {
+        return false;
+      }
+      let msg = if locale == Locale::EnUs {
+        format!("Desktop node \"{node_name}\" is unreachable via bridge: {err}")
+      } else {
+        format!("无法通过桥接访问桌面节点「{node_name}」：{err}")
+      };
+      state.connecting.set(false);
+      state.connection_state.set(ConnectionState::Failed {
+        error: msg.clone(),
+      });
+      state.last_error.set(Some(msg.clone()));
+      state.notify(BannerKind::Error, msg);
+      return false;
+    }
+  }
+
+  if let Err(err) = client.connect().await {
+    if *state.connection_seq.peek() != my_seq {
+      return false;
+    }
+    let msg = if locale == Locale::EnUs {
+      format!("Bridge WebSocket /api/bridge/mux handshake failed for \"{node_name}\": {err}")
+    } else {
+      format!("桥接节点「{node_name}」实时通道连接失败：{err}")
+    };
+    state.connecting.set(false);
+    state.connection_state.set(ConnectionState::Failed {
+      error: msg.clone(),
+    });
+    state.last_error.set(Some(msg.clone()));
+    state.notify(BannerKind::Error, msg);
+    return false;
+  }
+
+  if *state.connection_seq.peek() != my_seq {
+    return false;
+  }
+
+  refresh_snapshot(state, my_seq).await;
+  if *state.connection_seq.peek() != my_seq {
+    return false;
+  }
+
+  spawn_events_supervisor(state, client.clone(), my_seq);
+  spawn_workspaces_supervisor(state, client.clone(), my_seq);
+  spawn_mcp_supervisor(state, client.clone(), my_seq);
+  spawn_auto_resume_supervisor(state, client, my_seq);
+
+  state.connecting.set(false);
+  state.nav.set(NavSection::Chat);
+  state.notify(
+    BannerKind::Success,
+    if locale == Locale::EnUs {
+      format!("Connected to bridged Desktop node \"{node_name}\" ({node_id})")
+    } else {
+      format!("已远程接管桌面节点「{node_name}」({node_id})")
+    },
+  );
+  true
+}
+
+/// Exit remote Desktop bridge control and reconnect directly to the active cloud host.
+pub async fn disconnect_bridge_node(mut state: AppState) {
+  state.active_bridge_node.set(None);
+  let active_id = state
+    .hosts
+    .peek()
+    .active_host()
+    .map(|h| h.id.clone());
+  if let Some(id) = active_id {
+    connect_host(state, id).await;
+  } else {
+    disconnect_host(state);
+  }
+}
+
 /// Create a new session in the active (or first) remote workspace and switch to `NavSection::Chat`.
 pub async fn create_quick_session(mut state: AppState) {
   let locale = *state.locale.peek();
@@ -1511,15 +1684,24 @@ pub async fn refresh_snapshot(mut state: AppState, expected_seq: u64) {
   refresh_active_handoffs(state, expected_seq).await;
 }
 
-/// Silently refresh active short-TTL session handoff banners (`GET /api/handoff/active`).
+/// Silently refresh active short-TTL session handoff banners (`GET /api/handoff/active`) and
+/// online bridged Desktop nodes (`GET /api/bridge/nodes`) when connected directly to a relay server.
 pub async fn refresh_active_handoffs(mut state: AppState, expected_seq: u64) {
   let Some(client) = state.client.peek().clone() else {
     return;
   };
+  if state.active_bridge_node.peek().is_some() {
+    return;
+  }
   if let Ok(handoffs) = client.list_active_handoffs().await
     && *state.connection_seq.peek() == expected_seq
   {
     state.snapshot.write().active_handoffs = handoffs;
+  }
+  if let Ok(nodes) = client.list_bridge_nodes().await
+    && *state.connection_seq.peek() == expected_seq
+  {
+    state.snapshot.write().bridge_nodes = nodes;
   }
 }
 
@@ -1535,23 +1717,55 @@ pub fn mark_published_handoff(mut state: AppState, handoff_id: String) {
   }
 }
 
-/// Take over an incoming session handoff: focus its session, navigate to Chat, and dismiss it on server.
+/// Take over an incoming session handoff: if it targets a bridged Desktop node, connect through
+/// `/api/bridge/*` first, then focus its session, navigate to Chat, and dismiss it on the relay.
 pub async fn take_over_handoff(mut state: AppState, handoff: SessionHandoffRecord) {
   let target_sid = handoff.session_id.clone();
   let handoff_id = handoff.id.clone();
-  {
-    let mut snap = state.snapshot.write();
-    snap.active_session_id = Some(target_sid.clone());
-    snap.active_handoffs.retain(|h| h.id != handoff_id);
-  }
-  state.nav.set(NavSection::Chat);
+  let target_node_id = handoff.node_id.clone();
+  let target_node_name = handoff
+    .node_name
+    .clone()
+    .or_else(|| target_node_id.clone());
+
+  // Dismiss on the cloud relay before switching clients.
+  state
+    .snapshot
+    .write()
+    .active_handoffs
+    .retain(|h| h.id != handoff_id);
   if let Some(client) = state.client.peek().clone() {
     let _ = client.dismiss_handoff(&handoff_id).await;
-    if let Ok(list) = client.list_sessions(SessionListRequest::default()).await {
-      let mut snap = state.snapshot.write();
-      snap.sessions = list.items;
-      snap.active_session_id = Some(target_sid);
+  }
+
+  let is_already_on_local = state
+    .hosts
+    .peek()
+    .active_host()
+    .is_some_and(|h| is_loopback_url(&h.base_url));
+  if let Some(nid) = target_node_id
+    && !is_already_on_local
+    && state
+      .active_bridge_node
+      .peek()
+      .as_ref()
+      .map(|(cur, _)| cur.as_str())
+      != Some(nid.as_str())
+  {
+    let nname = target_node_name.unwrap_or_else(|| nid.clone());
+    if !connect_bridge_node(state, nid, nname).await {
+      return;
     }
+  }
+
+  state.snapshot.write().active_session_id = Some(target_sid.clone());
+  state.nav.set(NavSection::Chat);
+  if let Some(client) = state.client.peek().clone()
+    && let Ok(list) = client.list_sessions(SessionListRequest::default()).await
+  {
+    let mut snap = state.snapshot.write();
+    snap.sessions = list.items;
+    snap.active_session_id = Some(target_sid);
   }
 }
 

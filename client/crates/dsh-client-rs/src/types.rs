@@ -4516,6 +4516,41 @@ pub struct PairRedeemResponse {
   pub handoff: Option<SessionHandoffRecord>,
 }
 
+// ============================================================================
+// Desktop Bridge Remote Control (`/api/bridge/*`)
+// ============================================================================
+
+/// Redacted metadata for one online Desktop node connected via `/api/bridge/agent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeNodeInfo {
+  pub node_id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub platform: String,
+  #[serde(default)]
+  pub workspace: Option<String>,
+  #[serde(default)]
+  pub connected_at: String,
+  #[serde(default)]
+  pub last_seen_at: String,
+  #[serde(default)]
+  pub expires_at: Option<String>,
+  #[serde(default)]
+  pub active_streams: usize,
+}
+
+/// Wire envelope returned by `GET /api/bridge/nodes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeNodesResponse {
+  #[serde(default)]
+  pub ok: bool,
+  #[serde(default)]
+  pub nodes: Vec<BridgeNodeInfo>,
+}
+
 /// Validated fields parsed from a `dsh://pair?...` deep link (never carries a permanent token).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPairingLink {

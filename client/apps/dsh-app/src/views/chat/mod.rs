@@ -58,8 +58,12 @@ use crate::composer::{
   ComposerTrigger, apply_completion, detect_composer_trigger, parse_leading_slash_command,
 };
 use crate::download;
-use crate::hosts::ComposerSendMode;
+use crate::hosts::{ComposerSendMode, is_loopback_url};
 use crate::i18n::{CopyKey, Locale};
+use crate::local_agent::{
+  DEFAULT_BRIDGE_TTL_SECONDS, StartDesktopBridgeRequest, probe_desktop_bridge,
+  start_desktop_bridge, stop_desktop_bridge,
+};
 use crate::local_fs::read_local_file_bytes;
 use crate::state::{AppState, BannerKind, NavSection, append_mention_to_draft};
 use crate::transcript::{
@@ -769,6 +773,168 @@ pub fn ChatView() -> Element {
       state.clear_draft_for_session(Some(&sid));
       completion_dismissed_draft.set(None);
       handoff_dialog_open.set(true);
+      return;
+    }
+
+    // Client-side `/rc [on|off|status]` slash command manages Desktop Remote Control Bridge.
+    if staged_quotes.is_empty()
+      && ready_receipts.is_empty()
+      && parse_leading_slash_command(&text).is_some_and(|cmd| cmd.eq_ignore_ascii_case("rc"))
+    {
+      state.clear_draft_for_session(Some(&sid));
+      completion_dismissed_draft.set(None);
+      let arg = text
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("status")
+        .to_ascii_lowercase();
+      let loc = *state.locale.peek();
+      if !state.peek_capabilities().local_agent_host {
+        state.notify(
+          BannerKind::Info,
+          loc.pick(
+            "/rc 远程控制桥接仅可在 macOS / Linux 桌面端开启；请在手机「节点」页选择在线桌面节点。",
+            "/rc remote control bridge runs on macOS / Linux Desktop; select an online desktop node from the Nodes page on Mobile.",
+          ),
+        );
+        return;
+      }
+      let projects = state.local_projects.peek().clone();
+      let ws_dir = state.active_local_project.peek().clone();
+      let relay_host = state
+        .hosts
+        .peek()
+        .hosts
+        .iter()
+        .find(|h| !is_loopback_url(&h.base_url) && h.has_token())
+        .cloned();
+      spawn(async move {
+        match arg.as_str() {
+          "on" | "start" => {
+            let Some(relay) = relay_host else {
+              state.notify(
+                BannerKind::Error,
+                loc.pick(
+                  "请先在「服务器」页保存一个带 Token 的公网云端服务器，再运行 /rc on。",
+                  "Save a remote cloud server profile with a Bearer token in Hosts before running /rc on.",
+                ),
+              );
+              return;
+            };
+            let req = StartDesktopBridgeRequest {
+              relay_url: relay.base_url.clone(),
+              relay_token: relay.bearer_token.clone(),
+              node_id: None,
+              node_name: None,
+              workspace_dir: ws_dir,
+              ttl_seconds: DEFAULT_BRIDGE_TTL_SECONDS,
+              caffeinate: true,
+            };
+            let res = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-rc-on".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(start_desktop_bridge(&projects, &req));
+                  });
+                rx.await
+                  .unwrap_or_else(|_| Err("Remote control worker cancelled".to_string()))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                start_desktop_bridge(&projects, &req)
+              }
+            };
+            match res {
+              Ok(st) => {
+                let lbl = st.node_name.or(st.node_id).unwrap_or_default();
+                let exp = st.expires_at.unwrap_or_else(|| "4h".to_string());
+                state.notify(
+                  BannerKind::Success,
+                  if loc == Locale::EnUs {
+                    format!("Remote Control ON ({lbl}) via {} · expires {exp}. Run /handoff to send this session to Mobile.", relay.base_url)
+                  } else {
+                    format!("远程控制已开启（{lbl}，经由 {}，到期 {exp}）。输入 /handoff 即可把当前 Mac 会话推送到手机。", relay.base_url)
+                  },
+                );
+              }
+              Err(err) => state.notify(BannerKind::Error, err),
+            }
+          }
+          "off" | "stop" => {
+            let res = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-rc-off".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(stop_desktop_bridge(&projects));
+                  });
+                rx.await
+                  .unwrap_or_else(|_| Err("Remote control stop cancelled".to_string()))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                stop_desktop_bridge(&projects)
+              }
+            };
+            match res {
+              Ok(_) => state.notify(
+                BannerKind::Info,
+                loc.pick("已关闭手机远程控制桥接 (/rc off)", "Remote Control bridge disabled (/rc off)"),
+              ),
+              Err(err) => state.notify(BannerKind::Error, err),
+            }
+          }
+          _ => {
+            let st = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-rc-status".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(probe_desktop_bridge(&projects));
+                  });
+                rx.await.unwrap_or_default()
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                probe_desktop_bridge(&projects)
+              }
+            };
+            if st.running {
+              let lbl = st.node_name.or(st.node_id).unwrap_or_default();
+              let relay = st.relay_url.unwrap_or_default();
+              let exp = st.expires_at.unwrap_or_default();
+              let conn = if st.connected {
+                loc.pick("在线", "online")
+              } else {
+                loc.pick("重连中", "reconnecting")
+              };
+              state.notify(
+                BannerKind::Info,
+                if loc == Locale::EnUs {
+                  format!("Remote Control: {conn} ({lbl} -> {relay}, expires {exp}). Use `/rc off` to stop.")
+                } else {
+                  format!("远程控制状态：{conn}（{lbl} -> {relay}，到期 {exp}）。输入 `/rc off` 可立即断开。")
+                },
+              );
+            } else {
+              state.notify(
+                BannerKind::Info,
+                loc.pick(
+                  "远程控制桥接当前未开启。输入 `/rc on` 即可开启手机远程接管本机 Mac 会话。",
+                  "Remote Control bridge is OFF. Run `/rc on` to allow Mobile takeover of local Mac sessions.",
+                ),
+              );
+            }
+          }
+        }
+      });
       return;
     }
     let final_text = if staged_quotes.is_empty() {

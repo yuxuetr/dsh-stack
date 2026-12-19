@@ -2326,6 +2326,17 @@ impl DshClient {
     let url = self.config.path_url("/api/handoff/pair-code");
     self.http.post_json(url, request).await
   }
+
+  // -------------------------------------------------------------------------
+  // Desktop Bridge Discovery (`/api/bridge/nodes`)
+  // -------------------------------------------------------------------------
+
+  /// List online Desktop nodes currently bridged to this relay server (`GET /api/bridge/nodes`).
+  pub async fn list_bridge_nodes(&self) -> Result<Vec<BridgeNodeInfo>> {
+    let url = self.config.path_url("/api/bridge/nodes");
+    let resp: BridgeNodesResponse = self.http.get_json(url).await?;
+    Ok(resp.nodes)
+  }
 }
 
 /// Redeem a 60s single-use pairing code anonymously against `server_url` (`POST /api/handoff/redeem`)

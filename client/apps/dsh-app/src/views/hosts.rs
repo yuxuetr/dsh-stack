@@ -10,7 +10,7 @@ use dioxus_shadcn::{
   Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, InputSize, Label,
   Separator, Status, StatusSize, StatusVariant, Switch, SwitchSize,
 };
-use dsh_client_rs::{ConnectionState, OpsDiskStats, OpsStatusResponse};
+use dsh_client_rs::{BridgeNodeInfo, ConnectionState, OpsDiskStats, OpsStatusResponse};
 
 use crate::desktop;
 use crate::hosts::{
@@ -20,12 +20,14 @@ use crate::hosts::{
 use crate::i18n::{CopyKey, Locale};
 use crate::ime_input::Input;
 use crate::local_agent::{
-  LocalAgentStatus, probe_local_agent, read_local_agent_token, start_local_agent,
-  stop_local_agent, upsert_local_agent_host_profile,
+  DEFAULT_BRIDGE_TTL_SECONDS, DesktopBridgeStatus, LocalAgentStatus, StartDesktopBridgeRequest,
+  probe_desktop_bridge, probe_local_agent, read_local_agent_token, start_desktop_bridge,
+  start_local_agent, stop_desktop_bridge, stop_local_agent, upsert_local_agent_host_profile,
 };
 use crate::state::{
-  AppState, BannerKind, NavSection, apply_pairing_deep_link, connect_host,
-  connection_state_label_for, disconnect_host, logout_web_host, refresh_snapshot,
+  AppState, BannerKind, NavSection, apply_pairing_deep_link, connect_bridge_node, connect_host,
+  connection_state_label_for, disconnect_bridge_node, disconnect_host, logout_web_host,
+  refresh_snapshot,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -158,31 +160,39 @@ pub fn HostsView() -> Element {
   let local_agent_status = use_signal(|| None::<LocalAgentStatus>);
   let local_agent_busy = use_signal(|| false);
   let local_agent_err = use_signal(|| None::<String>);
+  let bridge_status = use_signal(|| None::<DesktopBridgeStatus>);
+  let bridge_busy = use_signal(|| false);
+  let bridge_err = use_signal(|| None::<String>);
+  let mut bridge_caffeinate = use_signal(|| true);
 
   let refresh_local_agent = move || {
     if !state.peek_capabilities().local_agent_host || cfg!(test) {
       return;
     }
     let mut st_sig = local_agent_status;
+    let mut br_sig = bridge_status;
     let projects = state.local_projects.peek().clone();
     spawn(async move {
-      let probed = {
+      let (probed, br_probed) = {
         #[cfg(not(target_arch = "wasm32"))]
         {
           let (tx, rx) = tokio::sync::oneshot::channel();
           let _ = std::thread::Builder::new()
             .name("dsh-local-agent-probe".to_string())
             .spawn(move || {
-              let _ = tx.send(probe_local_agent(&projects));
+              let la = probe_local_agent(&projects);
+              let br = probe_desktop_bridge(&projects);
+              let _ = tx.send((la, br));
             });
           rx.await.unwrap_or_default()
         }
         #[cfg(target_arch = "wasm32")]
         {
-          probe_local_agent(&projects)
+          (probe_local_agent(&projects), probe_desktop_bridge(&projects))
         }
       };
       st_sig.set(Some(probed));
+      br_sig.set(Some(br_probed));
     });
   };
 
@@ -506,6 +516,31 @@ pub fn HostsView() -> Element {
         }
       }
 
+      // Online Bridged Desktop Nodes discovered via the active cloud relay (`GET /api/bridge/nodes`)
+      {
+        let active_bridge = state.active_bridge_node.read().clone();
+        if !snap.bridge_nodes.is_empty() || active_bridge.is_some() {
+          rsx! {
+            OnlineBridgeNodesCard {
+              nodes: snap.bridge_nodes.clone(),
+              active_bridge,
+              on_connect_node: move |(nid, nname): (String, String)| {
+                spawn(async move {
+                  let _ = connect_bridge_node(state, nid, nname).await;
+                });
+              },
+              on_return_cloud: move |_| {
+                spawn(async move {
+                  disconnect_bridge_node(state).await;
+                });
+              },
+            }
+          }
+        } else {
+          rsx! {}
+        }
+      }
+
       // Optional Desktop Loopback Local Agent Node (127.0.0.1)
       if caps.local_agent_host {
         {
@@ -745,6 +780,212 @@ pub fn HostsView() -> Element {
                       "提示：尚未检测到 DEEPSEEK_API_KEY，可在 ~/.local/share/dsh-local-agent/local.env 中配置或在连接后于「设置 -> 凭证管理」录入。",
                       "Tip: DEEPSEEK_API_KEY was not detected yet. Add it in ~/.local/share/dsh-local-agent/local.env or under Settings -> Credentials after connecting.",
                     )}
+                  }
+                }
+              }
+
+              // Opt-in Outbound WSS Remote Control Bridge (`/rc`) for mobile takeover of Mac projects
+              {
+                let br = bridge_status.read().clone().unwrap_or_default();
+                let br_err = bridge_err.read().clone();
+                let relay_candidate = store
+                  .hosts
+                  .iter()
+                  .find(|h| !is_loopback_url(&h.base_url) && h.has_token())
+                  .cloned();
+                let relay_label = relay_candidate
+                  .as_ref()
+                  .map(|h| format!("{} ({})", h.name, h.base_url));
+                rsx! {
+                  CardContent { class: "border-t border-border p-4 pt-3 sm:p-5 sm:pt-3 space-y-2.5",
+                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                      div { class: "flex flex-wrap items-center gap-2",
+                        span { class: "text-xs font-semibold text-foreground",
+                          {locale.pick("手机远程接管桥接 (/rc)", "Mobile Remote Control Bridge (/rc)")}
+                        }
+                        Badge {
+                          variant: if br.connected {
+                            BadgeVariant::Success
+                          } else if br.running {
+                            BadgeVariant::Warning
+                          } else {
+                            BadgeVariant::Secondary
+                          },
+                          style: BadgeStyle::Soft,
+                          size: BadgeSize::Xs,
+                          if br.connected {
+                            {locale.pick("远程已在线", "Remote Online")}
+                          } else if br.running {
+                            {locale.pick("重连中", "Reconnecting")}
+                          } else {
+                            {locale.pick("未开启", "Off")}
+                          }
+                        }
+                        if let Some(nid) = &br.node_id {
+                          span { class: "dsh-mono text-[11px] text-muted-foreground", "{nid}" }
+                        }
+                        if br.caffeinate {
+                          Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+                            "caffeinate -i"
+                          }
+                        }
+                      }
+
+                      div { class: "flex flex-wrap items-center gap-2",
+                        if !br.running {
+                          label { class: "inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer",
+                            input {
+                              r#type: "checkbox",
+                              checked: bridge_caffeinate(),
+                              onchange: move |evt| bridge_caffeinate.set(evt.checked()),
+                            }
+                            {locale.pick("防空闲休眠 (保持锁屏)", "Prevent idle sleep")}
+                          }
+                          Button {
+                            variant: ButtonVariant::Primary,
+                            size: ButtonSize::Xs,
+                            class: "whitespace-nowrap shrink-0",
+                            loading: bridge_busy(),
+                            disabled: bridge_busy() || relay_candidate.is_none(),
+                            onclick: move |_| {
+                              let Some(relay) = relay_candidate.clone() else {
+                                return;
+                              };
+                              let mut busy_sig = bridge_busy;
+                              let mut br_sig = bridge_status;
+                              let mut err_sig = bridge_err;
+                              let projects = state.local_projects.peek().clone();
+                              let ws_dir = state.active_local_project.peek().clone();
+                              let use_caff = *bridge_caffeinate.peek();
+                              busy_sig.set(true);
+                              err_sig.set(None);
+                              spawn(async move {
+                                let req = StartDesktopBridgeRequest {
+                                  relay_url: relay.base_url.clone(),
+                                  relay_token: relay.bearer_token.clone(),
+                                  node_id: None,
+                                  node_name: None,
+                                  workspace_dir: ws_dir,
+                                  ttl_seconds: DEFAULT_BRIDGE_TTL_SECONDS,
+                                  caffeinate: use_caff,
+                                };
+                                let res = {
+                                  #[cfg(not(target_arch = "wasm32"))]
+                                  {
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    let _ = std::thread::Builder::new()
+                                      .name("dsh-bridge-start".to_string())
+                                      .spawn(move || {
+                                        let _ = tx.send(start_desktop_bridge(&projects, &req));
+                                      });
+                                    rx.await.unwrap_or_else(|_| {
+                                      Err("Desktop bridge worker cancelled".to_string())
+                                    })
+                                  }
+                                  #[cfg(target_arch = "wasm32")]
+                                  {
+                                    start_desktop_bridge(&projects, &req)
+                                  }
+                                };
+                                let loc = *state.locale.peek();
+                                match res {
+                                  Ok(st) => {
+                                    let label = st.node_name.clone().or(st.node_id.clone()).unwrap_or_default();
+                                    br_sig.set(Some(st));
+                                    state.notify(
+                                      BannerKind::Success,
+                                      if loc == Locale::EnUs {
+                                        format!("Remote Control bridge enabled ({label}); expires in 4h")
+                                      } else {
+                                        format!("已开启手机远程接管桥接（{label}，4 小时自动断开）")
+                                      },
+                                    );
+                                  }
+                                  Err(err) => err_sig.set(Some(err)),
+                                }
+                                busy_sig.set(false);
+                              });
+                            },
+                            {locale.pick("开启远程控制", "Enable Remote Control")}
+                          }
+                        } else {
+                          Button {
+                            variant: ButtonVariant::Destructive,
+                            size: ButtonSize::Xs,
+                            class: "whitespace-nowrap shrink-0",
+                            loading: bridge_busy(),
+                            disabled: bridge_busy(),
+                            onclick: move |_| {
+                              let mut busy_sig = bridge_busy;
+                              let mut br_sig = bridge_status;
+                              let mut err_sig = bridge_err;
+                              let projects = state.local_projects.peek().clone();
+                              busy_sig.set(true);
+                              err_sig.set(None);
+                              spawn(async move {
+                                let res = {
+                                  #[cfg(not(target_arch = "wasm32"))]
+                                  {
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    let _ = std::thread::Builder::new()
+                                      .name("dsh-bridge-stop".to_string())
+                                      .spawn(move || {
+                                        let _ = tx.send(stop_desktop_bridge(&projects));
+                                      });
+                                    rx.await.unwrap_or_else(|_| {
+                                      Err("Desktop bridge stop worker cancelled".to_string())
+                                    })
+                                  }
+                                  #[cfg(target_arch = "wasm32")]
+                                  {
+                                    stop_desktop_bridge(&projects)
+                                  }
+                                };
+                                let loc = *state.locale.peek();
+                                match res {
+                                  Ok(st) => {
+                                    br_sig.set(Some(st));
+                                    state.notify(
+                                      BannerKind::Info,
+                                      loc.pick("已关闭手机远程控制桥接", "Disabled Remote Control bridge"),
+                                    );
+                                  }
+                                  Err(err) => err_sig.set(Some(err)),
+                                }
+                                busy_sig.set(false);
+                              });
+                            },
+                            {locale.pick("关闭远程控制", "Disable Remote Control")}
+                          }
+                        }
+                      }
+                    }
+
+                    div { class: "text-[11px] text-muted-foreground",
+                      if br.running {
+                        if is_en {
+                          "Active outbound tunnel via {br.relay_url.as_deref().unwrap_or(\"relay\")}. Auto-disconnects at {br.expires_at.as_deref().unwrap_or(\"TTL\")} or when DSH Desktop quits."
+                        } else {
+                          "已建立出站加密隧道至 {br.relay_url.as_deref().unwrap_or(\"云端中继\")}（到期时间：{br.expires_at.as_deref().unwrap_or(\"4h\")}，退出桌面端自动断开）。"
+                        }
+                      } else if let Some(lbl) = relay_label {
+                        if is_en {
+                          "Keep Local Agent on 127.0.0.1 only; opt in to bridge via {lbl} so your iPhone can control Mac sessions over 5G/Wi-Fi with zero VPN conflict."
+                        } else {
+                          "本机 Agent 始终仅监听 127.0.0.1；显式开启后将主动出站连接 {lbl}，手机通过 5G/Wi-Fi 即可接管 Mac 本地项目（不占 iOS VPN 槽位）。"
+                        }
+                      } else {
+                        {locale.pick(
+                          "请先在下方配置并保存一个带 Token 的公网云端服务器，即可开启出站远程控制桥接。",
+                          "Configure a remote cloud server profile with a Bearer token below to enable outbound Remote Control bridging.",
+                        )}
+                      }
+                    }
+                    if let Some(err) = br_err.or(br.last_error) {
+                      Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-2.5",
+                        AlertDescription { class: "text-xs break-all", "{err}" }
+                      }
+                    }
                   }
                 }
               }
@@ -2130,6 +2371,116 @@ pub fn OpsStatusCardBody(status: OpsStatusResponse, locale: Locale) -> Element {
                   }
                 }
                 span { class: "dsh-mono text-muted-foreground shrink-0", "{item.ts}" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Discovered online bridged Desktop nodes panel for Mobile / Web / cross-device one-tap takeover.
+#[component]
+pub fn OnlineBridgeNodesCard(
+  nodes: Vec<BridgeNodeInfo>,
+  active_bridge: Option<(String, String)>,
+  on_connect_node: EventHandler<(String, String)>,
+  on_return_cloud: EventHandler<()>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let is_en = locale == Locale::EnUs;
+
+  rsx! {
+    Card { class: "border-primary/40 shadow-none",
+      CardHeader { class: "p-4 pb-2 sm:p-5 sm:pb-2",
+        div { class: "flex flex-wrap items-center justify-between gap-2",
+          div { class: "flex flex-wrap items-center gap-2",
+            CardTitle { class: "text-base",
+              {locale.pick("在线远程桌面节点", "Online Bridged Desktop Nodes")}
+            }
+            Badge { variant: BadgeVariant::Success, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+              if is_en { "{nodes.len()} online" } else { "{nodes.len()} 台在线" }
+            }
+          }
+          if let Some((_, active_name)) = &active_bridge {
+            div { class: "flex items-center gap-2",
+              Badge { variant: BadgeVariant::Default, style: BadgeStyle::Solid, size: BadgeSize::Xs,
+                if is_en { "Controlling: {active_name}" } else { "正在操控：{active_name}" }
+              }
+              Button {
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                onclick: move |_| on_return_cloud.call(()),
+                {locale.pick("返回云端服务器", "Return to Cloud Server")}
+              }
+            }
+          }
+        }
+        CardDescription { class: "text-xs",
+          {locale.pick(
+            "以下桌面端已通过出站加密隧道接入当前中继服务器，一键切换即可在手机上操控电脑本地项目会话、审批工具与查看 Git Diff。",
+            "Desktop workstations bridged via outbound encrypted tunnel to this relay. Tap to live-control local Mac/Linux sessions, approve tools, and inspect Git diffs.",
+          )}
+        }
+      }
+      CardContent { class: "p-4 pt-2 sm:p-5 sm:pt-2 space-y-2",
+        for node in nodes.iter() {
+          {
+            let nid = node.node_id.clone();
+            let display = if node.name.trim().is_empty() {
+              node.node_id.clone()
+            } else {
+              node.name.clone()
+            };
+            let is_active = active_bridge
+              .as_ref()
+              .is_some_and(|(cur_id, _)| cur_id == &node.node_id);
+            let nid_click = nid.clone();
+            let name_click = display.clone();
+            rsx! {
+              div {
+                key: "bridge-node-{nid}",
+                class: "flex flex-col gap-2 rounded-md border border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between",
+                div { class: "min-w-0 space-y-0.5",
+                  div { class: "flex flex-wrap items-center gap-1.5",
+                    Status { variant: StatusVariant::Success, size: StatusSize::Sm }
+                    span { class: "text-sm font-semibold text-foreground", "{display}" }
+                    Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs, class: "dsh-mono",
+                      "{node.platform}"
+                    }
+                    span { class: "dsh-mono text-[11px] text-muted-foreground", "{nid}" }
+                  }
+                  if let Some(ws) = &node.workspace {
+                    div { class: "truncate dsh-mono text-[11px] text-muted-foreground", "{ws}" }
+                  }
+                  if let Some(exp) = &node.expires_at {
+                    div { class: "text-[10px] text-muted-foreground",
+                      if is_en { "Expires: {exp}" } else { "自动断开：{exp}" }
+                    }
+                  }
+                }
+                div { class: "flex shrink-0 items-center gap-1.5",
+                  if is_active {
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      onclick: move |_| on_return_cloud.call(()),
+                      {locale.pick("切回云端", "Return to Cloud")}
+                    }
+                  } else {
+                    Button {
+                      variant: ButtonVariant::Primary,
+                      size: ButtonSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      onclick: move |_| on_connect_node.call((nid_click.clone(), name_click.clone())),
+                      {locale.pick("远程接管", "Control Node")}
+                    }
+                  }
+                }
               }
             }
           }

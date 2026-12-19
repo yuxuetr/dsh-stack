@@ -3334,4 +3334,77 @@ flowchart LR
       "leaked CJK in en-US Handoff / Pairing UI"
     );
   }
+
+  #[test]
+  fn ssr_renders_online_bridge_nodes_and_desktop_rc_controls_in_both_locales() {
+    use crate::i18n::Locale;
+    use crate::platform::ClientFormFactor;
+    use crate::views::hosts::{HostsView, OnlineBridgeNodesCard};
+    use dsh_client_rs::BridgeNodeInfo;
+
+    let sample_nodes = vec![BridgeNodeInfo {
+      node_id: "mac-studio".to_string(),
+      name: "Work Mac".to_string(),
+      platform: "darwin".to_string(),
+      workspace: Some("/Users/dev/project".to_string()),
+      connected_at: "2026-12-19T10:00:00Z".to_string(),
+      last_seen_at: "2026-12-19T10:05:00Z".to_string(),
+      expires_at: Some("2026-12-19T14:00:00Z".to_string()),
+      active_streams: 1,
+    }];
+
+    fn render_bridge_surface(
+      ff: ClientFormFactor,
+      loc: Locale,
+      nodes: Vec<BridgeNodeInfo>,
+    ) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(form_factor, target, ns): (ClientFormFactor, Locale, Vec<BridgeNodeInfo>)| {
+          let mut state = AppState::init_with_form_factor(form_factor);
+          state.locale.set(target);
+          if target == Locale::EnUs {
+            let mut store = state.hosts.peek().clone();
+            for host in &mut store.hosts {
+              host.name = "Cloud Relay".to_string();
+              host.notes = "Primary node".to_string();
+            }
+            state.hosts.set(store);
+          }
+          state.snapshot.write().bridge_nodes = ns.clone();
+          provide_context(state);
+          rsx! {
+            OnlineBridgeNodesCard {
+              nodes: ns,
+              active_bridge: Some(("mac-studio".to_string(), "Work Mac".to_string())),
+              on_connect_node: move |_| {},
+              on_return_cloud: move |_| {},
+            }
+            HostsView {}
+          }
+        },
+        (ff, loc, nodes),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let desk_zh = render_bridge_surface(ClientFormFactor::Desktop, Locale::ZhCn, sample_nodes.clone());
+    assert!(desk_zh.contains("手机远程接管桥接 (/rc)"), "Desktop Hosts must expose /rc bridge controls");
+    assert!(desk_zh.contains("开启远程控制"), "Desktop Hosts must show Enable Remote Control CTA");
+    assert!(desk_zh.contains("在线远程桌面节点"), "Hosts must list online bridged desktop nodes");
+    assert!(desk_zh.contains("Work Mac"), "Missing bridged node name");
+
+    let mob_en = render_bridge_surface(ClientFormFactor::Mobile, Locale::EnUs, sample_nodes);
+    assert!(mob_en.contains("Online Bridged Desktop Nodes"));
+    assert!(mob_en.contains("Return to Cloud Server"));
+    assert!(!mob_en.contains("Local Agent Node"), "Mobile must hide Desktop Local Agent host card");
+    let scrubbed = mob_en
+      .replace("简体中文", "")
+      .replace("EN / 中", "")
+      .replace("中 / EN", "");
+    assert!(
+      !scrubbed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US Mobile Bridge Nodes / Hosts UI"
+    );
+  }
 }

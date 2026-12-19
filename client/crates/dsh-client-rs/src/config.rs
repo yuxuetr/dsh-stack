@@ -38,10 +38,11 @@ impl ReconnectPolicy {
   }
 }
 
-/// Connection parameters for one DSH API Server instance.
+/// Connection parameters for one DSH API Server instance (direct or bridged Desktop node).
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
   base_url: Url,
+  mux_url_override: Option<Url>,
   bearer_token: Option<String>,
   reconnect: ReconnectPolicy,
   bypass_proxy: bool,
@@ -86,10 +87,68 @@ impl ConnectionConfig {
 
     Ok(Self {
       base_url: url,
+      mux_url_override: None,
       bearer_token: normalized_token,
       reconnect: ReconnectPolicy::default(),
       bypass_proxy: false,
     })
+  }
+
+  /// Build a [`ConnectionConfig`] targeting an online bridged Desktop node (`node_id`) via a
+  /// public `dsh-server` relay.
+  ///
+  /// Routes all HTTP RPCs, binary uploads, Git, Changes, and `/healthz` through
+  /// `<relay_base>/api/bridge/proxy/<node_id>/*` and WebSocket `/api/remote.mux` frames through
+  /// `ws(s)://<relay_host><base_path>/api/bridge/mux?node=<node_id>`, reusing every existing
+  /// `DshClient` method with zero protocol duplication across Native Bearer and Web Cookie clients.
+  pub fn for_bridge_node(
+    relay_base_url: impl AsRef<str>,
+    node_id: &str,
+    bearer_token: Option<String>,
+  ) -> Result<Self> {
+    let clean_node = node_id.trim();
+    if clean_node.is_empty()
+      || clean_node.len() > 64
+      || !clean_node
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+      return Err(DshError::InvalidConfig(format!(
+        "invalid bridge node_id {node_id:?}"
+      )));
+    }
+    let relay = Self::new(relay_base_url, bearer_token.clone())?;
+    let proxy_base = relay.path_url(&format!("/api/bridge/proxy/{clean_node}"));
+    let mut mux_url = relay.path_url("/api/bridge/mux");
+    mux_url.query_pairs_mut().append_pair("node", clean_node);
+    let ws_scheme = match mux_url.scheme() {
+      "https" => "wss",
+      "http" => "ws",
+      other => {
+        return Err(DshError::InvalidConfig(format!(
+          "unsupported relay scheme for bridge mux: {other:?}"
+        )));
+      }
+    };
+    mux_url
+      .set_scheme(ws_scheme)
+      .map_err(|()| DshError::InvalidConfig("failed to switch bridge mux scheme".to_string()))?;
+
+    let mut cfg = Self::new(proxy_base.as_str(), bearer_token)?;
+    cfg.mux_url_override = Some(mux_url);
+    Ok(cfg)
+  }
+
+  /// Override the WebSocket multiplexer endpoint URL (`ws://` or `wss://`).
+  pub fn with_mux_url(mut self, url: Url) -> Result<Self> {
+    if !matches!(url.scheme(), "ws" | "wss") || url.host_str().is_none() {
+      return Err(DshError::InvalidConfig(format!(
+        "mux_url must use ws or wss scheme with host, got {:?}",
+        url.as_str()
+      )));
+    }
+    self.mux_url_override = Some(url);
+    Ok(self)
   }
 
   /// Override the default reconnection policy.
@@ -234,8 +293,11 @@ impl ConnectionConfig {
     Ok(url)
   }
 
-  /// WebSocket URL (`ws://` or `wss://`) for `/api/remote.mux`.
+  /// WebSocket URL (`ws://` or `wss://`) for `/api/remote.mux` (or the configured bridge mux override).
   pub fn ws_mux_url(&self) -> Result<Url> {
+    if let Some(override_url) = &self.mux_url_override {
+      return Ok(override_url.clone());
+    }
     let mut url = self.path_url(REMOTE_STREAM_MUX_PATH);
     let ws_scheme = match url.scheme() {
       "https" => "wss",
@@ -337,5 +399,32 @@ mod tests {
     assert_eq!(policy.delay_for_attempt(3), Duration::from_millis(2000));
     assert_eq!(policy.delay_for_attempt(4), Duration::from_millis(4000));
     assert_eq!(policy.delay_for_attempt(10), Duration::from_millis(4000));
+  }
+
+  #[test]
+  fn builds_bridged_node_proxy_and_mux_urls() {
+    let cfg = ConnectionConfig::for_bridge_node(
+      "https://dsh.example.dev/sub/",
+      "mac-studio",
+      Some("relay-token".to_string()),
+    )
+    .expect("valid bridge node config");
+
+    assert_eq!(
+      cfg.healthz_url().as_str(),
+      "https://dsh.example.dev/sub/api/bridge/proxy/mac-studio/healthz"
+    );
+    assert_eq!(
+      cfg.rpc_url("session/list").unwrap().as_str(),
+      "https://dsh.example.dev/sub/api/bridge/proxy/mac-studio/api/session/list"
+    );
+    assert_eq!(
+      cfg.ws_mux_url().unwrap().as_str(),
+      "wss://dsh.example.dev/sub/api/bridge/mux?node=mac-studio"
+    );
+    assert_eq!(cfg.bearer_token(), Some("relay-token"));
+
+    assert!(ConnectionConfig::for_bridge_node("https://dsh.example.dev", "../evil", None).is_err());
+    assert!(ConnectionConfig::for_bridge_node("https://dsh.example.dev", "bad id", None).is_err());
   }
 }

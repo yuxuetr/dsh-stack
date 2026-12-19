@@ -14,7 +14,9 @@ use dsh_client_rs::{
 };
 
 use crate::clipboard;
+use crate::hosts::is_loopback_url;
 use crate::i18n::{CopyKey, Locale};
+use crate::local_agent::probe_desktop_bridge;
 use crate::state::{AppState, BannerKind, mark_published_handoff};
 use crate::views::im_bots::qr_svg_geometry;
 
@@ -1027,19 +1029,22 @@ pub fn SessionHandoffDialog(
     let Some(st) = state else {
       return;
     };
-    let Some(client) = st.client.peek().clone() else {
+    let Some(active_client) = st.client.peek().clone() else {
       return;
     };
-    let server_base = st
+    let active_host = st.hosts.peek().active_host().cloned();
+    let cloud_relay_host = st
       .hosts
       .peek()
-      .active_host()
-      .map(|h| h.base_url.clone())
-      .unwrap_or_default();
+      .hosts
+      .iter()
+      .find(|h| !is_loopback_url(&h.base_url) && h.has_token())
+      .cloned();
+    let local_projects = st.local_projects.peek().clone();
     let sid = sid_trigger.clone();
     let title = title_trigger.clone();
-    let nid = node_id_trigger.clone();
-    let nname = node_name_trigger.clone();
+    let explicit_nid = node_id_trigger.clone();
+    let explicit_nname = node_name_trigger.clone();
     let existing_hid = active_handoff.peek().as_ref().map(|h| h.id.clone());
 
     busy.set(true);
@@ -1047,20 +1052,60 @@ pub fn SessionHandoffDialog(
     pair_note.set(None);
     spawn(async move {
       let loc = *st.locale.peek();
+
+      // If Desktop is currently driving its loopback Local Agent and Desktop Bridge (`/rc`) is
+      // online, publish the handoff & pairing code against the cloud relay carrying `node_id`
+      // so the phone signed in to the cloud relay can jump straight into this Mac local session.
+      let mut target_client = active_client.clone();
+      let mut owns_temp_client = false;
+      let mut server_base = active_host
+        .as_ref()
+        .map(|h| h.base_url.clone())
+        .unwrap_or_default();
+      let mut effective_nid = explicit_nid.clone();
+      let mut effective_nname = explicit_nname.clone();
+
+      if active_host
+        .as_ref()
+        .is_some_and(|h| is_loopback_url(&h.base_url))
+      {
+        let br = probe_desktop_bridge(&local_projects);
+        if br.connected
+          && let Some(br_nid) = br.node_id.clone()
+          && let Some(relay) = cloud_relay_host.as_ref()
+          && let Ok(relay_cli) = relay.build_client()
+        {
+          target_client = relay_cli;
+          owns_temp_client = true;
+          server_base = relay.base_url.clone();
+          effective_nid = Some(br_nid);
+          effective_nname = br.node_name.clone();
+        } else {
+          pair_note.set(Some(
+            loc
+              .pick(
+                "当前位于本机 Agent (127.0.0.1) 且尚未开启远程控制。运行 /rc on 开启桥接后，手机即可接管本机 Mac 会话。",
+                "Currently on Local Agent (127.0.0.1) with Remote Control off. Run /rc on to bridge this Mac so your phone can take over local sessions.",
+              )
+              .to_string(),
+          ));
+        }
+      }
+
       let handoff_res = if !force_new_handoff && let Some(prev) = active_handoff.peek().clone() {
         Ok(prev)
       } else {
         let req = HandoffPublishRequest {
           session_id: sid.clone(),
           title: Some(title.clone()),
-          node_id: nid.clone(),
-          node_name: nname.clone(),
+          node_id: effective_nid,
+          node_name: effective_nname,
           source_device: Some("DSH Desktop".to_string()),
           workspace_path: None,
           ttl_seconds: Some(900),
           notify: Some(true),
         };
-        client.publish_handoff(&req).await
+        target_client.publish_handoff(&req).await
       };
 
       match handoff_res {
@@ -1074,7 +1119,7 @@ pub fn SessionHandoffDialog(
             handoff_id: Some(hid.clone()),
             ttl_seconds: Some(60),
           };
-          match client.create_pair_code(&pair_req).await {
+          match target_client.create_pair_code(&pair_req).await {
             Ok(code_resp) => {
               if let Some(link) =
                 build_pairing_deep_link(&server_base, &code_resp.code, Some(&hid))
@@ -1113,6 +1158,9 @@ pub fn SessionHandoffDialog(
             )
           )));
         }
+      }
+      if owns_temp_client {
+        target_client.close();
       }
       busy.set(false);
     });

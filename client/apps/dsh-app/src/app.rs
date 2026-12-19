@@ -19,9 +19,9 @@ use crate::desktop::{
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::local_project_name;
 use crate::state::{
-  AppState, BannerAction, BannerKind, NavSection, apply_pairing_deep_link, connect_host,
-  connection_state_label_for, create_quick_session, dismiss_active_handoff,
-  refresh_active_handoffs, refresh_snapshot, take_over_handoff,
+  AppState, BannerAction, BannerKind, NavSection, apply_pairing_deep_link, connect_bridge_node,
+  connect_host, connection_state_label_for, create_quick_session, disconnect_bridge_node,
+  dismiss_active_handoff, refresh_active_handoffs, refresh_snapshot, take_over_handoff,
 };
 use crate::views::chat::ChatView;
 use crate::views::command_palette::CommandPalette;
@@ -828,6 +828,83 @@ pub fn App() -> Element {
               }
             }
 
+            if !rail_collapsed && (!snap.bridge_nodes.is_empty() || state.active_bridge_node.read().is_some()) {
+              {
+                let active_bridge = state.active_bridge_node.read().clone();
+                rsx! {
+                  Separator {}
+                  SidebarGroup {
+                    SidebarGroupLabel {
+                      if locale == Locale::EnUs {
+                        "Desktop Nodes ({snap.bridge_nodes.len()})"
+                      } else {
+                        "在线桌面节点 ({snap.bridge_nodes.len()})"
+                      }
+                    }
+                    for bn in snap.bridge_nodes.iter().take(6) {
+                      {
+                        let nid = bn.node_id.clone();
+                        let display = if bn.name.trim().is_empty() {
+                          bn.node_id.clone()
+                        } else {
+                          bn.name.clone()
+                        };
+                        let is_active = active_bridge
+                          .as_ref()
+                          .is_some_and(|(cur, _)| cur == &bn.node_id);
+                        let nid_click = nid.clone();
+                        let name_click = display.clone();
+                        let row_cls = if is_active {
+                          "flex w-full items-center justify-between gap-1.5 rounded-md bg-primary/15 px-2 py-1.5 text-left text-xs font-medium text-primary"
+                        } else {
+                          "flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                        };
+                        rsx! {
+                          button {
+                            key: "sidebar-bn-{nid}",
+                            r#type: "button",
+                            class: "{row_cls}",
+                            onclick: move |_| {
+                              mobile_open.set(false);
+                              let id = nid_click.clone();
+                              let nm = name_click.clone();
+                              spawn(async move {
+                                let _ = connect_bridge_node(state, id, nm).await;
+                              });
+                            },
+                            div { class: "flex min-w-0 items-center gap-1.5",
+                              Status { variant: StatusVariant::Success, size: StatusSize::Sm }
+                              span { class: "truncate", "{display}" }
+                            }
+                            span { class: "shrink-0 text-[10px]",
+                              if is_active {
+                                {locale.pick("已接管", "Active")}
+                              } else {
+                                {locale.pick("在线", "Online")}
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    if active_bridge.is_some() {
+                      button {
+                        r#type: "button",
+                        class: "mt-1 w-full rounded-md border border-border px-2 py-1 text-center text-[11px] text-muted-foreground hover:bg-sidebar-accent hover:text-foreground",
+                        onclick: move |_| {
+                          mobile_open.set(false);
+                          spawn(async move {
+                            disconnect_bridge_node(state).await;
+                          });
+                        },
+                        {locale.pick("返回云端服务器", "Return to Cloud Server")}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
             if !rail_collapsed && !snap.workspaces.is_empty() {
               Separator {}
               SidebarGroup {
@@ -1009,6 +1086,30 @@ pub fn App() -> Element {
                   pill: true,
                   class: "shrink-0 whitespace-nowrap",
                   "{locale.t(CopyKey::PendingInteractions)} ({snap.pending_approvals.len() + snap.pending_questions.len()})"
+                }
+              }
+              if let Some((_, bridge_name)) = state.active_bridge_node.read().clone() {
+                div { class: "inline-flex items-center gap-1 shrink-0",
+                  Badge {
+                    variant: BadgeVariant::Default,
+                    style: BadgeStyle::Solid,
+                    size: BadgeSize::Sm,
+                    pill: true,
+                    class: "max-w-32 truncate whitespace-nowrap",
+                    "🖥 {bridge_name}"
+                  }
+                  Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Xs,
+                    class: "h-6 px-1.5 text-[11px] whitespace-nowrap",
+                    title: locale.pick("退出远程桌面接管并返回云端服务器", "Return to cloud server"),
+                    onclick: move |_| {
+                      spawn(async move {
+                        disconnect_bridge_node(state).await;
+                      });
+                    },
+                    {locale.pick("云端", "Cloud")}
+                  }
                 }
               }
               Badge {

@@ -1122,3 +1122,116 @@ async fn forge_panel_unary_rpc_wire_roundtrip() {
   client.close();
   server.abort();
 }
+
+#[tokio::test]
+async fn bridged_node_client_routes_http_and_mux_through_bridge_endpoints() {
+  let listener = TcpListener::bind("127.0.0.1:0")
+    .await
+    .expect("bind mock bridge relay");
+  let addr = listener.local_addr().expect("local addr");
+  let relay_url = format!("http://{addr}");
+
+  let seen_http_path = Arc::new(Mutex::new(String::new()));
+  let seen_mux_path = Arc::new(Mutex::new(String::new()));
+  let http_path_srv = Arc::clone(&seen_http_path);
+  let mux_path_srv = Arc::clone(&seen_mux_path);
+
+  let server = tokio::spawn(async move {
+    loop {
+      let Ok((mut socket, _)) = listener.accept().await else {
+        break;
+      };
+      let hp = Arc::clone(&http_path_srv);
+      let mp = Arc::clone(&mux_path_srv);
+      tokio::spawn(async move {
+        let mut peek = [0u8; 512];
+        let Ok(n) = socket.peek(&mut peek).await else {
+          return;
+        };
+        let preview = String::from_utf8_lossy(&peek[..n]);
+        if preview.contains("Upgrade: websocket") || preview.contains("upgrade: websocket") {
+          let mut captured = String::new();
+          let ws_res = tokio_tungstenite::accept_hdr_async(socket, |req: &Request, resp: Response| {
+            captured = req.uri().to_string();
+            Ok::<Response, ErrorResponse>(resp)
+          })
+          .await;
+          *mp.lock().await = captured;
+          if let Ok(mut ws) = ws_res {
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+              if let Ok(val) = serde_json::from_str::<Value>(&txt)
+                && val.get("type").and_then(Value::as_str) == Some("open")
+                && let Some(sid) = val.get("streamId").and_then(Value::as_str)
+              {
+                let frame = json!({
+                  "type": "item",
+                  "streamId": sid,
+                  "value": { "type": "ready", "clientId": "bridged-cli", "host": { "home": "/Users/dev" } }
+                });
+                let _ = ws.send(Message::Text(frame.to_string().into())).await;
+              }
+            }
+          }
+          return;
+        }
+
+        // Plain HTTP proxy check
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+          let Ok(read_n) = socket.read(&mut tmp).await else {
+            return;
+          };
+          if read_n == 0 {
+            return;
+          }
+          buf.extend_from_slice(&tmp[..read_n]);
+          if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+          }
+        }
+        let header_str = String::from_utf8_lossy(&buf);
+        let target = header_str
+          .lines()
+          .next()
+          .and_then(|l| l.split_whitespace().nth(1))
+          .unwrap_or("/")
+          .to_string();
+        *hp.lock().await = target;
+        let body = r#"{"ok":true,"ready":true,"mode":"api-server","web":false}"#;
+        let resp = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+          body.len(),
+          body
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+      });
+    }
+  });
+
+  let cfg = ConnectionConfig::for_bridge_node(&relay_url, "mac-pro", Some(TEST_TOKEN.to_string()))
+    .expect("bridge config");
+  let client = DshClient::with_http_client(cfg, test_http_client());
+
+  let health = client.healthz().await.expect("bridged healthz");
+  assert!(health.ready);
+  assert_eq!(
+    *seen_http_path.lock().await,
+    "/api/bridge/proxy/mac-pro/healthz"
+  );
+
+  let conn_gen = client.connect().await.expect("connect bridged mux");
+  assert_eq!(conn_gen, 1);
+
+  let mut events = client.open_events().await.expect("open bridged mux events");
+  let first = tokio::time::timeout(Duration::from_secs(3), events.next_item())
+    .await
+    .expect("mux ready timeout")
+    .expect("stream item")
+    .expect("ready frame");
+  assert!(matches!(first, RemoteEventDownlinkFrame::Ready { .. }));
+  assert_eq!(*seen_mux_path.lock().await, "/api/bridge/mux?node=mac-pro");
+
+  client.close();
+  server.abort();
+}
