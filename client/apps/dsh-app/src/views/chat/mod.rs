@@ -10,6 +10,7 @@ pub use composer::{
   AttachmentDock, QueueDockPanel, QuoteSourceKind, QuotedSnippet, QuotedSnippetsDock,
   format_quoted_prompt, quote_preview_excerpt,
 };
+pub use dialogs::{ExecHostPickerDialog, ExecHostPickerSeed};
 pub use messages::{
   DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner, ReasoningCollapsible,
   SessionAutoResumeBanner, UserMessageBubble, split_text_for_translation,
@@ -40,12 +41,13 @@ use dioxus_shadcn::{
 };
 use dsh_client_rs::{
   CommandDescriptor, CommandResult, CommandSubmitAttachment, ConnectionState, CreateGoalRequest,
-  EditGoalRequest, FileReferenceCandidate, GoalRef, MessageFeedbackDeleteRequest,
-  MessageFeedbackItem, MessageFeedbackPutRequest, PromptContentPart, PromptMode, RewindRequest,
-  SessionAddress, SessionCreateRequest, SessionFollowFrame, SessionFollowRequest,
-  SessionForkRequest, SessionListRequest, SessionPageRequest, SessionPromptRequest,
-  SessionReferenceMentionCandidate, SessionSearchValue, SessionSelectModelRequest, SessionSummary,
-  SidechatForkRequest, SkillEntry, WorkspaceByteRange, WorkspaceByteReadOptions,
+  EditGoalRequest, ExecHostOptionState, FileReferenceCandidate, GoalRef,
+  MessageFeedbackDeleteRequest, MessageFeedbackItem, MessageFeedbackPutRequest, PromptContentPart,
+  PromptMode, RewindRequest, SessionAddress, SessionCreateRequest, SessionFollowFrame,
+  SessionFollowRequest, SessionForkRequest, SessionListRequest, SessionPageRequest,
+  SessionPromptRequest, SessionReferenceMentionCandidate, SessionSearchValue,
+  SessionSelectModelRequest, SessionSummary, SidechatForkRequest, SkillEntry, WorkspaceByteRange,
+  WorkspaceByteReadOptions,
 };
 use uuid::Uuid;
 
@@ -192,6 +194,8 @@ pub fn ChatView() -> Element {
   let mut session_rail_pct = use_signal(|| state.hosts.peek().session_rail_pct_f64());
   let mut workbench_pct = use_signal(|| state.hosts.peek().workbench_pct_f64());
   let mut ws_picker_open = use_signal(|| false);
+  let mut exec_host_state = use_signal(|| None::<ExecHostOptionState>);
+  let mut exec_host_dialog_open = use_signal(|| false);
   let mut rename_dialog_open = use_signal(|| false);
   let mut rename_input = use_signal(String::new);
 
@@ -283,10 +287,14 @@ pub fn ChatView() -> Element {
       let Some(sid) = maybe_sid else {
         transcript.set(TranscriptState::default());
         streaming_draft.set(None);
+        exec_host_state.set(None);
+        exec_host_dialog_open.set(false);
         return;
       };
       transcript.set(TranscriptState::new(sid.clone()));
       streaming_draft.set(None);
+      exec_host_state.set(None);
+      exec_host_dialog_open.set(false);
 
       let Some(client) = state.client.peek().clone() else {
         return;
@@ -424,6 +432,17 @@ pub fn ChatView() -> Element {
                               for item in val.items {
                                 tr.feedback.insert(item.message_id.clone(), item);
                               }
+                            }
+                          });
+                          // Probe optional SSH Execution Host Remote (`execHostOption/state`, hidden when disabled).
+                          let client_eh = client.clone();
+                          let sid_eh = sid.clone();
+                          spawn(async move {
+                            if let Ok(eh) = client_eh.exec_host_state(sid_eh).await
+                              && *follow_seq.peek() == next_fseq
+                              && (!eh.hosts.is_empty() || eh.selection.is_some())
+                            {
+                              exec_host_state.set(Some(eh));
                             }
                           });
                         }
@@ -1667,6 +1686,42 @@ pub fn ChatView() -> Element {
                           }
                         }
                       }
+                    }
+                  }
+                }
+              }
+
+              // Optional SSH Execution Host selector (`execHostOption/*`, hidden when server disables it)
+              if let Some(eh) = exec_host_state.read().clone()
+                && active_session_id.is_some()
+              {
+                {
+                  let sel_label = match &eh.selection {
+                    Some(sel) => {
+                      let host_name = eh
+                        .hosts
+                        .iter()
+                        .find(|h| h.handle == sel.host)
+                        .map(|h| h.display_name.as_str())
+                        .unwrap_or(sel.host.as_str());
+                      format!("SSH: {host_name} · {}", sel.cwd)
+                    }
+                    None => locale
+                      .pick("执行主机: 本机", "Exec Host: Local")
+                      .to_string(),
+                  };
+                  let has_remote = eh.selection.is_some();
+                  rsx! {
+                    Button {
+                      variant: if has_remote { ButtonVariant::Soft } else { ButtonVariant::Outline },
+                      size: ButtonSize::Xs,
+                      class: "max-w-56 truncate whitespace-nowrap shrink-0 dsh-mono text-[11px]",
+                      title: locale.pick(
+                        "切换本会话的 SSH 远程执行主机与工作目录",
+                        "Select SSH remote execution host and working directory for this session",
+                      ),
+                      onclick: move |_| exec_host_dialog_open.set(true),
+                      "{sel_label}"
                     }
                   }
                 }
@@ -3153,6 +3208,18 @@ pub fn ChatView() -> Element {
       // Remote Directory Picker Dialog (`directoryPicker/list` + `workspace/create`)
       WorkspacePickerDialog {
         open: ws_picker_open,
+      }
+
+      // SSH Remote Execution Host Picker Dialog (`execHostOption/*`)
+      if let Some(sid_eh) = active_session_id.clone() {
+        ExecHostPickerDialog {
+          open: exec_host_dialog_open,
+          session_id: sid_eh,
+          state_data: exec_host_state.read().clone(),
+          on_updated: move |next: ExecHostOptionState| {
+            exec_host_state.set(Some(next));
+          },
+        }
       }
 
       // Interactive Subagent Viewer Dialog (`session/follow` + `subagents/{prompt,interruptByUser,selectModelByUser}`)

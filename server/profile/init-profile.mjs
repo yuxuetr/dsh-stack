@@ -247,6 +247,41 @@ const OPTIONAL_EXPERIMENTAL_HOST_PACKAGES = [
   },
 ]
 
+// Opt-in pure-Host SSH Execution Host packages linked when `DSH_ENABLE_EXEC_HOST=1`
+// or `exec-host.patch.yml` is listed.
+const OPTIONAL_EXEC_HOST_PACKAGES = [
+  {
+    name: '@deepseek-ai/dsh-exec-host',
+    sourceDir: join(appRoot, 'packages/experimental/exec-host'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-exec-host-ssh',
+    sourceDir: join(appRoot, 'packages/experimental/exec-host-ssh'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-exec-host-ssh-config',
+    sourceDir: join(appRoot, 'packages/experimental/exec-host-ssh-config'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-tool-exec-host',
+    sourceDir: join(appRoot, 'packages/experimental/tool-exec-host'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-fs-exec-host',
+    sourceDir: join(appRoot, 'packages/fs/fs-exec-host'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-client-ui-exec-host',
+    sourceDir: join(appRoot, 'packages/experimental/client-ui-exec-host'),
+    version: '0.3.0-alpha.1',
+  },
+]
+
 const profileName = process.argv[2] ?? 'api-server'
 const dshHome = process.env.DSH_HOME
   ? resolve(process.env.DSH_HOME)
@@ -299,6 +334,9 @@ const forgeOverlayEnabled =
 const experimentalOverlayEnabled =
   process.env.DSH_ENABLE_EXPERIMENTAL === '1' ||
   extraPatchList.some((item) => item.endsWith('experimental.patch.yml'))
+const execHostOverlayEnabled =
+  process.env.DSH_ENABLE_EXEC_HOST === '1' ||
+  extraPatchList.some((item) => item.endsWith('exec-host.patch.yml'))
 
 const packagesToLink = [
   ...EXTRA_HOST_PACKAGES,
@@ -307,6 +345,7 @@ const packagesToLink = [
   ...(forgeOverlayEnabled ? OPTIONAL_FORGE_HOST_PACKAGES : []),
   ...(imOverlayEnabled ? OPTIONAL_IM_HOST_PACKAGES : []),
   ...(experimentalOverlayEnabled ? OPTIONAL_EXPERIMENTAL_HOST_PACKAGES : []),
+  ...(execHostOverlayEnabled ? OPTIONAL_EXEC_HOST_PACKAGES : []),
 ]
 
 const linkedExtraDeps = {}

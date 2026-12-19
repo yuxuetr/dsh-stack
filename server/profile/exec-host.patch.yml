@@ -1,0 +1,33 @@
+# Opt-in pure-Host SSH Remote Execution Host overlay for clientless DSH API Server.
+#
+# Disabled by default; activate by setting in `/data/dsh-server/.env`:
+#   DSH_ENABLE_EXEC_HOST=1
+# (or by listing `/app/dsh-stack/server/profile/exec-host.patch.yml` in `DSH_EXTRA_PATCHES`).
+#
+# Discovers concrete `Host` aliases from the server's `~/.ssh/config` (symlinked to
+# `$DSH_HOME/ssh/config` by `entrypoint.sh`, safely optional when absent) and mounts the
+# pure-Host `execHostOption/{state,listDirectories,setSelection,clearSelection}` Remote
+# without loading any browser `./client` bundle.
+#
+# Optional alias allowlist (comma-separated):
+#   DSH_EXEC_HOST_ALLOWLIST="build-box,gpu-node"
+
+- insert:
+    # Execution host daemon registry and transport lifecycle.
+    - id: exec-host
+      name: '@deepseek-ai/dsh-exec-host'
+
+    # Auto-discover concrete Host aliases from `~/.ssh/config` (optional when absent).
+    - id: exec-host-ssh-config
+      name: '@deepseek-ai/dsh-exec-host-ssh-config'
+      config:
+        hosts: !!js (process.env.DSH_EXEC_HOST_ALLOWLIST || '').split(',').map(s => s.trim()).filter(Boolean)
+
+    # Route bound tool executions onto the session's selected execution host & directory.
+    - id: tool-exec-host
+      name: '@deepseek-ai/dsh-tool-exec-host'
+
+    # Pure-Host Typert Remote exposing `execHostOption/{state,listDirectories,setSelection,clearSelection}`
+    # (default Node entrypoint only; never loads browser `./client` UI modules).
+    - id: client-ui-exec-host
+      name: '@deepseek-ai/dsh-client-ui-exec-host'

@@ -590,3 +590,12 @@ Typert 网关对 `payload.args` 做**严格键集合校验**（多键或缺失�
 | `sessionAutoResume/decide` | unary | `{ "decision": { "resume": SessionId[], "dismiss": SessionId[], "acknowledge"?: RunId[] } }` | `void` |
 | `cotTranslation/limits` | unary | `{}` | `{ maxTextChars: number, preferences: { provider, targetLanguage }, availableProviders: string[] }` |
 | `cotTranslation/translate` | unary | `{ "request": { "text", "targetLanguage", "sourceLanguage"?, "provider"?, "sessionId"? } }` | `string`（译文；服务端保留原始会话文本不变） |
+
+### 7.14 `execHostOption` 命名空间（`DSH_ENABLE_EXEC_HOST=1` 可选挂载，纯 Host `client-ui-exec-host`）
+
+| Endpoint | 模式 | `payload.args` | 返回值 |
+| :--- | :--- | :--- | :--- |
+| `execHostOption/state` | unary | `{ "sessionId": SessionId }` | `{ hosts: [{ handle, displayName }], selection: { host, cwd } \| null }` |
+| `execHostOption/listDirectories` | unary | `{ "handle": string, "path"?: string }` | `{ path, root, home, crumbs: ExecHostOptionDirectory[], directories: ExecHostOptionDirectory[], truncated }` |
+| `execHostOption/setSelection` | unary | `{ "sessionId": SessionId, "handle": string, "cwd": string }` | `{ host, cwd }` |
+| `execHostOption/clearSelection` | unary | `{ "sessionId": SessionId }` | `void`（切回服务端本机执行） |

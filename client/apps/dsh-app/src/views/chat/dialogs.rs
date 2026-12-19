@@ -2,11 +2,14 @@
 
 use dioxus::prelude::*;
 use dioxus_shadcn::{
-  Alert, AlertDescription, AlertStyle, AlertVariant, Button, ButtonSize, ButtonVariant, Dialog,
-  DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogTitle, Input, InputSize,
-  Label, Switch, SwitchSize, Tabs, TabsContent, TabsList, TabsTrigger, TabsVariant,
+  Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
+  Button, ButtonSize, ButtonVariant, Dialog, DialogClose, DialogContent, DialogDescription,
+  DialogOverlay, DialogTitle, Input, InputSize, Label, Spinner, SpinnerSize, Switch, SwitchSize,
+  Tabs, TabsContent, TabsList, TabsTrigger, TabsVariant,
 };
-use dsh_client_rs::{DirectoryListing, WorkspaceCloneRequest};
+use dsh_client_rs::{
+  DirectoryListing, ExecHostOptionListing, ExecHostOptionState, WorkspaceCloneRequest,
+};
 
 use crate::i18n::{CopyKey, Locale};
 use crate::state::{AppState, BannerKind};
@@ -505,6 +508,463 @@ pub(super) fn WorkspacePickerDialog(mut open: Signal<bool>) -> Element {
         if let Some(err) = error_msg.read().clone() {
           Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-2.5",
             AlertDescription { class: "text-xs break-all", "{err}" }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Optional deterministic seed for SSR tests of [`ExecHostPickerDialog`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecHostPickerSeed {
+  pub state: ExecHostOptionState,
+  pub selected_handle: Option<String>,
+  pub listing: Option<ExecHostOptionListing>,
+}
+
+fn format_exec_host_error(err: &dsh_client_rs::DshError, locale: Locale) -> String {
+  if let dsh_client_rs::DshError::Rpc { code, details, .. } = err {
+    let reason = details.get("reason").and_then(|v| v.as_str());
+    match (code.as_str(), reason) {
+      ("execHostOption/refused", Some("sessionLocked")) => {
+        return locale
+          .pick(
+            "当前会话已启用 Git Worktree，无法再切换远程执行主机。",
+            "This session already uses a Git worktree and cannot switch execution hosts.",
+          )
+          .to_string();
+      }
+      ("execHostOption/unavailable", Some("sshHostKeyUntrusted")) => {
+        return locale
+          .pick(
+            "SSH 主机指纹尚未受信任，请先在服务端写入 known_hosts。",
+            "SSH host key is untrusted; add it to known_hosts on the server first.",
+          )
+          .to_string();
+      }
+      ("execHostOption/unavailable", Some("nodeNotFound" | "nodeUnsupported")) => {
+        return locale
+          .pick(
+            "目标 SSH 主机缺少兼容版本的 Node.js 运行时。",
+            "Remote SSH host is missing a compatible Node.js runtime.",
+          )
+          .to_string();
+      }
+      ("execHostOption/not-a-directory", _) => {
+        return locale
+          .pick(
+            "目标路径不存在或不是目录。",
+            "Target path does not exist or is not a directory.",
+          )
+          .to_string();
+      }
+      _ => {}
+    }
+  }
+  format!(
+    "{}{err}",
+    locale.pick("远程执行主机操作失败：", "Execution host request failed: ")
+  )
+}
+
+/// Interactive dialog for selecting a session's SSH remote execution host and working directory
+/// (`execHostOption/{state,listDirectories,setSelection,clearSelection}`).
+#[component]
+pub fn ExecHostPickerDialog(
+  mut open: Signal<bool>,
+  session_id: String,
+  state_data: Option<ExecHostOptionState>,
+  on_updated: EventHandler<ExecHostOptionState>,
+  #[props(default)] initial_seed: Option<ExecHostPickerSeed>,
+) -> Element {
+  let app_state = try_use_context::<AppState>();
+  let locale = app_state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+
+  let effective_state = initial_seed
+    .as_ref()
+    .map(|s| s.state.clone())
+    .or(state_data)
+    .unwrap_or_default();
+
+  let init_handle = initial_seed
+    .as_ref()
+    .and_then(|s| s.selected_handle.clone())
+    .or_else(|| effective_state.selection.as_ref().map(|s| s.host.clone()));
+  let init_cwd = initial_seed
+    .as_ref()
+    .and_then(|s| s.listing.as_ref().map(|l| l.path.clone()))
+    .or_else(|| effective_state.selection.as_ref().map(|s| s.cwd.clone()))
+    .unwrap_or_default();
+  let init_listing = initial_seed.as_ref().and_then(|s| s.listing.clone());
+
+  let mut selected_handle = use_signal(move || init_handle);
+  let mut cwd_input = use_signal(move || init_cwd);
+  let mut listing = use_signal(move || init_listing);
+  let mut show_hidden = use_signal(|| false);
+  let loading_dirs = use_signal(|| false);
+  let mut saving = use_signal(|| false);
+  let mut error_msg = use_signal(|| None::<String>);
+
+  let browse_remote = move |handle: String, target_path: Option<String>| {
+    let Some(st) = app_state else {
+      return;
+    };
+    let Some(client) = st.client.peek().clone() else {
+      return;
+    };
+    let loc = *st.locale.peek();
+    let mut loading_sig = loading_dirs;
+    let mut err_sig = error_msg;
+    let mut cwd_sig = cwd_input;
+    let mut list_sig = listing;
+    loading_sig.set(true);
+    err_sig.set(None);
+    spawn(async move {
+      match client
+        .exec_host_list_directories(handle, target_path.as_deref())
+        .await
+      {
+        Ok(dir) => {
+          cwd_sig.set(dir.path.clone());
+          list_sig.set(Some(dir));
+        }
+        Err(err) => {
+          err_sig.set(Some(format_exec_host_error(&err, loc)));
+        }
+      }
+      loading_sig.set(false);
+    });
+  };
+
+  let state_for_open = effective_state.clone();
+  use_effect(move || {
+    if open() && initial_seed.is_none() {
+      error_msg.set(None);
+      if let Some(sel) = &state_for_open.selection {
+        selected_handle.set(Some(sel.host.clone()));
+        cwd_input.set(sel.cwd.clone());
+        browse_remote(sel.host.clone(), Some(sel.cwd.clone()));
+      } else {
+        selected_handle.set(None);
+        cwd_input.set(String::new());
+        listing.set(None);
+      }
+    }
+  });
+
+  let current_sel_host = effective_state.selection.as_ref().map(|s| s.host.clone());
+  let current_sel_cwd = effective_state.selection.as_ref().map(|s| s.cwd.clone());
+  let chosen_handle = selected_handle();
+  let chosen_cwd = cwd_input();
+  let current_listing = listing();
+
+  let sid_save = session_id.clone();
+
+  rsx! {
+    Dialog {
+      open: Some(open()),
+      on_open_change: move |next| open.set(next),
+      DialogOverlay {}
+      DialogContent { class: "max-w-xl max-h-[85vh] flex flex-col gap-3 overflow-hidden",
+        DialogClose { "✕" }
+        DialogTitle {
+          if locale == Locale::EnUs { "Remote SSH Execution Host" } else { "SSH 远程执行主机" }
+        }
+        DialogDescription {
+          if locale == Locale::EnUs {
+            "Run this session's shell and file tools over an SSH host discovered from the server's ~/.ssh/config, or stay on the local server."
+          } else {
+            "将本会话的 Shell 与文件工具路由到服务端 ~/.ssh/config 发现的 SSH 远程主机执行，或保留在本机服务端。"
+          }
+        }
+
+        // Host roster selector
+        div { class: "space-y-1.5",
+          Label {
+            if locale == Locale::EnUs { "Target Execution Host" } else { "目标执行主机" }
+          }
+          div { class: "flex flex-wrap gap-1.5",
+            {
+              let is_local = chosen_handle.is_none();
+              rsx! {
+                Button {
+                  variant: if is_local { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap",
+                  onclick: move |_| {
+                    selected_handle.set(None);
+                    listing.set(None);
+                    cwd_input.set(String::new());
+                    error_msg.set(None);
+                  },
+                  if locale == Locale::EnUs { "Local Server (Default)" } else { "本机服务端（默认）" }
+                }
+              }
+            }
+            for host in &effective_state.hosts {
+              {
+                let h_handle = host.handle.clone();
+                let h_click = host.handle.clone();
+                let is_selected = chosen_handle.as_deref() == Some(h_handle.as_str());
+                let is_active = current_sel_host.as_deref() == Some(h_handle.as_str());
+                rsx! {
+                  Button {
+                    key: "exec-host-{h_handle}",
+                    variant: if is_selected { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                    size: ButtonSize::Xs,
+                    class: "whitespace-nowrap gap-1",
+                    onclick: move |_| {
+                      selected_handle.set(Some(h_click.clone()));
+                      listing.set(None);
+                      browse_remote(h_click.clone(), None);
+                    },
+                    span { "SSH · {host.display_name}" }
+                    if is_active {
+                      Badge {
+                        variant: BadgeVariant::Success,
+                        style: BadgeStyle::Soft,
+                        size: BadgeSize::Xs,
+                        if locale == Locale::EnUs { "Active" } else { "当前" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if effective_state.hosts.is_empty() {
+            div { class: "rounded-md border border-dashed border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground",
+              if locale == Locale::EnUs {
+                "No concrete SSH Host aliases discovered. Add Host entries to $DSH_HOME/ssh/config on the server."
+              } else {
+                "未发现可用的 SSH Host 别名，请在服务端 $DSH_HOME/ssh/config 中配置具体 Host 条目。"
+              }
+            }
+          }
+        }
+
+        // Remote directory browser when an SSH host is chosen
+        if let Some(active_handle) = chosen_handle.clone() {
+          {
+            let h_go = active_handle.clone();
+            let h_home = active_handle.clone();
+            rsx! {
+              div { class: "flex min-h-0 flex-1 flex-col gap-2 overflow-hidden rounded-lg border border-border bg-card/60 p-3",
+                div { class: "flex items-center gap-1.5",
+                  Input {
+                    size: InputSize::Sm,
+                    class: "flex-1 dsh-mono text-xs",
+                    value: chosen_cwd.clone(),
+                    placeholder: locale.pick("输入远端绝对路径，例如 /srv/project", "Enter remote absolute path, e.g. /srv/project"),
+                    on_value_change: move |val: String| cwd_input.set(val),
+                  }
+                  Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Xs,
+                    class: "whitespace-nowrap shrink-0",
+                    disabled: loading_dirs(),
+                    onclick: move |_| {
+                      let raw = cwd_input.read().trim().to_string();
+                      let target = (!raw.is_empty()).then_some(raw);
+                      browse_remote(h_go.clone(), target);
+                    },
+                    if locale == Locale::EnUs { "Browse" } else { "跳转" }
+                  }
+                  Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Xs,
+                    class: "whitespace-nowrap shrink-0",
+                    disabled: loading_dirs(),
+                    onclick: move |_| browse_remote(h_home.clone(), None),
+                    if locale == Locale::EnUs { "Home" } else { "主目录" }
+                  }
+                }
+
+                div { class: "flex items-center justify-between gap-2 text-[11px] text-muted-foreground",
+                  if let Some(dir) = &current_listing {
+                    div { class: "flex flex-wrap items-center gap-1 min-w-0",
+                      for crumb in &dir.crumbs {
+                        {
+                          let c_path = crumb.path.clone();
+                          let h_crumb = active_handle.clone();
+                          rsx! {
+                            button {
+                              key: "crumb-{crumb.path}",
+                              r#type: "button",
+                              class: "rounded px-1.5 py-0.5 dsh-mono hover:bg-accent hover:text-foreground",
+                              onclick: move |_| browse_remote(h_crumb.clone(), Some(c_path.clone())),
+                              "{crumb.name}"
+                            }
+                            span { class: "opacity-40", "/" }
+                          }
+                        }
+                      }
+                    }
+                  } else {
+                    span {
+                      if locale == Locale::EnUs { "Select or enter a remote working directory" } else { "选择或输入远端工作目录" }
+                    }
+                  }
+                  div { class: "flex items-center gap-1.5 shrink-0",
+                    Switch {
+                      size: SwitchSize::Sm,
+                      checked: show_hidden(),
+                      on_checked_change: move |v| show_hidden.set(v),
+                    }
+                    span { class: "whitespace-nowrap",
+                      if locale == Locale::EnUs { "Hidden" } else { "隐藏目录" }
+                    }
+                  }
+                }
+
+                div { class: "min-h-[140px] max-h-56 overflow-y-auto rounded-md border border-border/70 bg-background/70 divide-y divide-border/50",
+                  if loading_dirs() {
+                    div { class: "flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground",
+                      Spinner { size: SpinnerSize::Sm }
+                      span {
+                        if locale == Locale::EnUs { "Listing remote directories..." } else { "正在读取远端目录…" }
+                      }
+                    }
+                  } else if let Some(dir) = &current_listing {
+                    {
+                      let visible_dirs: Vec<_> = dir
+                        .directories
+                        .iter()
+                        .filter(|d| show_hidden() || !d.hidden)
+                        .collect();
+                      rsx! {
+                        if visible_dirs.is_empty() {
+                          div { class: "py-6 text-center text-xs text-muted-foreground",
+                            if locale == Locale::EnUs { "No subdirectories here" } else { "当前目录无子文件夹" }
+                          }
+                        } else {
+                          for sub in visible_dirs {
+                            {
+                              let sub_path = sub.path.clone();
+                              let h_sub = active_handle.clone();
+                              rsx! {
+                                button {
+                                  key: "sub-{sub.path}",
+                                  r#type: "button",
+                                  class: "flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-accent",
+                                  onclick: move |_| browse_remote(h_sub.clone(), Some(sub_path.clone())),
+                                  span { class: "truncate dsh-mono text-foreground", "📁 {sub.name}" }
+                                  span { class: "text-[10px] text-muted-foreground shrink-0", "→" }
+                                }
+                              }
+                            }
+                          }
+                        }
+                        if dir.truncated {
+                          div { class: "px-3 py-1.5 text-[11px] text-amber-600 dark:text-amber-400",
+                            if locale == Locale::EnUs {
+                              "Directory listing was truncated by host limits."
+                            } else {
+                              "目录项过多，已按主机上限截断展示。"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else if let Some(prev_cwd) = &current_sel_cwd {
+          div { class: "rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground",
+            if locale == Locale::EnUs {
+              "Confirming will return tool calls from remote directory ({prev_cwd}) back to the local server."
+            } else {
+              "确认后将把后续工具调用从远端目录（{prev_cwd}）切回服务端本机执行。"
+            }
+          }
+        }
+
+        if let Some(err) = error_msg.read().clone() {
+          Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-2.5",
+            AlertDescription { class: "text-xs break-all", "{err}" }
+          }
+        }
+
+        div { class: "flex items-center justify-end gap-2 pt-1",
+          Button {
+            variant: ButtonVariant::Outline,
+            size: ButtonSize::Sm,
+            disabled: saving(),
+            onclick: move |_| open.set(false),
+            if locale == Locale::EnUs { "Cancel" } else { "取消" }
+          }
+          Button {
+            variant: ButtonVariant::Primary,
+            size: ButtonSize::Sm,
+            loading: saving(),
+            disabled: chosen_handle.is_some() && chosen_cwd.trim().is_empty(),
+            onclick: move |_| {
+              let Some(st) = app_state else {
+                return;
+              };
+              let Some(client) = st.client.peek().clone() else {
+                return;
+              };
+              let loc = *st.locale.peek();
+              let sid = sid_save.clone();
+              let handle_opt = selected_handle.peek().clone();
+              let cwd_val = cwd_input.peek().trim().to_string();
+              let hosts_copy = effective_state.hosts.clone();
+              saving.set(true);
+              error_msg.set(None);
+              spawn(async move {
+                match handle_opt {
+                  Some(handle) => match client.exec_host_set_selection(sid, handle, cwd_val).await {
+                    Ok(committed) => {
+                      let msg = if loc == Locale::EnUs {
+                        format!("Switched execution host to {} ({})", committed.host, committed.cwd)
+                      } else {
+                        format!("已切换执行主机至 {}（{}）", committed.host, committed.cwd)
+                      };
+                      on_updated.call(ExecHostOptionState {
+                        hosts: hosts_copy,
+                        selection: Some(committed),
+                      });
+                      open.set(false);
+                      st.notify(BannerKind::Success, msg);
+                    }
+                    Err(err) => {
+                      error_msg.set(Some(format_exec_host_error(&err, loc)));
+                    }
+                  },
+                  None => match client.exec_host_clear_selection(sid).await {
+                    Ok(()) => {
+                      on_updated.call(ExecHostOptionState {
+                        hosts: hosts_copy,
+                        selection: None,
+                      });
+                      open.set(false);
+                      st.notify(
+                        BannerKind::Success,
+                        loc.pick(
+                          "已切回服务端本机执行主机",
+                          "Switched execution host back to local server",
+                        ),
+                      );
+                    }
+                    Err(err) => {
+                      error_msg.set(Some(format_exec_host_error(&err, loc)));
+                    }
+                  },
+                }
+                saving.set(false);
+              });
+            },
+            if chosen_handle.is_some() {
+              if locale == Locale::EnUs { "Use SSH Host" } else { "绑定此 SSH 主机" }
+            } else if locale == Locale::EnUs {
+              "Use Local Server"
+            } else {
+              "切回本机服务端"
+            }
           }
         }
       }

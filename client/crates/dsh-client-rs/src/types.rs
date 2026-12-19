@@ -4336,6 +4336,61 @@ pub struct CotTranslationRequest {
   pub session_id: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// SSH Remote Execution Host (`execHostOption/{state,listDirectories,setSelection,clearSelection}`)
+// ---------------------------------------------------------------------------
+
+/// One remote SSH execution host available to a session (the local server is never listed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecHostOptionHost {
+  pub handle: String,
+  pub display_name: String,
+}
+
+/// Active remote execution host and working directory bound to a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecHostOptionSelection {
+  pub host: String,
+  pub cwd: String,
+}
+
+/// One directory entry or breadcrumb segment returned by `execHostOption/listDirectories`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecHostOptionDirectory {
+  pub name: String,
+  pub path: String,
+  #[serde(default)]
+  pub hidden: bool,
+}
+
+/// Directory listing on a remote SSH execution host (`execHostOption/listDirectories`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecHostOptionListing {
+  pub path: String,
+  pub root: String,
+  pub home: String,
+  #[serde(default)]
+  pub crumbs: Vec<ExecHostOptionDirectory>,
+  #[serde(default)]
+  pub directories: Vec<ExecHostOptionDirectory>,
+  #[serde(default)]
+  pub truncated: bool,
+}
+
+/// Available SSH execution hosts and the session's current selection (`execHostOption/state`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecHostOptionState {
+  #[serde(default)]
+  pub hosts: Vec<ExecHostOptionHost>,
+  #[serde(default)]
+  pub selection: Option<ExecHostOptionSelection>,
+}
+
 #[cfg(test)]
 mod im_connector_types_tests {
   use super::*;
@@ -4481,5 +4536,39 @@ mod im_connector_types_tests {
     assert_eq!(cot.preferences.provider, "bing");
     assert_eq!(cot.preferences.target_language, "auto");
     assert_eq!(cot.available_providers.len(), 3);
+
+    let eh_state: ExecHostOptionState = serde_json::from_value(json!({
+      "hosts": [
+        { "handle": "ssh-gpu", "displayName": "gpu" }
+      ],
+      "selection": { "host": "ssh-gpu", "cwd": "/srv/app" }
+    }))
+    .expect("parse exec host state");
+    assert_eq!(eh_state.hosts.len(), 1);
+    assert_eq!(eh_state.hosts[0].handle, "ssh-gpu");
+    assert_eq!(
+      eh_state.selection.as_ref().map(|s| s.cwd.as_str()),
+      Some("/srv/app")
+    );
+
+    let listing: ExecHostOptionListing = serde_json::from_value(json!({
+      "path": "/srv/app",
+      "root": "/",
+      "home": "/home/dev",
+      "crumbs": [
+        { "name": "/", "path": "/", "hidden": false },
+        { "name": "srv", "path": "/srv", "hidden": false },
+        { "name": "app", "path": "/srv/app", "hidden": false }
+      ],
+      "directories": [
+        { "name": "src", "path": "/srv/app/src", "hidden": false },
+        { "name": ".git", "path": "/srv/app/.git", "hidden": true }
+      ],
+      "truncated": false
+    }))
+    .expect("parse exec host directory listing");
+    assert_eq!(listing.crumbs.len(), 3);
+    assert_eq!(listing.directories.len(), 2);
+    assert!(listing.directories[1].hidden);
   }
 }

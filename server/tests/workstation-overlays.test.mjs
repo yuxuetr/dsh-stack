@@ -267,3 +267,52 @@ test('init-profile.mjs conditionally links experimental Host packages when DSH_E
     rmSync(homeOn, { recursive: true, force: true })
   }
 })
+
+test('exec-host.patch.yml mounts pure-Host SSH exec-host stack without browser ./client entrypoints', () => {
+  const yaml = readFileSync(join(profileDir, 'exec-host.patch.yml'), 'utf8')
+  for (const pkg of [
+    '@deepseek-ai/dsh-exec-host',
+    '@deepseek-ai/dsh-exec-host-ssh-config',
+    '@deepseek-ai/dsh-tool-exec-host',
+    '@deepseek-ai/dsh-client-ui-exec-host',
+  ]) {
+    assert.ok(yaml.includes(pkg), `exec-host.patch.yml must mount ${pkg}`)
+  }
+  assert.match(yaml, /!!js\s+\(process\.env\.DSH_EXEC_HOST_ALLOWLIST/)
+  const nonCommentYaml = yaml
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith('#'))
+    .join('\n')
+  assert.equal(nonCommentYaml.includes('/client'), false, 'exec-host overlay must mount only Node Host entrypoints')
+})
+
+test('init-profile.mjs conditionally links SSH exec-host packages when DSH_ENABLE_EXEC_HOST=1', () => {
+  const homeOff = mkdtempSync(join(tmpdir(), 'dsh-exechost-off-'))
+  const homeOn = mkdtempSync(join(tmpdir(), 'dsh-exechost-on-'))
+  try {
+    execFileSync(process.execPath, [initProfilePath, 'api-server'], {
+      env: { ...process.env, DSH_HOME: homeOff, DSH_ENABLE_EXEC_HOST: '0', DSH_EXTRA_PATCHES: '' },
+    })
+    const offMods = join(homeOff, 'profiles/api-server/node_modules/@deepseek-ai')
+    assert.equal(existsSync(join(offMods, 'dsh-exec-host')), false)
+    assert.equal(existsSync(join(offMods, 'dsh-client-ui-exec-host')), false)
+
+    execFileSync(process.execPath, [initProfilePath, 'api-server'], {
+      env: { ...process.env, DSH_HOME: homeOn, DSH_ENABLE_EXEC_HOST: '1', DSH_EXTRA_PATCHES: '' },
+    })
+    const onMods = join(homeOn, 'profiles/api-server/node_modules/@deepseek-ai')
+    for (const dir of [
+      'dsh-exec-host',
+      'dsh-exec-host-ssh',
+      'dsh-exec-host-ssh-config',
+      'dsh-tool-exec-host',
+      'dsh-fs-exec-host',
+      'dsh-client-ui-exec-host',
+    ]) {
+      assert.equal(existsSync(join(onMods, dir)), true, `expected ${dir} linked when DSH_ENABLE_EXEC_HOST=1`)
+    }
+  } finally {
+    rmSync(homeOff, { recursive: true, force: true })
+    rmSync(homeOn, { recursive: true, force: true })
+  }
+})

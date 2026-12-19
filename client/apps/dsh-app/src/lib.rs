@@ -2837,4 +2837,91 @@ flowchart LR
     let en_no_cot = render_exp(Locale::EnUs, auto_resume, None);
     assert!(!en_no_cot.contains("Translate Reasoning"));
   }
+
+  #[test]
+  fn ssr_renders_ssh_exec_host_picker_dialog_with_zero_en_cjk_leak() {
+    use crate::i18n::Locale;
+    use crate::views::chat::{ExecHostPickerDialog, ExecHostPickerSeed};
+
+    let seed = ExecHostPickerSeed {
+      state: dsh_client_rs::ExecHostOptionState {
+        hosts: vec![dsh_client_rs::ExecHostOptionHost {
+          handle: "ssh-gpu-box".to_string(),
+          display_name: "gpu-box".to_string(),
+        }],
+        selection: Some(dsh_client_rs::ExecHostOptionSelection {
+          host: "ssh-gpu-box".to_string(),
+          cwd: "/srv/ml".to_string(),
+        }),
+      },
+      selected_handle: Some("ssh-gpu-box".to_string()),
+      listing: Some(dsh_client_rs::ExecHostOptionListing {
+        path: "/srv/ml".to_string(),
+        root: "/".to_string(),
+        home: "/home/dev".to_string(),
+        crumbs: vec![
+          dsh_client_rs::ExecHostOptionDirectory {
+            name: "/".to_string(),
+            path: "/".to_string(),
+            hidden: false,
+          },
+          dsh_client_rs::ExecHostOptionDirectory {
+            name: "srv".to_string(),
+            path: "/srv".to_string(),
+            hidden: false,
+          },
+          dsh_client_rs::ExecHostOptionDirectory {
+            name: "ml".to_string(),
+            path: "/srv/ml".to_string(),
+            hidden: false,
+          },
+        ],
+        directories: vec![dsh_client_rs::ExecHostOptionDirectory {
+          name: "datasets".to_string(),
+          path: "/srv/ml/datasets".to_string(),
+          hidden: false,
+        }],
+        truncated: false,
+      }),
+    };
+
+    fn render_dialog(loc: Locale, seed: ExecHostPickerSeed) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(target, s): (Locale, ExecHostPickerSeed)| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          let open = use_signal(|| true);
+          rsx! {
+            ExecHostPickerDialog {
+              open,
+              session_id: "sess-1".to_string(),
+              state_data: None,
+              on_updated: move |_| {},
+              initial_seed: Some(s),
+            }
+          }
+        },
+        (loc, seed),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_dialog(Locale::ZhCn, seed.clone());
+    assert!(zh.contains("SSH 远程执行主机"));
+    assert!(zh.contains("gpu-box"));
+    assert!(zh.contains("datasets"));
+    assert!(zh.contains("绑定此 SSH 主机"));
+
+    let en = render_dialog(Locale::EnUs, seed);
+    assert!(en.contains("Remote SSH Execution Host"));
+    assert!(en.contains("gpu-box"));
+    assert!(en.contains("datasets"));
+    assert!(en.contains("Use SSH Host"));
+    assert!(
+      !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US SSH exec host picker dialog"
+    );
+  }
 }

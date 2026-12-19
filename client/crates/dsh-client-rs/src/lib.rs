@@ -2223,4 +2223,68 @@ impl DshClient {
       .call("cotTranslation/translate", json!({ "request": request }))
       .await
   }
+
+  // -------------------------------------------------------------------------
+  // SSH Remote Execution Host (`execHostOption/*`)
+  // -------------------------------------------------------------------------
+
+  /// Read available SSH execution hosts and the session's active selection (`execHostOption/state`).
+  pub async fn exec_host_state(
+    &self,
+    session_id: impl Into<String>,
+  ) -> Result<ExecHostOptionState> {
+    self
+      .http
+      .call("execHostOption/state", json!({ "sessionId": session_id.into() }))
+      .await
+  }
+
+  /// List subdirectories on a remote SSH execution host (`execHostOption/listDirectories`).
+  /// Passing `None` for `path` lists the execution host's home directory.
+  pub async fn exec_host_list_directories(
+    &self,
+    handle: impl Into<String>,
+    path: Option<&str>,
+  ) -> Result<ExecHostOptionListing> {
+    let mut args = Map::new();
+    args.insert("handle".to_string(), Value::String(handle.into()));
+    if let Some(p) = path {
+      args.insert("path".to_string(), Value::String(p.to_string()));
+    }
+    self
+      .http
+      .call("execHostOption/listDirectories", Value::Object(args))
+      .await
+  }
+
+  /// Bind a session's subsequent tool executions to a remote SSH host & directory (`execHostOption/setSelection`).
+  pub async fn exec_host_set_selection(
+    &self,
+    session_id: impl Into<String>,
+    handle: impl Into<String>,
+    cwd: impl Into<String>,
+  ) -> Result<ExecHostOptionSelection> {
+    self
+      .http
+      .call(
+        "execHostOption/setSelection",
+        json!({
+          "sessionId": session_id.into(),
+          "handle": handle.into(),
+          "cwd": cwd.into(),
+        }),
+      )
+      .await
+  }
+
+  /// Return a session's subsequent tool executions to the local Host server (`execHostOption/clearSelection`).
+  pub async fn exec_host_clear_selection(&self, session_id: impl Into<String>) -> Result<()> {
+    self
+      .http
+      .call_void(
+        "execHostOption/clearSelection",
+        json!({ "sessionId": session_id.into() }),
+      )
+      .await
+  }
 }
