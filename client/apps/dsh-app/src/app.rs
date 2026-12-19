@@ -231,6 +231,10 @@ pub fn App() -> Element {
     }
     DesktopMenuAction::QuitApp => {
       state.close_all_local_terminals();
+      if state.peek_capabilities().local_agent_host {
+        let projects = state.local_projects.peek().clone();
+        let _ = crate::local_agent::stop_desktop_bridge(&projects);
+      }
       if let Some(client) = state.client.peek().clone() {
         client.close();
       }

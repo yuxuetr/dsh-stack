@@ -14,27 +14,44 @@ DATA_DIR="${STATE_DIR}/data"
 ENV_FILE="${STATE_DIR}/local.env"
 PID_FILE="${STATE_DIR}/server.pid"
 LOG_FILE="${STATE_DIR}/server.log"
+BRIDGE_PID_FILE="${STATE_DIR}/bridge.pid"
+BRIDGE_LOG_FILE="${STATE_DIR}/bridge.log"
+BRIDGE_STATUS_FILE="${STATE_DIR}/bridge-status.json"
 SCRIPT_PATH_FILE="${STATE_DIR}/script-path"
 
 PORT="${DSH_LOCAL_PORT:-23081}"
 WORKSPACE_ROOT="${DSH_LOCAL_WORKSPACE_ROOT:-${HOME}}"
+BRIDGE_RELAY_URL="${DSH_BRIDGE_RELAY_URL:-}"
+BRIDGE_NODE_ID="${DSH_BRIDGE_NODE_ID:-}"
+BRIDGE_NODE_NAME="${DSH_BRIDGE_NODE_NAME:-}"
+BRIDGE_TTL_SECONDS="${DSH_BRIDGE_TTL_SECONDS:-14400}"
+BRIDGE_CAFFEINATE="${DSH_BRIDGE_CAFFEINATE:-0}"
 PROFILE="api-server"
 BIND_HOST="127.0.0.1"
 
 usage() {
   cat <<'EOF'
-Usage: local-agent.sh <start|stop|status|token|logs> [options]
+Usage: local-agent.sh <start|stop|status|token|logs|bridge-start|bridge-stop|bridge-status> [options]
 
 Commands:
-  start   Start (or reuse) a loopback-only local DSH API Server on 127.0.0.1
-  stop    Stop the running local DSH API Server process cleanly
-  status  Print single-line JSON status (never prints plaintext tokens)
-  token   Print the 0600 local DSH_API_TOKEN for client auto-configuration
-  logs    Tail the last 80 lines of the local server log
+  start          Start (or reuse) a loopback-only local DSH API Server on 127.0.0.1
+  stop           Stop the running local DSH API Server (and any active outbound bridge)
+  status         Print single-line JSON status (never prints plaintext tokens)
+  token          Print the 0600 local DSH_API_TOKEN for client auto-configuration
+  logs           Tail the last 80 lines of the local server log
+  bridge-start   Connect an opt-in outbound WSS remote-control tunnel to a dsh-server relay
+  bridge-stop    Disconnect the outbound remote-control bridge (and stop caffeinate)
+  bridge-status  Print single-line redacted JSON status of the outbound bridge
 
 Options:
   --port <port>          Loopback TCP port (default: 23081, env: DSH_LOCAL_PORT)
   --workspace <dir>      Default workspace root (default: $HOME)
+  --relay-url <url>      Public dsh-server origin for bridge-start (token via DSH_BRIDGE_RELAY_TOKEN env)
+  --node-id <id>         Stable bridge node ID (default: derived from hostname)
+  --node-name <name>     Human-readable node label shown on Mobile (default: hostname)
+  --ttl <seconds>        Auto-disconnect timeout for bridge-start (default: 14400 = 4h)
+  --caffeinate           Prevent macOS idle system sleep (`caffeinate -i`, keeps screen lock intact)
+  --no-caffeinate        Disable macOS idle-sleep prevention
   -h, --help             Show this help message
 EOF
 }
@@ -120,6 +137,154 @@ read_live_pid() {
     fi
   fi
   return 1
+}
+
+read_live_bridge_pid() {
+  if [[ -f "${BRIDGE_PID_FILE}" ]]; then
+    local pid
+    pid="$(tr -d '[:space:]' < "${BRIDGE_PID_FILE}")"
+    if is_pid_running "${pid}"; then
+      echo "${pid}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+print_bridge_status_json() {
+  local node_bin
+  node_bin="$(find_node_bin || true)"
+  local bpid=""
+  bpid="$(read_live_bridge_pid || true)"
+  local running="false"
+  if [[ -n "${bpid}" ]]; then
+    running="true"
+  fi
+  if [[ -n "${node_bin}" ]]; then
+    "${node_bin}" -e '
+      const fs = require("node:fs");
+      const running = process.argv[1] === "true";
+      const pid = process.argv[2] ? Number(process.argv[2]) : null;
+      const statusFile = process.argv[3];
+      const logFile = process.argv[4];
+      let saved = {};
+      if (running && fs.existsSync(statusFile)) {
+        try { saved = JSON.parse(fs.readFileSync(statusFile, "utf8")) || {}; } catch {}
+      }
+      console.log(JSON.stringify({
+        running,
+        connected: running && saved.connected === true,
+        pid,
+        node_id: typeof saved.node_id === "string" ? saved.node_id : null,
+        node_name: typeof saved.node_name === "string" ? saved.node_name : null,
+        relay_url: typeof saved.relay_url === "string" ? saved.relay_url : null,
+        expires_at: typeof saved.expires_at === "string" ? saved.expires_at : null,
+        caffeinate: running && saved.caffeinate === true,
+        last_error: running && typeof saved.last_error === "string" ? saved.last_error : null,
+        log_file: logFile,
+      }));
+    ' "${running}" "${bpid}" "${BRIDGE_STATUS_FILE}" "${BRIDGE_LOG_FILE}"
+  else
+    printf '{"running":%s,"connected":false,"pid":%s,"node_id":null,"node_name":null,"relay_url":null,"expires_at":null,"caffeinate":false,"last_error":null,"log_file":"%s"}\n' \
+      "${running}" "${bpid:-null}" "${BRIDGE_LOG_FILE}"
+  fi
+}
+
+stop_bridge_quietly() {
+  local bpid=""
+  bpid="$(read_live_bridge_pid || true)"
+  if [[ -n "${bpid}" ]]; then
+    kill -TERM "${bpid}" 2>/dev/null || true
+    local wait_i=0
+    while [[ "${wait_i}" -lt 20 ]]; do
+      if ! is_pid_running "${bpid}"; then
+        break
+      fi
+      sleep 0.2
+      wait_i=$((wait_i + 1))
+    done
+    if is_pid_running "${bpid}"; then
+      kill -KILL "${bpid}" 2>/dev/null || true
+    fi
+  fi
+  rm -f "${BRIDGE_PID_FILE}" "${BRIDGE_STATUS_FILE}"
+}
+
+cmd_bridge_start() {
+  local node_bin
+  if ! node_bin="$(find_node_bin)"; then
+    echo "[local-agent] ERROR: Node.js (>= 24) was not found." >&2
+    exit 1
+  fi
+  if [[ -z "${BRIDGE_RELAY_URL}" ]]; then
+    echo "[local-agent] ERROR: --relay-url (or DSH_BRIDGE_RELAY_URL) is required." >&2
+    exit 2
+  fi
+  if [[ -z "${DSH_BRIDGE_RELAY_TOKEN:-}" ]]; then
+    echo "[local-agent] ERROR: DSH_BRIDGE_RELAY_TOKEN environment variable is required (never passed in argv)." >&2
+    exit 2
+  fi
+
+  # Ensure loopback-only Local Agent is up before opening outbound tunnel.
+  if ! probe_health_ready "${node_bin}" >/dev/null 2>&1; then
+    cmd_start >/dev/null
+  fi
+
+  local local_tok
+  local_tok="$(read_env_var "${ENV_FILE}" "DSH_API_TOKEN")"
+  if [[ "${#local_tok}" -lt 32 ]]; then
+    echo "[local-agent] ERROR: local loopback DSH_API_TOKEN is missing." >&2
+    exit 1
+  fi
+
+  stop_bridge_quietly
+  ensure_state_dir
+
+  local bridge_script="${SCRIPT_DIR}/desktop-bridge-agent.mjs"
+  if [[ ! -f "${bridge_script}" ]]; then
+    echo "[local-agent] ERROR: ${bridge_script} not found." >&2
+    exit 1
+  fi
+
+  (
+    export DSH_BRIDGE_RELAY_URL="${BRIDGE_RELAY_URL}"
+    export DSH_BRIDGE_RELAY_TOKEN="${DSH_BRIDGE_RELAY_TOKEN}"
+    export DSH_BRIDGE_LOCAL_URL="http://${BIND_HOST}:${PORT}"
+    export DSH_BRIDGE_LOCAL_TOKEN="${local_tok}"
+    export DSH_BRIDGE_NODE_ID="${BRIDGE_NODE_ID}"
+    export DSH_BRIDGE_NODE_NAME="${BRIDGE_NODE_NAME}"
+    export DSH_BRIDGE_WORKSPACE="${WORKSPACE_ROOT}"
+    export DSH_BRIDGE_TTL_SECONDS="${BRIDGE_TTL_SECONDS}"
+    export DSH_BRIDGE_CAFFEINATE="${BRIDGE_CAFFEINATE}"
+    export DSH_BRIDGE_STATUS_FILE="${BRIDGE_STATUS_FILE}"
+    nohup "${node_bin}" "${bridge_script}" </dev/null >>"${BRIDGE_LOG_FILE}" 2>&1 &
+    echo "$!" > "${BRIDGE_PID_FILE}"
+  )
+
+  local started_pid
+  started_pid="$(cat "${BRIDGE_PID_FILE}")"
+  local attempt=0
+  while [[ "${attempt}" -lt 24 ]]; do
+    if ! is_pid_running "${started_pid}"; then
+      rm -f "${BRIDGE_PID_FILE}"
+      echo "[local-agent] ERROR: desktop-bridge-agent exited prematurely. Check ${BRIDGE_LOG_FILE}" >&2
+      tail -n 20 "${BRIDGE_LOG_FILE}" >&2 || true
+      exit 1
+    fi
+    if [[ -f "${BRIDGE_STATUS_FILE}" ]] && grep -q '"connected":true' "${BRIDGE_STATUS_FILE}" 2>/dev/null; then
+      print_bridge_status_json
+      return 0
+    fi
+    sleep 0.25
+    attempt=$((attempt + 1))
+  done
+
+  print_bridge_status_json
+}
+
+cmd_bridge_stop() {
+  stop_bridge_quietly
+  print_bridge_status_json
 }
 
 probe_health_ready() {
@@ -306,6 +471,7 @@ cmd_start() {
 }
 
 cmd_stop() {
+  stop_bridge_quietly
   local pid=""
   pid="$(read_live_pid || true)"
   if [[ -n "${pid}" ]]; then
@@ -375,6 +541,30 @@ while [[ "$#" -gt 0 ]]; do
       WORKSPACE_ROOT="${2:-}"
       shift 2
       ;;
+    --relay-url)
+      BRIDGE_RELAY_URL="${2:-}"
+      shift 2
+      ;;
+    --node-id)
+      BRIDGE_NODE_ID="${2:-}"
+      shift 2
+      ;;
+    --node-name)
+      BRIDGE_NODE_NAME="${2:-}"
+      shift 2
+      ;;
+    --ttl)
+      BRIDGE_TTL_SECONDS="${2:-14400}"
+      shift 2
+      ;;
+    --caffeinate)
+      BRIDGE_CAFFEINATE="1"
+      shift 1
+      ;;
+    --no-caffeinate)
+      BRIDGE_CAFFEINATE="0"
+      shift 1
+      ;;
     -h|--help)
       usage
       exit 0
@@ -398,6 +588,9 @@ case "${COMMAND}" in
   status) print_status_json ;;
   token) cmd_token ;;
   logs) cmd_logs ;;
+  bridge-start) cmd_bridge_start ;;
+  bridge-stop) cmd_bridge_stop ;;
+  bridge-status) print_bridge_status_json ;;
   *)
     echo "[local-agent] ERROR: unknown command: ${COMMAND}" >&2
     usage >&2

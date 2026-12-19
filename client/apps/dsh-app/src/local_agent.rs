@@ -19,6 +19,71 @@ pub const fn is_local_agent_supported() -> bool {
   crate::platform::ClientCapabilities::current().local_agent_host
 }
 
+/// Default auto-disconnect timeout for the Desktop outbound remote-control bridge (4 hours).
+pub const DEFAULT_BRIDGE_TTL_SECONDS: u64 = 4 * 60 * 60;
+
+/// Live status snapshot of the optional Desktop outbound remote-control bridge daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesktopBridgeStatus {
+  pub running: bool,
+  pub connected: bool,
+  pub pid: Option<u32>,
+  pub node_id: Option<String>,
+  pub node_name: Option<String>,
+  pub relay_url: Option<String>,
+  pub expires_at: Option<String>,
+  pub caffeinate: bool,
+  pub last_error: Option<String>,
+  pub log_file: String,
+}
+
+/// Parameters for starting the opt-in outbound WSS Desktop Bridge daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartDesktopBridgeRequest {
+  pub relay_url: String,
+  pub relay_token: String,
+  pub node_id: Option<String>,
+  pub node_name: Option<String>,
+  pub workspace_dir: Option<String>,
+  pub ttl_seconds: u64,
+  pub caffeinate: bool,
+}
+
+/// Parse the redacted single-line JSON output emitted by `local-agent.sh bridge-status|bridge-start|bridge-stop`.
+pub fn parse_desktop_bridge_status_json(raw: &str) -> Result<DesktopBridgeStatus, String> {
+  let line = raw
+    .lines()
+    .rev()
+    .find(|l| l.trim_start().starts_with('{'))
+    .unwrap_or(raw)
+    .trim();
+  let val: Value =
+    serde_json::from_str(line).map_err(|err| format!("Invalid bridge status JSON: {err}"))?;
+  let opt_str = |key: &str| {
+    val
+      .get(key)
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string)
+  };
+  Ok(DesktopBridgeStatus {
+    running: val.get("running").and_then(Value::as_bool).unwrap_or(false),
+    connected: val.get("connected").and_then(Value::as_bool).unwrap_or(false),
+    pid: val
+      .get("pid")
+      .and_then(Value::as_u64)
+      .and_then(|n| u32::try_from(n).ok()),
+    node_id: opt_str("node_id"),
+    node_name: opt_str("node_name"),
+    relay_url: opt_str("relay_url"),
+    expires_at: opt_str("expires_at"),
+    caffeinate: val.get("caffeinate").and_then(Value::as_bool).unwrap_or(false),
+    last_error: opt_str("last_error"),
+    log_file: opt_str("log_file").unwrap_or_default(),
+  })
+}
+
 /// Live status snapshot of the local loopback `dsh-api-server` node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAgentStatus {
@@ -207,12 +272,17 @@ mod native_agent {
     None
   }
 
-  fn run_script(script: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("/usr/bin/env")
-      .arg("bash")
-      .arg(script)
-      .args(args)
-      .stdin(Stdio::null())
+  fn run_script_with_env(
+    script: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+  ) -> Result<String, String> {
+    let mut cmd = Command::new("/usr/bin/env");
+    cmd.arg("bash").arg(script).args(args).stdin(Stdio::null());
+    for (k, v) in extra_env {
+      cmd.env(k, v);
+    }
+    let output = cmd
       .output()
       .map_err(|err| format!("Failed to invoke local-agent.sh: {err}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -226,6 +296,10 @@ mod native_agent {
       });
     }
     Ok(stdout)
+  }
+
+  fn run_script(script: &Path, args: &[&str]) -> Result<String, String> {
+    run_script_with_env(script, args, &[])
   }
 
   pub fn probe_local_agent(local_projects: &[String]) -> LocalAgentStatus {
@@ -280,6 +354,66 @@ mod native_agent {
       .ok_or_else(|| "Could not locate dsh-stack/server/scripts/local-agent.sh".to_string())?;
     Ok(run_script(&script, &["token"])?.trim().to_string())
   }
+
+  pub fn probe_desktop_bridge(local_projects: &[String]) -> DesktopBridgeStatus {
+    let Some(script) = discover_local_agent_script(local_projects) else {
+      return DesktopBridgeStatus::default();
+    };
+    match run_script(&script, &["bridge-status"]) {
+      Ok(out) => parse_desktop_bridge_status_json(&out).unwrap_or_default(),
+      Err(_) => DesktopBridgeStatus::default(),
+    }
+  }
+
+  pub fn start_desktop_bridge(
+    local_projects: &[String],
+    req: &StartDesktopBridgeRequest,
+  ) -> Result<DesktopBridgeStatus, String> {
+    let script = discover_local_agent_script(local_projects).ok_or_else(|| {
+      "Could not locate dsh-stack/server/scripts/local-agent.sh. Add your dsh-stack folder under Local Projects or set DSH_LOCAL_AGENT_SCRIPT."
+        .to_string()
+    })?;
+    let relay = req.relay_url.trim();
+    if relay.is_empty() {
+      return Err("Relay server URL is required to start Desktop Bridge.".to_string());
+    }
+    if req.relay_token.trim().is_empty() {
+      return Err("Relay server Bearer token is required to start Desktop Bridge.".to_string());
+    }
+    let ttl_str = req.ttl_seconds.clamp(60, 24 * 60 * 60).to_string();
+    let mut args: Vec<&str> = vec!["bridge-start", "--relay-url", relay, "--ttl", &ttl_str];
+    if let Some(id) = req.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      args.push("--node-id");
+      args.push(id);
+    }
+    if let Some(name) = req.node_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      args.push("--node-name");
+      args.push(name);
+    }
+    if let Some(ws) = req.workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      args.push("--workspace");
+      args.push(ws);
+    }
+    if req.caffeinate {
+      args.push("--caffeinate");
+    } else {
+      args.push("--no-caffeinate");
+    }
+    // Pass relay token strictly via child process environment (never CLI argv).
+    let out = run_script_with_env(
+      &script,
+      &args,
+      &[("DSH_BRIDGE_RELAY_TOKEN", req.relay_token.trim())],
+    )?;
+    parse_desktop_bridge_status_json(&out)
+  }
+
+  pub fn stop_desktop_bridge(local_projects: &[String]) -> Result<DesktopBridgeStatus, String> {
+    let script = discover_local_agent_script(local_projects)
+      .ok_or_else(|| "Could not locate dsh-stack/server/scripts/local-agent.sh".to_string())?;
+    let out = run_script(&script, &["bridge-stop"])?;
+    parse_desktop_bridge_status_json(&out)
+  }
 }
 
 #[cfg(not(all(
@@ -309,10 +443,26 @@ mod native_agent {
   pub fn read_local_agent_token(_local_projects: &[String]) -> Result<String, String> {
     Err("Local Agent node is only supported on Desktop targets".to_string())
   }
+
+  pub fn probe_desktop_bridge(_local_projects: &[String]) -> DesktopBridgeStatus {
+    DesktopBridgeStatus::default()
+  }
+
+  pub fn start_desktop_bridge(
+    _local_projects: &[String],
+    _req: &StartDesktopBridgeRequest,
+  ) -> Result<DesktopBridgeStatus, String> {
+    Err("Desktop Bridge is only supported on Desktop targets".to_string())
+  }
+
+  pub fn stop_desktop_bridge(_local_projects: &[String]) -> Result<DesktopBridgeStatus, String> {
+    Err("Desktop Bridge is only supported on Desktop targets".to_string())
+  }
 }
 
 pub use native_agent::{
-  probe_local_agent, read_local_agent_token, start_local_agent, stop_local_agent,
+  probe_desktop_bridge, probe_local_agent, read_local_agent_token, start_desktop_bridge,
+  start_local_agent, stop_desktop_bridge, stop_local_agent,
 };
 
 #[cfg(test)]
@@ -360,5 +510,21 @@ mod tests {
       store.find(&id2).unwrap().bearer_token,
       "tok-22222222222222222222222222222222"
     );
+  }
+
+  #[test]
+  fn parses_desktop_bridge_status_json_cleanly() {
+    let raw = r#"{"running":true,"connected":true,"pid":8888,"node_id":"mac-studio","node_name":"Work Mac","relay_url":"https://dsh.example.dev","expires_at":"2026-12-19T18:00:00Z","caffeinate":true,"last_error":null,"log_file":"/tmp/bridge.log"}"#;
+    let st = parse_desktop_bridge_status_json(raw).unwrap();
+    assert!(st.running);
+    assert!(st.connected);
+    assert_eq!(st.pid, Some(8888));
+    assert_eq!(st.node_id.as_deref(), Some("mac-studio"));
+    assert_eq!(st.node_name.as_deref(), Some("Work Mac"));
+    assert_eq!(st.relay_url.as_deref(), Some("https://dsh.example.dev"));
+    assert_eq!(st.expires_at.as_deref(), Some("2026-12-19T18:00:00Z"));
+    assert!(st.caffeinate);
+    assert!(st.last_error.is_none());
+    assert_eq!(st.log_file, "/tmp/bridge.log");
   }
 }
