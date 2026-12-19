@@ -180,6 +180,11 @@
       config:
         tokensFile: !!js process.env.DSH_TOKENS_FILE || ((process.env.DSH_HOME || '/var/lib/dsh') + '/auth-tokens.json')
 
+    # Pure-Host Outbound WSS Reverse Bridge for remote control of Mac/Linux DSH Desktop (`DSH_ENABLE_BRIDGE`)
+    - id: desktop-bridge
+      name: ./plugins/desktop-bridge/index.mjs
+      disabled: !!js "process.env.DSH_ENABLE_BRIDGE === '0' || process.env.DSH_ENABLE_BRIDGE === 'false'"
+
 # Move single-session agent tools behind per-session presets (matching `web-app`)
 - id: tool-plugin-manager
   disabled: true
