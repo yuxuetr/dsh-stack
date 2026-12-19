@@ -7,8 +7,8 @@
 use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
-  Button, ButtonSize, ButtonVariant, LayoutOrientation, ResizableHandle, ResizablePanel,
-  ResizablePanelGroup, Spinner, SpinnerSize, Textarea, TextareaSize,
+  Button, ButtonSize, ButtonVariant, Input, InputSize, LayoutOrientation, ResizableHandle,
+  ResizablePanel, ResizablePanelGroup, Spinner, SpinnerSize, Textarea, TextareaSize,
 };
 use dsh_client_rs::{
   PromptContentPart, PromptMode, SessionAddress, SessionFollowRequest, SessionPromptRequest,
@@ -16,10 +16,11 @@ use dsh_client_rs::{
 };
 use uuid::Uuid;
 
+use crate::clipboard;
 use crate::i18n::{CopyKey, Locale};
 use crate::markdown::MarkdownView;
 use crate::state::{AppState, BannerKind};
-use crate::transcript::{TranscriptEntry, TranscriptState};
+use crate::transcript::{RawSessionEventRecord, TranscriptEntry, TranscriptState};
 use crate::views::chat::DiffHunksView;
 pub use crate::views::file_preview::{
   CsvTablePreview, FilePreviewPane, JsonTreePreview, MAX_IMAGE_PREVIEW_BYTES,
@@ -51,6 +52,7 @@ pub enum WorkbenchTabKind {
   Sidechat {
     side_session_id: String,
   },
+  EventInspector,
 }
 
 /// One open tab in the dockable right workbench.
@@ -192,6 +194,20 @@ impl WorkbenchState {
     self.open = true;
   }
 
+  /// Open (or focus) the read-only raw session event inspector tab.
+  pub fn open_event_inspector(&mut self) {
+    let id = "events".to_string();
+    if !self.tabs.iter().any(|t| t.id == id) {
+      self.tabs.push(WorkbenchTab {
+        id: id.clone(),
+        title: "事件检查器".to_string(),
+        kind: WorkbenchTabKind::EventInspector,
+      });
+    }
+    self.active_tab_id = Some(id);
+    self.open = true;
+  }
+
   /// Collect all currently open sidechat session ids (used to call `sidechat/archiveUnused` on reset).
   pub fn sidechat_session_ids(&self) -> Vec<String> {
     self
@@ -326,6 +342,7 @@ fn format_tab_display_title(tab: &WorkbenchTab, locale: Locale) -> String {
     WorkbenchTabKind::File { path } if path.trim_matches('/').is_empty() => {
       locale.pick("文件", "File").to_string()
     }
+    WorkbenchTabKind::EventInspector => locale.pick("事件检查器", "Event Inspector").to_string(),
     _ => tab.title.clone(),
   }
 }
@@ -335,6 +352,7 @@ fn format_tab_display_title(tab: &WorkbenchTab, locale: Locale) -> String {
 pub fn RightWorkbenchPanel(
   session_id: String,
   mut workbench: Signal<WorkbenchState>,
+  #[props(default)] raw_events: Vec<RawSessionEventRecord>,
   #[props(default)] show_width_toggle: bool,
   #[props(default = true)] allow_split: bool,
 ) -> Element {
@@ -511,6 +529,14 @@ pub fn RightWorkbenchPanel(
             },
             "{locale.t(CopyKey::WbAddSidechat)}"
           }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            title: locale.pick("打开只读原始会话事件检查器", "Open read-only raw session event inspector"),
+            onclick: move |_| workbench.write().open_event_inspector(),
+            if locale == Locale::EnUs { "Events" } else { "事件" }
+          }
         }
 
         div { class: "flex shrink-0 items-center gap-1",
@@ -585,6 +611,7 @@ pub fn RightWorkbenchPanel(
                       session_id: session_id.clone(),
                       tab: primary,
                       workbench,
+                      raw_events: raw_events.clone(),
                     }
                   }
                 }
@@ -635,6 +662,7 @@ pub fn RightWorkbenchPanel(
                       session_id: session_id.clone(),
                       tab: secondary,
                       workbench,
+                      raw_events: raw_events.clone(),
                     }
                   }
                 }
@@ -646,6 +674,7 @@ pub fn RightWorkbenchPanel(
             session_id: session_id.clone(),
             tab,
             workbench,
+            raw_events,
           }
         } else {
           div { class: "flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground",
@@ -668,6 +697,7 @@ fn WorkbenchTabBody(
   session_id: String,
   tab: WorkbenchTab,
   mut workbench: Signal<WorkbenchState>,
+  #[props(default)] raw_events: Vec<RawSessionEventRecord>,
 ) -> Element {
   match tab {
     WorkbenchTab {
@@ -729,6 +759,255 @@ fn WorkbenchTabBody(
         side_session_id,
       }
     },
+    WorkbenchTab {
+      kind: WorkbenchTabKind::EventInspector,
+      ..
+    } => rsx! {
+      EventInspectorPanel {
+        session_id,
+        events: raw_events,
+      }
+    },
+  }
+}
+
+/// Filter category for the read-only raw session event inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventCategoryFilter {
+  All,
+  Messages,
+  Tools,
+  Turns,
+  Plugins,
+}
+
+impl EventCategoryFilter {
+  fn matches(self, kind: &str) -> bool {
+    match self {
+      Self::All => true,
+      Self::Messages => {
+        kind.contains("message") || kind.starts_with("user/") || kind.starts_with("assistant/")
+      }
+      Self::Tools => kind.starts_with("tool/") || kind.starts_with("tool-"),
+      Self::Turns => kind.starts_with("turn/") || kind.starts_with("session/"),
+      Self::Plugins => kind == "plugin" || kind.starts_with("plugin:"),
+    }
+  }
+}
+
+/// Read-only developer inspector displaying bounded raw `SessionWireEvent` frames with category filter,
+/// keyword search, JSON tree preview, and clipboard copy.
+#[component]
+pub fn EventInspectorPanel(session_id: String, events: Vec<RawSessionEventRecord>) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let mut category = use_signal(|| EventCategoryFilter::All);
+  let mut query = use_signal(String::new);
+  let mut newest_first = use_signal(|| true);
+  let mut selected_seq = use_signal(|| None::<u64>);
+
+  let q_lower = query.read().trim().to_ascii_lowercase();
+  let active_cat = category();
+  let mut filtered: Vec<&RawSessionEventRecord> = events
+    .iter()
+    .filter(|ev| {
+      if !active_cat.matches(&ev.kind) {
+        return false;
+      }
+      if q_lower.is_empty() {
+        return true;
+      }
+      ev.kind.to_ascii_lowercase().contains(&q_lower)
+        || ev.summary.to_ascii_lowercase().contains(&q_lower)
+        || ev.seq.to_string().contains(&q_lower)
+    })
+    .collect();
+  if newest_first() {
+    filtered.reverse();
+  }
+
+  let selected_event = selected_seq()
+    .and_then(|seq| filtered.iter().copied().find(|e| e.seq == seq))
+    .or_else(|| filtered.first().copied())
+    .cloned();
+
+  let total_count = events.len();
+  let shown_count = filtered.len();
+
+  rsx! {
+    div { class: "flex h-full min-h-0 flex-col bg-background/40 overflow-hidden",
+      // Top filter & search toolbar
+      div { class: "border-b border-border bg-card/60 p-2.5 space-y-2 shrink-0",
+        div { class: "flex flex-wrap items-center justify-between gap-2 text-xs",
+          div { class: "flex items-center gap-1.5 min-w-0",
+            span { class: "font-semibold text-foreground",
+              if locale == Locale::EnUs { "Raw Event Inspector" } else { "原始事件检查器" }
+            }
+            Badge {
+              variant: BadgeVariant::Secondary,
+              style: BadgeStyle::Soft,
+              size: BadgeSize::Xs,
+              class: "dsh-mono whitespace-nowrap",
+              "{shown_count}/{total_count}"
+            }
+            Badge {
+              variant: BadgeVariant::Outline,
+              style: BadgeStyle::Outline,
+              size: BadgeSize::Xs,
+              class: "whitespace-nowrap",
+              if locale == Locale::EnUs { "Read-only" } else { "只读" }
+            }
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| newest_first.set(!newest_first()),
+            if newest_first() {
+              if locale == Locale::EnUs { "Newest First" } else { "最新在前" }
+            } else if locale == Locale::EnUs {
+              "Oldest First"
+            } else {
+              "按序正排"
+            }
+          }
+        }
+
+        div { class: "flex flex-wrap items-center gap-1",
+          for (cat, zh, en) in [
+            (EventCategoryFilter::All, "全部", "All"),
+            (EventCategoryFilter::Messages, "消息", "Messages"),
+            (EventCategoryFilter::Tools, "工具", "Tools"),
+            (EventCategoryFilter::Turns, "轮次", "Turns"),
+            (EventCategoryFilter::Plugins, "插件", "Plugins"),
+          ] {
+            Button {
+              key: "ev-cat-{en}",
+              variant: if active_cat == cat { ButtonVariant::Primary } else { ButtonVariant::Outline },
+              size: ButtonSize::Xs,
+              class: "h-6 px-2 text-[11px] whitespace-nowrap",
+              onclick: move |_| category.set(cat),
+              {locale.pick(zh, en)}
+            }
+          }
+        }
+
+        Input {
+          size: InputSize::Sm,
+          class: "text-xs dsh-mono",
+          value: query(),
+          placeholder: locale.pick(
+            "按事件类型、seq 或摘要搜索…",
+            "Filter by event type, seq, or summary...",
+          ),
+          on_value_change: move |v: String| query.set(v),
+        }
+      }
+
+      // Event list (top half) + JSON payload inspector (bottom half)
+      div { class: "flex min-h-0 flex-1 flex-col divide-y divide-border overflow-hidden",
+        div { class: "min-h-[120px] max-h-[46%] overflow-y-auto divide-y divide-border/50",
+          if filtered.is_empty() {
+            div { class: "p-6 text-center text-xs text-muted-foreground",
+              if locale == Locale::EnUs {
+                "No raw session events match the current filter."
+              } else {
+                "当前筛选条件下暂无原始会话事件。"
+              }
+            }
+          } else {
+            for ev in filtered {
+              {
+                let is_sel = selected_event.as_ref().is_some_and(|s| s.seq == ev.seq);
+                let seq_val = ev.seq;
+                let badge_variant = if ev.kind.starts_with("tool/") {
+                  BadgeVariant::Warning
+                } else if ev.kind == "plugin" {
+                  BadgeVariant::Info
+                } else if ev.kind.starts_with("turn/") {
+                  BadgeVariant::Success
+                } else {
+                  BadgeVariant::Secondary
+                };
+                rsx! {
+                  button {
+                    key: "raw-ev-{ev.seq}",
+                    r#type: "button",
+                    class: if is_sel {
+                      "flex w-full items-center gap-2 bg-accent/80 px-2.5 py-1.5 text-left text-xs"
+                    } else {
+                      "flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-muted/60"
+                    },
+                    onclick: move |_| selected_seq.set(Some(seq_val)),
+                    span { class: "w-10 shrink-0 dsh-mono text-[10px] text-muted-foreground", "#{ev.seq}" }
+                    Badge {
+                      variant: badge_variant,
+                      style: BadgeStyle::Soft,
+                      size: BadgeSize::Xs,
+                      class: "dsh-mono whitespace-nowrap shrink-0",
+                      "{ev.kind}"
+                    }
+                    span { class: "min-w-0 flex-1 truncate text-[11px] text-foreground", "{ev.summary}" }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        div { class: "min-h-0 flex-1 overflow-y-auto p-2.5 space-y-2",
+          if let Some(ev) = selected_event {
+            {
+              let full_envelope = serde_json::json!({
+                "sessionId": session_id,
+                "seq": ev.seq,
+                "time": ev.time,
+                "type": ev.kind,
+                "data": ev.data,
+              });
+              let raw_json_for_copy =
+                serde_json::to_string_pretty(&full_envelope).unwrap_or_default();
+              rsx! {
+                div { class: "flex flex-wrap items-center justify-between gap-2 text-[11px]",
+                  div { class: "flex items-center gap-1.5 dsh-mono text-muted-foreground min-w-0",
+                    span { class: "font-semibold text-foreground", "#{ev.seq} · {ev.kind}" }
+                    span { "t={ev.time}" }
+                  }
+                  Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Xs,
+                    class: "h-6 px-2 text-[11px] whitespace-nowrap shrink-0",
+                    onclick: move |_| {
+                      let text = raw_json_for_copy.clone();
+                      spawn(async move {
+                        let _ = clipboard::copy_text(text).await;
+                        if let Some(st) = state {
+                          let loc = *st.locale.peek();
+                          st.notify(
+                            BannerKind::Info,
+                            loc.pick("已复制事件 JSON", "Copied event JSON"),
+                          );
+                        }
+                      });
+                    },
+                    if locale == Locale::EnUs { "Copy JSON" } else { "复制 JSON" }
+                  }
+                }
+                JsonTreePreview { value: full_envelope }
+              }
+            }
+          } else {
+            div { class: "py-6 text-center text-xs text-muted-foreground",
+              if locale == Locale::EnUs {
+                "Select an event above to inspect its raw JSON payload."
+              } else {
+                "点击上方任意事件即可查看其完整 JSON 载荷。"
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 

@@ -251,6 +251,146 @@ pub struct WorktreeBadgeInfo {
   pub owned: bool,
 }
 
+/// Maximum number of raw `SessionWireEvent` records retained per session for the read-only Event Inspector.
+pub const MAX_RAW_EVENTS: usize = 300;
+
+/// One bounded raw session event retained for read-only developer protocol inspection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawSessionEventRecord {
+  pub seq: u64,
+  pub time: u64,
+  pub kind: String,
+  pub summary: String,
+  pub data: Value,
+}
+
+/// One task node inside an experimental `timeline` projection tree.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineTaskView {
+  pub id: String,
+  #[serde(default)]
+  pub parent: Option<String>,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub description: String,
+  /// `"pending" | "active" | "paused" | "blocked" | "done" | "retired"`
+  #[serde(default)]
+  pub status: String,
+  #[serde(default)]
+  pub done: [f64; 2],
+  #[serde(default)]
+  pub priority: Option<String>,
+  #[serde(default)]
+  pub note: String,
+}
+
+impl TimelineTaskView {
+  /// Clamped fractional completion `0.0..=1.0`, safe against zero/NaN denominators.
+  pub fn progress_ratio(&self) -> f64 {
+    let denom = self.done[1];
+    if denom.is_finite() && denom > 0.0 && self.done[0].is_finite() {
+      (self.done[0] / denom).clamp(0.0, 1.0)
+    } else if self.status == "done" {
+      1.0
+    } else {
+      0.0
+    }
+  }
+}
+
+/// One hierarchical task tree inside `projections.timeline`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineTreeView {
+  pub id: String,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub tasks: Vec<TimelineTaskView>,
+}
+
+impl TimelineTreeView {
+  /// Count `(done, active_total)` excluding `"retired"` tasks.
+  pub fn completed_and_total(&self) -> (usize, usize) {
+    let mut done = 0usize;
+    let mut total = 0usize;
+    for t in &self.tasks {
+      if t.status == "retired" {
+        continue;
+      }
+      total += 1;
+      if t.status == "done" {
+        done += 1;
+      }
+    }
+    (done, total)
+  }
+}
+
+/// Progress summary groups inside one `timeline` interval report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineReportSummary {
+  #[serde(default)]
+  pub progress: Vec<String>,
+  #[serde(default)]
+  pub uncertainties: Vec<String>,
+  #[serde(default)]
+  pub user_actions: Vec<String>,
+}
+
+/// One interval/stage summary report emitted by `@deepseek-ai/dsh-timeline`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineIntervalReport {
+  pub id: String,
+  #[serde(default)]
+  pub level: u8,
+  #[serde(default)]
+  pub start: u64,
+  #[serde(default)]
+  pub end: u64,
+  #[serde(default)]
+  pub tool_count: u64,
+  #[serde(default)]
+  pub covered: u64,
+  #[serde(default)]
+  pub summary: TimelineReportSummary,
+}
+
+/// Wire view of the optional `timeline` session projection (`projections["timeline"]`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineProjectionView {
+  #[serde(default)]
+  pub trees: Vec<TimelineTreeView>,
+  #[serde(default)]
+  pub active_tree_id: Option<String>,
+  #[serde(default)]
+  pub reports: Vec<TimelineIntervalReport>,
+  #[serde(default)]
+  pub error: Option<String>,
+}
+
+impl TimelineProjectionView {
+  pub fn is_empty(&self) -> bool {
+    self.trees.is_empty() && self.reports.is_empty() && self.error.is_none()
+  }
+
+  pub fn active_tree(&self) -> Option<&TimelineTreeView> {
+    if let Some(active_id) = self.active_tree_id.as_deref()
+      && let Some(found) = self.trees.iter().find(|t| t.id == active_id)
+    {
+      return Some(found);
+    }
+    self.trees.last()
+  }
+}
+
 /// Complete client-side conversation state for one followed session.
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptState {
@@ -268,6 +408,7 @@ pub struct TranscriptState {
   pub permission_preset: Option<String>,
   pub plan_mode: PlanModeProjection,
   pub goal: Option<GoalProjection>,
+  pub timeline: Option<TimelineProjectionView>,
   pub subagent_catalog: Vec<SubagentCatalogEntry>,
   pub subagent_identity: Option<SubagentIdentityProjection>,
   pub agent_team: Option<TeamProjection>,
@@ -278,6 +419,7 @@ pub struct TranscriptState {
   pub queued_next_step: Vec<QueuedMessageView>,
   pub feedback: HashMap<String, MessageFeedbackItem>,
   pub entries: Vec<TranscriptEntry>,
+  pub raw_events: Vec<RawSessionEventRecord>,
   pub streaming: Option<StreamingDraft>,
   tool_names: HashMap<String, String>,
   command_seqs: HashMap<String, (u64, String)>,
@@ -307,6 +449,7 @@ impl TranscriptState {
         self.cursor = cursor;
         self.has_more = has_more;
         self.entries.clear();
+        self.raw_events.clear();
         self.tool_names.clear();
         self.command_seqs.clear();
         self.oldest_seq = None;
@@ -315,6 +458,7 @@ impl TranscriptState {
         self.permission_preset = None;
         self.plan_mode = PlanModeProjection::default();
         self.goal = None;
+        self.timeline = None;
         self.subagent_catalog.clear();
         self.subagent_identity = None;
         self.agent_team = None;
@@ -348,6 +492,9 @@ impl TranscriptState {
         }
         if let Some(goal) = extract_goal_from_projections(&projections.values) {
           self.goal = Some(goal);
+        }
+        if let Some(tl) = extract_timeline_from_projections(&projections.values) {
+          self.timeline = Some(tl);
         }
         if let Some(catalog) = extract_subagent_catalog_from_projections(&projections.values) {
           self.subagent_catalog = catalog;
@@ -435,6 +582,9 @@ impl TranscriptState {
     if let Some(wt) = extract_worktrees_from_projections(values) {
       self.worktrees = wt;
     }
+    if let Some(tl) = extract_timeline_from_projections(values) {
+      self.timeline = Some(tl);
+    }
   }
 
   /// Effective session working directory (latest `workspace-root/change` or snapshot header `cwd`).
@@ -494,6 +644,7 @@ impl TranscriptState {
       Some(prev) => prev.min(seq),
       None => seq,
     });
+    self.record_raw_event(&event);
 
     match event.kind.as_str() {
       "turn/start" => {
@@ -1163,6 +1314,26 @@ impl TranscriptState {
       self.entries.push(entry);
     }
   }
+
+  fn record_raw_event(&mut self, event: &SessionWireEvent) {
+    let record = RawSessionEventRecord {
+      seq: event.seq,
+      time: event.time,
+      kind: event.kind.clone(),
+      summary: summarize_raw_event(event),
+      data: event.data.clone(),
+    };
+    if let Some(existing) = self.raw_events.iter_mut().find(|r| r.seq == record.seq) {
+      *existing = record;
+    } else {
+      self.raw_events.push(record);
+      self.raw_events.sort_by_key(|r| r.seq);
+      if self.raw_events.len() > MAX_RAW_EVENTS {
+        let overflow = self.raw_events.len() - MAX_RAW_EVENTS;
+        self.raw_events.drain(0..overflow);
+      }
+    }
+  }
 }
 
 /// Extract a human-readable session title from `SessionSummary` projections, with ID fallback.
@@ -1286,6 +1457,121 @@ fn extract_goal_from_projections(
     return None;
   }
   serde_json::from_value::<GoalProjection>(val.clone()).ok()
+}
+
+fn extract_timeline_from_projections(
+  values: &std::collections::BTreeMap<String, Value>,
+) -> Option<TimelineProjectionView> {
+  let val = values.get("timeline")?;
+  if val.is_null() {
+    return None;
+  }
+  serde_json::from_value::<TimelineProjectionView>(val.clone()).ok()
+}
+
+fn summarize_raw_event(event: &SessionWireEvent) -> String {
+  match event.kind.as_str() {
+    "plugin" => event
+      .data
+      .get("type")
+      .and_then(Value::as_str)
+      .unwrap_or("plugin")
+      .to_string(),
+    "tool/call" => event
+      .data
+      .get("name")
+      .or_else(|| event.data.get("toolName"))
+      .and_then(Value::as_str)
+      .unwrap_or("tool/call")
+      .to_string(),
+    "tool/result" => {
+      let id = event
+        .data
+        .get("toolCallId")
+        .or_else(|| event.data.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+      let err_tag = if event
+        .data
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+      {
+        " [error]"
+      } else {
+        ""
+      };
+      if id.is_empty() {
+        format!("result{err_tag}")
+      } else {
+        format!("{id}{err_tag}")
+      }
+    }
+    "user/message" => {
+      let blocks = parse_content_blocks(
+        event
+          .data
+          .get("content")
+          .or_else(|| event.data.get("message").and_then(|m| m.get("content"))),
+      );
+      let (text, attachments) = extract_user_content(&blocks);
+      if !text.trim().is_empty() {
+        preview_line(&text, 72)
+      } else if !attachments.is_empty() {
+        format!("{} attachment(s)", attachments.len())
+      } else {
+        "user/message".to_string()
+      }
+    }
+    "assistant/message" => {
+      let msg = event.data.get("message").unwrap_or(&event.data);
+      let blocks = parse_content_blocks(msg.get("content"));
+      let mut text = String::new();
+      let mut tools = 0usize;
+      for block in blocks {
+        match block {
+          ContentBlock::Known(KnownContentBlock::Text { text: t }) if text.is_empty() => {
+            text = preview_line(&t, 72);
+          }
+          ContentBlock::Known(KnownContentBlock::ToolCall { .. }) => tools += 1,
+          _ => {}
+        }
+      }
+      if !text.is_empty() {
+        text
+      } else if tools > 0 {
+        format!("{tools} tool call(s)")
+      } else {
+        "assistant/message".to_string()
+      }
+    }
+    "turn/end" => event
+      .data
+      .get("reason")
+      .and_then(Value::as_str)
+      .or_else(|| {
+        event
+          .data
+          .get("reason")
+          .and_then(|r| r.get("kind"))
+          .and_then(Value::as_str)
+      })
+      .unwrap_or("completed")
+      .to_string(),
+    "session/title" | "title/set" => event
+      .data
+      .get("title")
+      .and_then(Value::as_str)
+      .map(|t| preview_line(t, 72))
+      .unwrap_or_else(|| event.kind.clone()),
+    "workspace-root/change" => event
+      .data
+      .get("cwd")
+      .and_then(Value::as_str)
+      .unwrap_or("workspace-root/change")
+      .to_string(),
+    _ => preview_line(&format_json_compact(&event.data), 72),
+  }
 }
 
 fn extract_inbox_from_projections(
@@ -2377,5 +2663,111 @@ mod tests {
       },
     ));
     assert!(slot.is_none());
+  }
+
+  #[test]
+  fn parses_timeline_projection_and_bounds_raw_event_ring_buffer() {
+    let mut values = BTreeMap::new();
+    values.insert(
+      "timeline".to_string(),
+      json!({
+        "activeTreeId": "tree-1",
+        "trees": [{
+          "id": "tree-1",
+          "title": "Release v1.0",
+          "description": "Ship desktop & web",
+          "tasks": [
+            {
+              "id": "t-1",
+              "parent": null,
+              "title": "Build artifacts",
+              "description": "",
+              "status": "done",
+              "done": [2, 2],
+              "priority": "P0",
+              "note": "Completed cleanly"
+            },
+            {
+              "id": "t-2",
+              "parent": "t-1",
+              "title": "Run smoke checks",
+              "description": "",
+              "status": "active",
+              "done": [1, 2],
+              "priority": "P1",
+              "note": "Checking macOS"
+            }
+          ]
+        }],
+        "reports": [{
+          "id": "rep-1",
+          "level": 0,
+          "start": 1000,
+          "end": 2000,
+          "toolCount": 5,
+          "covered": 5,
+          "summary": {
+            "progress": ["Compiled release binary"],
+            "uncertainties": [],
+            "userActions": ["Approve deploy"]
+          }
+        }],
+        "error": null
+      }),
+    );
+
+    let mut tr = TranscriptState::new("sess-tl");
+    tr.apply_follow_frame(SessionFollowFrame::Snapshot {
+      header: SessionWireHeader {
+        version: 1,
+        id: "sess-tl".to_string(),
+        created_at: 1000,
+        cwd: Some("/workspaces".to_string()),
+        parent_session: None,
+        is_seeded: false,
+        origin: None,
+        delegation_depth: None,
+        agent_preset: None,
+      },
+      cursor: 5,
+      records: vec![SessionEventEntry {
+        kind: "event".into(),
+        event: make_event("turn/start", 1, json!({ "turn": 1 })),
+      }],
+      has_more: false,
+      projections: SessionProjectionBaseline {
+        as_of_seq: 1,
+        values,
+      },
+      assistant_stream: None,
+    });
+
+    let tl = tr.timeline.as_ref().expect("timeline projection parsed");
+    assert!(!tl.is_empty());
+    let active = tl.active_tree().expect("active tree resolved");
+    assert_eq!(active.title, "Release v1.0");
+    assert_eq!(active.completed_and_total(), (1, 2));
+    assert!((active.tasks[1].progress_ratio() - 0.5).abs() < 1e-6);
+    assert_eq!(tl.reports.len(), 1);
+
+    // Bounded raw-event ring buffer never exceeds MAX_RAW_EVENTS.
+    for seq in 2..=(MAX_RAW_EVENTS as u64 + 25) {
+      tr.apply_follow_frame(SessionFollowFrame::Event {
+        event: make_event(
+          "plugin",
+          seq,
+          json!({ "type": "plugin:timeline/tree", "seq": seq }),
+        ),
+      });
+    }
+    assert_eq!(tr.raw_events.len(), MAX_RAW_EVENTS);
+    assert_eq!(
+      tr.raw_events.last().map(|r| r.seq),
+      Some(MAX_RAW_EVENTS as u64 + 25)
+    );
+    assert_eq!(
+      tr.raw_events.last().map(|r| r.summary.as_str()),
+      Some("plugin:timeline/tree")
+    );
   }
 }

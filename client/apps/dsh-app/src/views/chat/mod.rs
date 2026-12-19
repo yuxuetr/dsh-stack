@@ -13,7 +13,7 @@ pub use composer::{
 pub use dialogs::{ExecHostPickerDialog, ExecHostPickerSeed};
 pub use messages::{
   DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner, ReasoningCollapsible,
-  SessionAutoResumeBanner, UserMessageBubble, split_text_for_translation,
+  SessionAutoResumeBanner, TimelineTaskTreeCard, UserMessageBubble, split_text_for_translation,
 };
 pub use sidebar::SessionOutlineStatsPanel;
 
@@ -361,6 +361,16 @@ pub fn ChatView() -> Element {
                           &other_frame,
                           SessionFollowFrame::Event { event } if event.kind == "turn/end"
                         );
+                        let is_timeline_event = matches!(
+                          &other_frame,
+                          SessionFollowFrame::Event { event }
+                            if event.kind == "plugin"
+                              && event
+                                .data
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|t| t.starts_with("plugin:timeline/"))
+                        );
                         let clears_stream = matches!(
                           &other_frame,
                           SessionFollowFrame::Event { event }
@@ -391,7 +401,7 @@ pub fn ChatView() -> Element {
                             }
                           }
                         }
-                        if is_turn_end {
+                        if is_turn_end || is_timeline_event {
                           let client_proj = client.clone();
                           let sid_proj = sid.clone();
                           spawn(async move {
@@ -1418,6 +1428,14 @@ pub fn ChatView() -> Element {
                           onclick: move |_| export_dialog_open.set(true),
                           "{locale.t(CopyKey::ChatExport)}"
                         }
+                        DropdownItem {
+                          onclick: move |_| workbench.write().open_event_inspector(),
+                          if locale == Locale::EnUs {
+                            "Raw Event Inspector"
+                          } else {
+                            "原始事件检查器"
+                          }
+                        }
                         DropdownSeparator {}
                         if is_root_session {
                           DropdownItem {
@@ -1866,6 +1884,11 @@ pub fn ChatView() -> Element {
           }
           if let Some(team) = current_transcript.agent_team.clone() {
             AgentTeamPanel { team }
+          }
+          if let Some(tl) = current_transcript.timeline.clone()
+            && !tl.is_empty()
+          {
+            TimelineTaskTreeCard { timeline: tl }
           }
         }
 
@@ -2870,6 +2893,7 @@ pub fn ChatView() -> Element {
           RightWorkbenchPanel {
             session_id: sid_wb,
             workbench,
+            raw_events: current_transcript.raw_events.clone(),
             show_width_toggle: false,
             allow_split: true,
           }
@@ -2926,6 +2950,7 @@ pub fn ChatView() -> Element {
             RightWorkbenchPanel {
               session_id: sid_wb_sheet,
               workbench,
+              raw_events: current_transcript.raw_events.clone(),
               show_width_toggle: false,
               allow_split: false,
             }

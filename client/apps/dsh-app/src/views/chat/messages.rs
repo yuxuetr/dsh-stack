@@ -22,7 +22,8 @@ use crate::i18n::{CopyKey, Locale};
 use crate::markdown::MarkdownView;
 use crate::state::{AppState, BannerKind};
 use crate::transcript::{
-  StreamingDraft, ToolCallView, TranscriptEntry, format_arguments_pretty,
+  StreamingDraft, TimelineProjectionView, TimelineTaskView, ToolCallView, TranscriptEntry,
+  format_arguments_pretty,
 };
 use crate::views::chat::composer::QuoteSourceKind;
 use crate::views::subagents::WorkflowRunCard;
@@ -1781,6 +1782,266 @@ pub fn SessionAutoResumeBanner(
                       });
                     },
                     if locale == Locale::EnUs { "Acknowledge" } else { "确认关闭" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Flatten one tree's tasks in depth-first parent-child order, capping depth and preventing cycles.
+fn flatten_timeline_tasks(tasks: &[TimelineTaskView]) -> Vec<(usize, &TimelineTaskView)> {
+  fn visit<'a>(
+    tasks: &'a [TimelineTaskView],
+    parent: Option<&str>,
+    depth: usize,
+    visited: &mut std::collections::HashSet<&'a str>,
+    out: &mut Vec<(usize, &'a TimelineTaskView)>,
+  ) {
+    if depth > 4 {
+      return;
+    }
+    for task in tasks {
+      if task.status == "retired" {
+        continue;
+      }
+      if task.parent.as_deref() == parent && visited.insert(task.id.as_str()) {
+        out.push((depth, task));
+        visit(tasks, Some(task.id.as_str()), depth + 1, visited, out);
+      }
+    }
+  }
+
+  let mut out = Vec::new();
+  let mut visited = std::collections::HashSet::new();
+  visit(tasks, None, 0, &mut visited, &mut out);
+  // Append any orphaned tasks whose parent id wasn't found among non-retired nodes.
+  for task in tasks {
+    if task.status != "retired" && visited.insert(task.id.as_str()) {
+      out.push((0, task));
+    }
+  }
+  out
+}
+
+/// Compact collapsible hierarchical task tree & stage report card rendered from `projections.timeline`.
+#[component]
+pub fn TimelineTaskTreeCard(
+  timeline: TimelineProjectionView,
+  #[props(default = false)] default_open: bool,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let mut selected_tree_id = use_signal(|| timeline.active_tree_id.clone());
+  let mut show_reports = use_signal(|| false);
+
+  if timeline.is_empty() {
+    return rsx! {};
+  }
+
+  let active_tree = selected_tree_id()
+    .as_deref()
+    .and_then(|id| timeline.trees.iter().find(|t| t.id == id))
+    .or_else(|| timeline.active_tree());
+
+  let (done_count, total_count) = active_tree
+    .map(|t| t.completed_and_total())
+    .unwrap_or((0, 0));
+  let pct = if total_count > 0 {
+    ((done_count as f64 / total_count as f64) * 100.0).round() as u32
+  } else {
+    0
+  };
+  let tree_title = active_tree
+    .map(|t| t.title.clone())
+    .filter(|t| !t.trim().is_empty())
+    .unwrap_or_else(|| locale.pick("任务时间线", "Task Timeline").to_string());
+  let ordered_tasks = active_tree
+    .map(|t| flatten_timeline_tasks(&t.tasks))
+    .unwrap_or_default();
+  let report_count = timeline.reports.len();
+
+  rsx! {
+    div { class: "border-b border-border bg-card/50 px-4 py-2 text-xs shrink-0",
+      Collapsible { default_open, class: "space-y-2",
+        CollapsibleTrigger { class: "w-full flex flex-wrap items-center justify-between gap-2 text-left",
+          div { class: "flex flex-wrap items-center gap-2 min-w-0",
+            Badge {
+              variant: BadgeVariant::Info,
+              style: BadgeStyle::Soft,
+              size: BadgeSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              if locale == Locale::EnUs { "Task Timeline" } else { "任务时间线" }
+            }
+            span { class: "truncate font-medium text-foreground", "{tree_title}" }
+            if total_count > 0 {
+              Badge {
+                variant: if done_count == total_count { BadgeVariant::Success } else { BadgeVariant::Secondary },
+                style: BadgeStyle::Soft,
+                size: BadgeSize::Xs,
+                class: "dsh-mono whitespace-nowrap shrink-0",
+                "{done_count}/{total_count} ({pct}%)"
+              }
+            }
+            if report_count > 0 {
+              Badge {
+                variant: BadgeVariant::Outline,
+                style: BadgeStyle::Outline,
+                size: BadgeSize::Xs,
+                class: "whitespace-nowrap shrink-0",
+                if locale == Locale::EnUs {
+                  "{report_count} report(s)"
+                } else {
+                  "{report_count} 份阶段报告"
+                }
+              }
+            }
+          }
+          span { class: "text-[11px] text-muted-foreground whitespace-nowrap shrink-0",
+            if locale == Locale::EnUs { "Expand / Collapse" } else { "展开 / 收起" }
+          }
+        }
+
+        CollapsibleContent { class: "space-y-2 pt-1",
+          if let Some(err) = &timeline.error {
+            div { class: "rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive",
+              "{err}"
+            }
+          }
+
+          if timeline.trees.len() > 1 {
+            div { class: "flex flex-wrap items-center gap-1",
+              for tree in &timeline.trees {
+                {
+                  let tid = tree.id.clone();
+                  let is_sel = active_tree.is_some_and(|a| a.id == tree.id);
+                  rsx! {
+                    button {
+                      key: "tl-tree-{tree.id}",
+                      r#type: "button",
+                      class: if is_sel {
+                        "rounded-full border border-primary/50 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary"
+                      } else {
+                        "rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+                      },
+                      onclick: move |_| selected_tree_id.set(Some(tid.clone())),
+                      "{tree.title}"
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if total_count > 0 {
+            div { class: "h-1.5 w-full overflow-hidden rounded-full bg-muted",
+              div {
+                class: "h-full rounded-full bg-primary transition-all",
+                style: "width: {pct}%;",
+              }
+            }
+          }
+
+          if !ordered_tasks.is_empty() {
+            div { class: "max-h-56 space-y-1 overflow-y-auto pr-1",
+              for (depth, task) in ordered_tasks {
+                {
+                  let indent_px = depth * 14;
+                  let ratio_pct = (task.progress_ratio() * 100.0).round() as u32;
+                  let (status_variant, status_text) = match task.status.as_str() {
+                    "done" => (BadgeVariant::Success, locale.pick("已完成", "Done")),
+                    "active" => (BadgeVariant::Info, locale.pick("进行中", "Active")),
+                    "blocked" => (BadgeVariant::Destructive, locale.pick("阻塞", "Blocked")),
+                    "paused" => (BadgeVariant::Warning, locale.pick("已暂停", "Paused")),
+                    _ => (BadgeVariant::Secondary, locale.pick("待处理", "Pending")),
+                  };
+                  rsx! {
+                    div {
+                      key: "tl-task-{task.id}",
+                      class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5",
+                      style: "margin-left: {indent_px}px;",
+                      div { class: "flex min-w-0 flex-1 items-center gap-1.5",
+                        Badge {
+                          variant: status_variant,
+                          style: BadgeStyle::Soft,
+                          size: BadgeSize::Xs,
+                          class: "whitespace-nowrap shrink-0",
+                          "{status_text}"
+                        }
+                        if let Some(prio) = &task.priority {
+                          Badge {
+                            variant: BadgeVariant::Outline,
+                            style: BadgeStyle::Outline,
+                            size: BadgeSize::Xs,
+                            class: "dsh-mono whitespace-nowrap shrink-0",
+                            "{prio}"
+                          }
+                        }
+                        span { class: "truncate font-medium text-foreground", "{task.title}" }
+                        if !task.note.trim().is_empty() {
+                          span { class: "truncate text-[11px] text-muted-foreground", "— {task.note}" }
+                        }
+                      }
+                      span { class: "dsh-mono text-[10px] text-muted-foreground shrink-0",
+                        "{ratio_pct}%"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if report_count > 0 {
+            div { class: "space-y-1.5 pt-1 border-t border-border/60",
+              div { class: "flex items-center justify-between gap-2",
+                span { class: "font-medium text-muted-foreground",
+                  if locale == Locale::EnUs { "Stage Reports" } else { "阶段进展报告" }
+                }
+                Button {
+                  variant: ButtonVariant::Ghost,
+                  size: ButtonSize::Xs,
+                  class: "h-6 px-2 text-[11px]",
+                  onclick: move |_| show_reports.set(!show_reports()),
+                  if show_reports() {
+                    if locale == Locale::EnUs { "Hide Reports" } else { "收起报告" }
+                  } else if locale == Locale::EnUs {
+                    "Show Reports ({report_count})"
+                  } else {
+                    "查看报告 ({report_count})"
+                  }
+                }
+              }
+              if show_reports() {
+                div { class: "max-h-48 space-y-1.5 overflow-y-auto pr-1",
+                  for report in timeline.reports.iter().rev().take(6) {
+                    div {
+                      key: "tl-report-{report.id}",
+                      class: "rounded-md border border-border/60 bg-muted/25 p-2 space-y-1 text-[11px]",
+                      div { class: "flex items-center justify-between text-[10px] text-muted-foreground dsh-mono",
+                        span { "L{report.level} · {report.id}" }
+                        span {
+                          if locale == Locale::EnUs {
+                            "{report.tool_count} tool(s)"
+                          } else {
+                            "{report.tool_count} 次工具调用"
+                          }
+                        }
+                      }
+                      for item in &report.summary.progress {
+                        div { class: "text-foreground", "• {item}" }
+                      }
+                      for q in &report.summary.uncertainties {
+                        div { class: "text-amber-600 dark:text-amber-400", "? {q}" }
+                      }
+                      for act in &report.summary.user_actions {
+                        div { class: "text-primary font-medium", "→ {act}" }
+                      }
+                    }
                   }
                 }
               }

@@ -2924,4 +2924,122 @@ flowchart LR
       "leaked CJK in en-US SSH exec host picker dialog"
     );
   }
+
+  #[test]
+  fn ssr_renders_timeline_task_tree_and_event_inspector_with_zero_en_cjk_leak() {
+    use crate::i18n::Locale;
+    use crate::transcript::{
+      RawSessionEventRecord, TimelineIntervalReport, TimelineProjectionView, TimelineReportSummary,
+      TimelineTaskView, TimelineTreeView,
+    };
+    use crate::views::chat::TimelineTaskTreeCard;
+    use crate::views::workbench::EventInspectorPanel;
+    use serde_json::json;
+
+    let timeline = TimelineProjectionView {
+      trees: vec![TimelineTreeView {
+        id: "tree-1".to_string(),
+        title: "Ship Release".to_string(),
+        description: "Verify and build".to_string(),
+        tasks: vec![
+          TimelineTaskView {
+            id: "t1".to_string(),
+            parent: None,
+            title: "Compile release".to_string(),
+            description: String::new(),
+            status: "done".to_string(),
+            done: [2.0, 2.0],
+            priority: Some("P0".to_string()),
+            note: "All checks green".to_string(),
+          },
+          TimelineTaskView {
+            id: "t2".to_string(),
+            parent: Some("t1".to_string()),
+            title: "Verify bundle".to_string(),
+            description: String::new(),
+            status: "active".to_string(),
+            done: [1.0, 2.0],
+            priority: Some("P1".to_string()),
+            note: "Running codesign".to_string(),
+          },
+        ],
+      }],
+      active_tree_id: Some("tree-1".to_string()),
+      reports: vec![TimelineIntervalReport {
+        id: "rep-1".to_string(),
+        level: 0,
+        start: 1000,
+        end: 2000,
+        tool_count: 4,
+        covered: 4,
+        summary: TimelineReportSummary {
+          progress: vec!["Completed build".to_string()],
+          uncertainties: vec![],
+          user_actions: vec!["Review release notes".to_string()],
+        },
+      }],
+      error: None,
+    };
+
+    let events = vec![
+      RawSessionEventRecord {
+        seq: 1,
+        time: 1000,
+        kind: "turn/start".to_string(),
+        summary: "turn 1".to_string(),
+        data: json!({ "turn": 1 }),
+      },
+      RawSessionEventRecord {
+        seq: 2,
+        time: 1005,
+        kind: "tool/call".to_string(),
+        summary: "bash".to_string(),
+        data: json!({ "name": "bash", "arguments": { "cmd": "cargo test" } }),
+      },
+    ];
+
+    fn render_tl_and_events(
+      loc: Locale,
+      tl: TimelineProjectionView,
+      evs: Vec<RawSessionEventRecord>,
+    ) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(target, timeline_v, raw_evs): (
+          Locale,
+          TimelineProjectionView,
+          Vec<RawSessionEventRecord>,
+        )| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            TimelineTaskTreeCard { timeline: timeline_v, default_open: true }
+            EventInspectorPanel { session_id: "sess-1".to_string(), events: raw_evs }
+          }
+        },
+        (loc, tl, evs),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_tl_and_events(Locale::ZhCn, timeline.clone(), events.clone());
+    assert!(zh.contains("任务时间线"));
+    assert!(zh.contains("Ship Release"));
+    assert!(zh.contains("1/2 (50%)"));
+    assert!(zh.contains("阶段进展报告"));
+    assert!(zh.contains("原始事件检查器"));
+    assert!(zh.contains("tool/call"));
+    assert!(zh.contains("复制 JSON"));
+
+    let en = render_tl_and_events(Locale::EnUs, timeline, events);
+    assert!(en.contains("Task Timeline"));
+    assert!(en.contains("Stage Reports"));
+    assert!(en.contains("Raw Event Inspector"));
+    assert!(en.contains("Copy JSON"));
+    assert!(
+      !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US timeline / raw event inspector"
+    );
+  }
 }
