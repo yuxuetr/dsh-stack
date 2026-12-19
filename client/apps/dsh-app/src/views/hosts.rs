@@ -18,6 +18,10 @@ use crate::hosts::{
   probe_host,
 };
 use crate::i18n::{CopyKey, Locale};
+use crate::local_agent::{
+  LocalAgentStatus, is_local_agent_supported, probe_local_agent, read_local_agent_token,
+  start_local_agent, stop_local_agent, upsert_local_agent_host_profile,
+};
 use crate::state::{
   AppState, BannerKind, NavSection, connect_host, connection_state_label_for, disconnect_host,
   logout_web_host, refresh_snapshot,
@@ -147,6 +151,42 @@ pub fn HostsView() -> Element {
   let mut form = use_signal(HostFormState::new_empty);
   let mut probes = use_signal(HashMap::<String, ProbeUiState>::new);
   let mut web_token_input = use_signal(String::new);
+  let local_agent_status = use_signal(|| None::<LocalAgentStatus>);
+  let local_agent_busy = use_signal(|| false);
+  let local_agent_err = use_signal(|| None::<String>);
+
+  let refresh_local_agent = move || {
+    if !is_local_agent_supported() || cfg!(test) {
+      return;
+    }
+    let mut st_sig = local_agent_status;
+    let projects = state.local_projects.peek().clone();
+    spawn(async move {
+      let probed = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          let (tx, rx) = tokio::sync::oneshot::channel();
+          let _ = std::thread::Builder::new()
+            .name("dsh-local-agent-probe".to_string())
+            .spawn(move || {
+              let _ = tx.send(probe_local_agent(&projects));
+            });
+          rx.await.unwrap_or_default()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          probe_local_agent(&projects)
+        }
+      };
+      st_sig.set(Some(probed));
+    });
+  };
+
+  use_effect(move || {
+    if is_local_agent_supported() && !cfg!(test) && local_agent_status.peek().is_none() {
+      refresh_local_agent();
+    }
+  });
 
   let store = state.hosts.read().clone();
   let active_host = store.active_host().cloned();
@@ -374,6 +414,253 @@ pub fn HostsView() -> Element {
                         }
                       }
                     }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Optional Desktop Loopback Local Agent Node (127.0.0.1)
+      if is_local_agent_supported() {
+        {
+          let agent_st = local_agent_status.read().clone().unwrap_or_default();
+          let agent_running = agent_st.running;
+          let agent_ready = agent_st.ready;
+          let agent_url = agent_st.url.clone();
+          let agent_log = agent_st.log_file.clone();
+          let agent_err = local_agent_err.read().clone();
+          rsx! {
+            Card { class: "border-border shadow-none",
+              CardHeader { class: "p-4 pb-2 sm:p-5 sm:pb-2",
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                  div { class: "flex flex-wrap items-center gap-2",
+                    CardTitle { class: "text-base",
+                      {locale.pick("本机 Agent 节点（仅 127.0.0.1）", "Local Agent Node (127.0.0.1 only)")}
+                    }
+                    Badge {
+                      variant: if agent_ready {
+                        BadgeVariant::Success
+                      } else if agent_running {
+                        BadgeVariant::Warning
+                      } else {
+                        BadgeVariant::Secondary
+                      },
+                      style: BadgeStyle::Soft,
+                      size: BadgeSize::Xs,
+                      if agent_ready {
+                        {locale.pick("运行中", "Running")}
+                      } else if agent_running {
+                        {locale.pick("启动中", "Starting")}
+                      } else {
+                        {locale.pick("未运行", "Stopped")}
+                      }
+                    }
+                    span { class: "dsh-mono text-xs text-muted-foreground", "{agent_url}" }
+                    if let Some(pid) = agent_st.pid {
+                      span { class: "dsh-mono text-[11px] text-muted-foreground", "PID {pid}" }
+                    }
+                  }
+
+                  div { class: "flex flex-wrap items-center gap-1.5",
+                    if !agent_running {
+                      Button {
+                        variant: ButtonVariant::Primary,
+                        size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
+                        loading: local_agent_busy(),
+                        disabled: local_agent_busy(),
+                        onclick: move |_| {
+                          let mut busy_sig = local_agent_busy;
+                          let mut st_sig = local_agent_status;
+                          let mut err_sig = local_agent_err;
+                          let projects = state.local_projects.peek().clone();
+                          let ws_dir = state.active_local_project.peek().clone();
+                          busy_sig.set(true);
+                          err_sig.set(None);
+                          spawn(async move {
+                            let res = {
+                              #[cfg(not(target_arch = "wasm32"))]
+                              {
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let _ = std::thread::Builder::new()
+                                  .name("dsh-local-agent-start".to_string())
+                                  .spawn(move || {
+                                    let _ = tx.send(start_local_agent(&projects, ws_dir.as_deref()));
+                                  });
+                                rx.await.unwrap_or_else(|_| {
+                                  Err("Local Agent start worker cancelled".to_string())
+                                })
+                              }
+                              #[cfg(target_arch = "wasm32")]
+                              {
+                                start_local_agent(&projects, ws_dir.as_deref())
+                              }
+                            };
+                            match res {
+                              Ok((new_st, token)) => {
+                                let host_id = {
+                                  let mut hosts_sig = state.hosts;
+                                  let mut store = hosts_sig.write();
+                                  upsert_local_agent_host_profile(&mut store, &new_st.url, &token)
+                                };
+                                let _ = state.persist_hosts();
+                                st_sig.set(Some(new_st));
+                                busy_sig.set(false);
+                                connect_host(state, host_id).await;
+                              }
+                              Err(err) => {
+                                err_sig.set(Some(err));
+                                busy_sig.set(false);
+                              }
+                            }
+                          });
+                        },
+                        {locale.pick("启动本机 Agent 并连接", "Start Local Agent & Connect")}
+                      }
+                    } else {
+                      Button {
+                        variant: ButtonVariant::Primary,
+                        size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
+                        loading: local_agent_busy(),
+                        disabled: local_agent_busy(),
+                        onclick: move |_| {
+                          let mut busy_sig = local_agent_busy;
+                          let mut err_sig = local_agent_err;
+                          let projects = state.local_projects.peek().clone();
+                          let target_url = agent_url.clone();
+                          busy_sig.set(true);
+                          err_sig.set(None);
+                          spawn(async move {
+                            let tok_res = {
+                              #[cfg(not(target_arch = "wasm32"))]
+                              {
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let _ = std::thread::Builder::new()
+                                  .name("dsh-local-agent-tok".to_string())
+                                  .spawn(move || {
+                                    let _ = tx.send(read_local_agent_token(&projects));
+                                  });
+                                rx.await.unwrap_or_else(|_| {
+                                  Err("Local Agent token read cancelled".to_string())
+                                })
+                              }
+                              #[cfg(target_arch = "wasm32")]
+                              {
+                                read_local_agent_token(&projects)
+                              }
+                            };
+                            match tok_res {
+                              Ok(token) => {
+                                let host_id = {
+                                  let mut hosts_sig = state.hosts;
+                                  let mut store = hosts_sig.write();
+                                  upsert_local_agent_host_profile(&mut store, &target_url, &token)
+                                };
+                                let _ = state.persist_hosts();
+                                busy_sig.set(false);
+                                connect_host(state, host_id).await;
+                              }
+                              Err(err) => {
+                                err_sig.set(Some(err));
+                                busy_sig.set(false);
+                              }
+                            }
+                          });
+                        },
+                        {locale.pick("切换到本机 Agent", "Connect Local Agent")}
+                      }
+                      Button {
+                        variant: ButtonVariant::Destructive,
+                        size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
+                        disabled: local_agent_busy(),
+                        onclick: move |_| {
+                          let mut busy_sig = local_agent_busy;
+                          let mut st_sig = local_agent_status;
+                          let mut err_sig = local_agent_err;
+                          let projects = state.local_projects.peek().clone();
+                          busy_sig.set(true);
+                          err_sig.set(None);
+                          spawn(async move {
+                            let res = {
+                              #[cfg(not(target_arch = "wasm32"))]
+                              {
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let _ = std::thread::Builder::new()
+                                  .name("dsh-local-agent-stop".to_string())
+                                  .spawn(move || {
+                                    let _ = tx.send(stop_local_agent(&projects));
+                                  });
+                                rx.await.unwrap_or_else(|_| {
+                                  Err("Local Agent stop worker cancelled".to_string())
+                                })
+                              }
+                              #[cfg(target_arch = "wasm32")]
+                              {
+                                stop_local_agent(&projects)
+                              }
+                            };
+                            match res {
+                              Ok(new_st) => {
+                                st_sig.set(Some(new_st));
+                                let loc = *state.locale.peek();
+                                state.notify(
+                                  BannerKind::Info,
+                                  loc.pick("已停止本机 Agent 节点", "Stopped Local Agent node"),
+                                );
+                              }
+                              Err(err) => err_sig.set(Some(err)),
+                            }
+                            busy_sig.set(false);
+                          });
+                        },
+                        {locale.pick("停止", "Stop")}
+                      }
+                    }
+                    if !agent_log.is_empty() {
+                      Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Xs,
+                        class: "whitespace-nowrap shrink-0",
+                        onclick: move |_| {
+                          let _ = desktop::reveal_in_finder(&agent_log);
+                        },
+                        {locale.pick("日志", "Log")}
+                      }
+                    }
+                    Button {
+                      variant: ButtonVariant::Ghost,
+                      size: ButtonSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      disabled: local_agent_busy(),
+                      onclick: move |_| refresh_local_agent(),
+                      {locale.pick("刷新状态", "Refresh")}
+                    }
+                  }
+                }
+                CardDescription { class: "text-xs",
+                  {locale.pick(
+                    "可选在本机启动仅监听 127.0.0.1 的 DSH API Server，让 AI Agent 直接读写与测试你电脑上的本地项目；远端 24×7 与手机端仍使用上方云端节点。",
+                    "Optionally launch a loopback-only (127.0.0.1) DSH API Server so AI Agents can directly read, edit, and test your local Mac projects alongside your remote 24x7 server.",
+                  )}
+                }
+              }
+              if let Some(err) = agent_err {
+                CardContent { class: "p-4 pt-1 sm:p-5 sm:pt-1",
+                  Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-2.5",
+                    AlertDescription { class: "text-xs break-all", "{err}" }
+                  }
+                }
+              } else if agent_st.script_found && !agent_st.has_api_key {
+                CardContent { class: "p-4 pt-1 sm:p-5 sm:pt-1",
+                  div { class: "text-[11px] text-muted-foreground",
+                    {locale.pick(
+                      "提示：尚未检测到 DEEPSEEK_API_KEY，可在 ~/.local/share/dsh-local-agent/local.env 中配置或在连接后于「设置 -> 凭证管理」录入。",
+                      "Tip: DEEPSEEK_API_KEY was not detected yet. Add it in ~/.local/share/dsh-local-agent/local.env or under Settings -> Credentials after connecting.",
+                    )}
                   }
                 }
               }

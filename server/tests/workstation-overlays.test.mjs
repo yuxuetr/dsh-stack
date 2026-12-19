@@ -171,3 +171,35 @@ test('sync-shell-config.sh supports --dry-run and rejects missing files cleanly'
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('local-agent.sh binds strictly to 127.0.0.1 and reports redacted JSON status', () => {
+  const serverDir = resolve(profileDir, '..')
+  const scriptPath = join(serverDir, 'scripts/local-agent.sh')
+  const content = readFileSync(scriptPath, 'utf8')
+  assert.match(content, /BIND_HOST="127\.0\.0\.1"/)
+  assert.doesNotMatch(content, /0\.0\.0\.0/)
+  assert.doesNotMatch(content, /\/Users\//)
+
+  const helpOut = execFileSync('bash', [scriptPath, '--help'], { encoding: 'utf8' })
+  assert.match(helpOut, /Usage: local-agent\.sh/)
+
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-local-agent-test-'))
+  try {
+    const statusOut = execFileSync('bash', [scriptPath, 'status', '--port', '29981'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        DSH_LOCAL_AGENT_DIR: tmp,
+        DEEPSEEK_API_KEY: '',
+      },
+    })
+    const parsed = JSON.parse(statusOut.trim())
+    assert.equal(parsed.running, false)
+    assert.equal(parsed.ready, false)
+    assert.equal(parsed.port, 29981)
+    assert.equal(parsed.url, 'http://127.0.0.1:29981')
+    assert.equal('token' in parsed, false)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
