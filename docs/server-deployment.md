@@ -319,3 +319,25 @@ DSH_REMOTE_HOST=<your-ssh-host> bash dsh-stack/server/scripts/sync-shell-config.
   --starship ~/.config/starship.toml \
   --zshrc-local ~/path/to/zshrc.linux
 ```
+
+> 默认引导 `.zshrc` 内置 `chpwd` `OSC 7` 目录上报钩子，在远端终端内 `cd` 后客户端标题栏与外部终端跳转目录会自动同步更新。
+
+---
+
+## 11. 本机回环 Agent 节点（仅 `127.0.0.1`，可选）
+
+若希望 AI Agent 在本机直接读写、编译与测试 macOS 本地项目（同时保留云端 24×7 服务器处理后台长任务与手机端访问），可使用 `dsh-stack/server/scripts/local-agent.sh` 启动一个严格仅绑定 `127.0.0.1` 的本机 `dsh-api-server` 实例（数据与 0600 独立 Token 隔离保存在 `~/.local/share/dsh-local-agent/`）：
+
+```bash
+# 查看当前状态（JSON 输出，永不打印明文 Token）
+bash dsh-stack/server/scripts/local-agent.sh status
+
+# 启动仅监听 127.0.0.1:23081 的本机 Agent 节点（首次运行自动生成 64 位随机 Token）
+bash dsh-stack/server/scripts/local-agent.sh start --workspace "$HOME"
+
+# 查看最近日志 / 停止节点
+bash dsh-stack/server/scripts/local-agent.sh logs
+bash dsh-stack/server/scripts/local-agent.sh stop
+```
+
+桌面端在「服务器」页顶部「本机 Agent 节点（仅 `127.0.0.1`）」卡片中支持一键启动、自动写入 `bypass_proxy = true` 的回环节点配置并直接切换连接。

@@ -906,6 +906,12 @@
   .min-h-\[52px\] {
     min-height: 52px;
   }
+  .min-h-\[52vh\] {
+    min-height: 52vh;
+  }
+  .min-h-\[55vh\] {
+    min-height: 55vh;
+  }
   .min-h-\[60vh\] {
     min-height: 60vh;
   }
@@ -1080,11 +1086,17 @@
   .max-w-32 {
     max-width: calc(var(--spacing) * 32);
   }
+  .max-w-44 {
+    max-width: calc(var(--spacing) * 44);
+  }
   .max-w-48 {
     max-width: calc(var(--spacing) * 48);
   }
   .max-w-52 {
     max-width: calc(var(--spacing) * 52);
+  }
+  .max-w-72 {
+    max-width: calc(var(--spacing) * 72);
   }
   .max-w-\[45\%\] {
     max-width: 45%;
@@ -2132,6 +2144,12 @@
     background-color: var(--muted-foreground);
     @supports (color: color-mix(in lab, red, red)) {
       background-color: color-mix(in oklab, var(--muted-foreground) 40%, transparent);
+    }
+  }
+  .bg-muted-foreground\/50 {
+    background-color: var(--muted-foreground);
+    @supports (color: color-mix(in lab, red, red)) {
+      background-color: color-mix(in oklab, var(--muted-foreground) 50%, transparent);
     }
   }
   .bg-muted\/15 {
@@ -3184,6 +3202,10 @@
     --tw-outline-style: none;
     outline-style: none;
   }
+  .select-all {
+    -webkit-user-select: all;
+    user-select: all;
+  }
   .select-none {
     -webkit-user-select: none;
     user-select: none;
@@ -3909,6 +3931,12 @@
     --tw-ring-shadow: var(--tw-ring-inset,) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor);
     box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
   }
+  .focus\:ring-primary\/40:focus {
+    --tw-ring-color: var(--primary);
+    @supports (color: color-mix(in lab, red, red)) {
+      --tw-ring-color: color-mix(in oklab, var(--primary) 40%, transparent);
+    }
+  }
   .focus\:ring-primary\/50:focus {
     --tw-ring-color: var(--primary);
     @supports (color: color-mix(in lab, red, red)) {
@@ -4340,6 +4368,9 @@
     .sm\:px-6 {
       padding-inline: calc(var(--spacing) * 6);
     }
+    .sm\:pt-1 {
+      padding-top: var(--spacing);
+    }
     .sm\:pt-2 {
       padding-top: calc(var(--spacing) * 2);
     }
@@ -4438,6 +4469,9 @@
     }
     .xl\:hidden {
       display: none;
+    }
+    .xl\:inline {
+      display: inline;
     }
     .xl\:inline-flex {
       display: inline-flex;

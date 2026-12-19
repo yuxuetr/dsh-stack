@@ -186,4 +186,9 @@ dsh-tui
 - **渲染与长会话性能**：纯 Rust 零 `eval` / 零 `innerHTML` 的 GFM Markdown、语法高亮、LaTeX → MathML 数学公式、Mermaid 结构化图表与源码切换、一键复制原始 Markdown、图片全屏灯箱放大及超长会话分段窗口渲染（默认 80 条按需展开 + 大纲跳转自动扩窗）。
 - **只读运维与工作站能力面板**：「服务器」页连接后自动展示 `GET /api/ops/status` 磁盘使用率、最近备份 SHA-256 状态、脱敏设备 Token 列表、近期认证审计摘要与云端工作站能力徽章（Rust/TS/Python LSP、Chromium、IM、工具链；所有凭证写操作严格保持 SSH-only）。
 - **移动端小屏深度适配（`< 768px`）**：提供 5 项固定底部安全区 Tab 导航栏（≥52px 触控高度、待审批数字角标、服务器连接状态点）、44px 触控友好的审批/提问底部操作按钮组、表格/代码块/Mermaid/Diff 横向滚动隔离、紧凑输入区与 `touch-action: manipulation` 零双击延迟；浏览器/PWA 端内置零 `eval` `PushManager` Web Push 订阅与 Service Worker 通知点击唤醒。
-- **终端增强（主题 / Nerd Font / 本机 PTY / 外部原生终端）**：「终端与任务」页内置 9 套终端配色预设、Nerd Font 字体栈与字号/行高调节（持久化至 `hosts.json`），`VtScreen` 支持双宽 CJK/Emoji 与组合字符对齐、ITU 冒号 TrueColor 及 `CSI 6n`/`OSC 10/11` 自动应答；macOS Desktop 支持一键扫描导入本机 **iTerm2** 与 **系统 Terminal.app** 配色/字体、应用内直开「本机终端 (Local)」完整继承本机 `zsh`/Starship，以及一键在 **iTerm2 / Terminal.app** 打开本地目录或 `ssh -t` 直连当前远端会话容器目录（Web 端同样支持粘贴导入 `.itermcolors` XML）。
+- **终端增强（主题 / Nerd Font / 全局保活本机 PTY / 底部快捷抽屉 / 外部原生终端）**：「终端与任务」页内置 9 套终端配色预设、CoreText Nerd Font 字体家族自动解析与字号/行高调节（持久化至 `hosts.json`），`VtScreen` 支持双宽 CJK/Emoji 与组合字符对齐、ITU 冒号 TrueColor、`CSI 6n`/`OSC 10/11` 自动应答、`OSC 7` 动态 `cd` 目录追踪、`DEC ?2004` 安全多行 Bracketed Paste、`onresize` 防抖自动 Fit，以及 60fps 合帧与 O(1) 记忆化回滚行渲染；macOS Desktop 本机 PTY 由全局 `AppState` 保活（切换页面或标签不断连），支持随时按 `⌃\``（或点击顶栏 `>_`）在底部展开/折叠「快捷本机终端抽屉」，并支持一键导入 iTerm2 / Terminal.app 配色字体及外跳直连。
+- **Local-First 本地项目闭环与可选本机 Agent 节点**：桌面端「文件」页默认优先进入「本机项目 (Local)」（支持 `⌘O` 原生文件夹选择器与多项目切换，不强制连接远端服务器）：
+  - **本地文件浏览与轻量编辑**：复用统一富预览引擎，支持 ≤1 MiB 文本文件内联编辑、`⌘S` 乐观锁原子保存与 2 秒磁盘外部变更刷新提示；
+  - **本地 Git 拓扑与快捷操作**：查看多分支 SVG 提交图与双栏 Diff，支持逐文件/全部 Stage 与 Unstage、本地分支切换、Fetch、Pull（`--ff-only`）以及一键把当前 Diff 发给 AI 生成 Conventional Commit Message；
+  - **本地 PR / MR 审查**：直调本机已登录的 `gh` / `glab` CLI（自动兼容 Homebrew PATH 与本机企业 VPN/代理/CA 证书），支持 GitHub / GHES / GitLab / 企业自托管 HTTPS GitLab 列表、详情、Diff、CI Checks 与引用到会话；
+  - **可选本机 Agent 节点（`127.0.0.1`）**：「服务器」页提供一键启停/连接本机回环 `dsh-api-server`（由 `dsh-stack/server/scripts/local-agent.sh` 管理，仅监听 `127.0.0.1:23081` 且自动绕过系统代理），需要 AI 直接改写与测试本机项目时可一键切至本机节点，24×7 后台任务与手机端仍由云端节点承载。
