@@ -20,6 +20,7 @@ export const DEFAULT_UPSTREAM_ROOT = resolve(DEFAULT_STACK_ROOT, '..')
 export const ALLOWED_HOST_ONLY_CLIENT_UI_PACKAGES = new Set([
   '@deepseek-ai/dsh-client-ui-rewind',
   '@deepseek-ai/dsh-client-ui-sidechat',
+  '@deepseek-ai/dsh-client-ui-im-connector',
   '@deepseek-ai/dsh-experimental-client-ui-forge',
 ])
 
@@ -29,7 +30,6 @@ export const FORBIDDEN_BROWSER_PACKAGES = new Set([
   '@deepseek-ai/dsh-frontend-static',
   '@deepseek-ai/dsh-client-modules',
   '@deepseek-ai/dsh-client-hmr',
-  '@deepseek-ai/dsh-client-ui-im-connector',
   '@deepseek-ai/dsh-web-app',
 ])
 
@@ -155,8 +155,13 @@ export function validatePatchFiles(patchFiles, pkgIndex) {
         errors.push(`${file}: forbidden browser-only package mounted: ${spec}`)
         continue
       }
+      if (subpath === './client' || (subpath && subpath.startsWith('./client/'))) {
+        errors.push(`${file}: forbidden browser ./client entrypoint mounted in clientless server overlay: ${spec}`)
+        continue
+      }
       if (
-        pkgName.startsWith('@deepseek-ai/dsh-client-ui-') &&
+        (pkgName.startsWith('@deepseek-ai/dsh-client-ui-') ||
+          pkgName.startsWith('@deepseek-ai/dsh-experimental-client-ui-')) &&
         !ALLOWED_HOST_ONLY_CLIENT_UI_PACKAGES.has(pkgName)
       ) {
         errors.push(`${file}: disallowed client-ui package in clientless server overlay: ${spec}`)
@@ -252,6 +257,7 @@ export function verifyServerReferences(upstreamRoot, stackRoot, pkgIndex) {
     '@deepseek-ai/dsh-workspace-changes',
     '@deepseek-ai/dsh-client-ui-rewind',
     '@deepseek-ai/dsh-client-ui-sidechat',
+    '@deepseek-ai/dsh-client-ui-im-connector',
     '@deepseek-ai/dsh-experimental-forge',
     '@deepseek-ai/dsh-experimental-forge-github',
     '@deepseek-ai/dsh-forge-gitlab',

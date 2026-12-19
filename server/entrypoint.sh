@@ -255,6 +255,11 @@ if [[ "${DSH_ENABLE_FORGE:-0}" == "1" ]]; then
   echo "[dsh-api-server] Forge overlay enabled (GitHub / GHES / GitLab / self-managed GitLab)"
 fi
 
+if [[ "${DSH_ENABLE_IM:-0}" == "1" ]]; then
+  EXTRA_PATCH_ARGS+=(--patch /app/dsh-stack/server/profile/im-connector.patch.yml)
+  echo "[dsh-api-server] IM Connector overlay enabled (imConnector/* pure-Host Remote)"
+fi
+
 if [[ -n "${DSH_EXTRA_PATCHES:-}" ]]; then
   IFS=',' read -r -a RAW_PATCHES <<< "${DSH_EXTRA_PATCHES}"
   for p in "${RAW_PATCHES[@]}"; do

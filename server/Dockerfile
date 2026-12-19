@@ -177,6 +177,7 @@ ENV NODE_ENV=production \
     DSH_TELEMETRY_DISABLED=1 \
     DSH_ENABLE_LSP=1 \
     DSH_ENABLE_FORGE=0 \
+    DSH_ENABLE_IM=0 \
     DSH_CHROMIUM_PATH=/usr/local/bin/chromium-headless \
     GH_CONFIG_DIR=/var/lib/dsh/gh \
     GLAB_CONFIG_DIR=/var/lib/dsh/glab \

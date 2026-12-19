@@ -118,7 +118,7 @@ const OPTIONAL_FORGE_HOST_PACKAGES = [
   },
 ]
 
-// Opt-in pure-Host IM packages linked only when `DSH_EXTRA_PATCHES` enables `im-connector.patch.yml`.
+// Opt-in pure-Host IM packages linked when `DSH_ENABLE_IM=1` or `im-connector.patch.yml` is listed.
 const OPTIONAL_IM_HOST_PACKAGES = [
   {
     name: '@deepseek-ai/cordis-plugin-http',
@@ -180,6 +180,11 @@ const OPTIONAL_IM_HOST_PACKAGES = [
     sourceDir: join(appRoot, 'packages/experimental/im-telegram-store'),
     version: '0.3.0-alpha.1',
   },
+  {
+    name: '@deepseek-ai/dsh-client-ui-im-connector',
+    sourceDir: join(appRoot, 'packages/experimental/client-ui-im-connector'),
+    version: '0.3.0-alpha.1',
+  },
 ]
 
 const profileName = process.argv[2] ?? 'api-server'
@@ -219,7 +224,9 @@ const extraPatchList = extraPatchesEnv
   .map((item) => item.trim())
   .filter(Boolean)
 
-const imOverlayEnabled = extraPatchList.some((item) => item.endsWith('im-connector.patch.yml'))
+const imOverlayEnabled =
+  process.env.DSH_ENABLE_IM === '1' ||
+  extraPatchList.some((item) => item.endsWith('im-connector.patch.yml'))
 const lspOverlayEnabled =
   process.env.DSH_ENABLE_LSP === '1' ||
   extraPatchList.some((item) => item.endsWith('lsp.patch.yml'))

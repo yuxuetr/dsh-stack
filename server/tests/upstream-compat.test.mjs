@@ -37,6 +37,8 @@ test('validatePatchFiles rejects missing packages, bad subpath exports, and forb
       name: '@deepseek-ai/dsh-web-app/nonexistent-subpath'
     - id: bad-browser-ui
       name: '@deepseek-ai/dsh-client-ui-chat'
+    - id: bad-client-subpath
+      name: '@deepseek-ai/dsh-client-ui-im-connector/client'
     - id: bad-forbidden
       name: '@deepseek-ai/dsh-web-runtime'
 `
@@ -45,9 +47,10 @@ test('validatePatchFiles rejects missing packages, bad subpath exports, and forb
     [{ file: 'synthetic.patch.yml', content: syntheticBrokenPatch }],
     pkgIndex,
   )
-  assert.equal(res.errors.length, 4, `expected 4 failures, got: ${res.errors.join('\n')}`)
+  assert.equal(res.errors.length, 5, `expected 5 failures, got: ${res.errors.join('\n')}`)
   assert.ok(res.errors.some((e) => e.includes('dsh-nonexistent-package-xyz')))
   assert.ok(res.errors.some((e) => e.includes('./nonexistent-subpath')))
   assert.ok(res.errors.some((e) => e.includes('disallowed client-ui package')))
+  assert.ok(res.errors.some((e) => e.includes('forbidden browser ./client entrypoint')))
   assert.ok(res.errors.some((e) => e.includes('forbidden browser-only package')))
 })

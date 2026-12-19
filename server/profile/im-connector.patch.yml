@@ -1,12 +1,13 @@
 # Opt-in pure-Host IM Connector overlay for clientless DSH API Server.
 #
-# Disabled by default; activate only by setting in `/data/dsh-server/.env`:
-#   DSH_EXTRA_PATCHES=/app/dsh-stack/server/profile/im-connector.patch.yml
+# Disabled by default; activate by setting in `/data/dsh-server/.env`:
+#   DSH_ENABLE_IM=1
+# (or by listing `/app/dsh-stack/server/profile/im-connector.patch.yml` in `DSH_EXTRA_PATCHES`).
 #
-# Excludes `@deepseek-ai/dsh-client-ui-im-connector` (`im-connector-ui`) so no
-# browser UI modules are mounted on the clientless API Server. Bots are managed
-# through `ctx.imConnector` (or Cordis runner) and each bot's `access` rule
-# MUST declare explicit `users` / `chats` allowlists in production.
+# Mounts only the Node Host Remote entrypoint (`@deepseek-ai/dsh-client-ui-im-connector`,
+# `lib/index.js` + `lib/typert.host.js`) exposing `imConnector/{watch,provision,create,update,setSecret,removeBot,check}`
+# without any browser `./client` bundle. Each bot's `access` rule SHOULD declare explicit
+# `users` / `chats` allowlists in production.
 
 - insert:
     # Isolated HTTP client shared exclusively by IM adapters and platform checks.
@@ -42,6 +43,11 @@
       name: '@deepseek-ai/dsh-im-connector'
       isolate:
         http: im
+
+    # Pure-Host Typert Remote exposing `imConnector/{watch,provision,create,update,setSecret,removeBot,check}`
+    # (default Node entrypoint only; never loads browser `./client` UI modules).
+    - id: im-connector-controller
+      name: '@deepseek-ai/dsh-client-ui-im-connector'
 
     # Feishu / Lark platform (WebSocket long connection; runs 0 adapters until a bot is created).
     - id: im-connector-lark
