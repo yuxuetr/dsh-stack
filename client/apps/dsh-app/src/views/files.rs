@@ -792,6 +792,9 @@ pub fn WorkspaceFilesPanel(
   let (visible_entries, hidden_count) = filter_directory_entries(&entries.read(), show_hidden());
 
   let external_preview = on_select_file.is_some();
+  let allow_drag = state
+    .map(|s| s.capabilities().desktop_drag_and_split)
+    .unwrap_or(true);
   let grid_cls = if compact || external_preview {
     "flex h-full flex-col gap-3 overflow-hidden"
   } else {
@@ -1000,18 +1003,27 @@ pub fn WorkspaceFilesPanel(
                     let drag_root = local_root.clone();
                     let is_dir = m.entry_type == "directory";
                     let sid = session_id.clone();
+                    let match_cls = if allow_drag {
+                      "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-accent transition-colors"
+                    } else {
+                      "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs hover:bg-accent transition-colors"
+                    };
                     rsx! {
                       button {
                         key: "{m.path}",
                         r#type: "button",
-                        draggable: "true",
-                        title: locale.pick(
-                          "拖入对话区即可插入 @引用或图片附件",
-                          "Drag into chat to insert @mention or attach image",
-                        ),
-                        class: "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-accent transition-colors",
+                        draggable: if allow_drag { "true" } else { "false" },
+                        title: if allow_drag {
+                          locale.pick(
+                            "拖入对话区即可插入 @引用或图片附件",
+                            "Drag into chat to insert @mention or attach image",
+                          )
+                        } else {
+                          ""
+                        },
+                        class: "{match_cls}",
                         ondragstart: move |_| {
-                          if let Some(st) = state {
+                          if allow_drag && let Some(st) = state {
                             let mut df = st.dragged_file;
                             df.set(Some(InternalDraggedFile {
                               path: drag_path.clone(),
@@ -1080,23 +1092,28 @@ pub fn WorkspaceFilesPanel(
                   let is_dir = entry.entry_type == "directory";
                   let is_selected = selected_file_path.read().as_deref() == Some(rel.as_str());
                   let sid = session_id.clone();
-                  let row_cls = if is_selected {
-                    "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md bg-accent px-2.5 py-1.5 text-left text-xs text-accent-foreground"
-                  } else {
-                    "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-accent/60 transition-colors"
+                  let row_cls = match (is_selected, allow_drag) {
+                    (true, true) => "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md bg-accent px-2.5 py-1.5 text-left text-xs text-accent-foreground",
+                    (false, true) => "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-accent/60 transition-colors",
+                    (true, false) => "flex w-full items-center justify-between gap-2 rounded-md bg-accent px-2.5 py-2 text-left text-xs text-accent-foreground",
+                    (false, false) => "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs hover:bg-accent/60 transition-colors",
                   };
                   rsx! {
                     button {
                       key: "{rel}",
                       r#type: "button",
-                      draggable: "true",
-                      title: locale.pick(
-                        "拖入对话区即可插入 @引用或图片附件",
-                        "Drag into chat to insert @mention or attach image",
-                      ),
+                      draggable: if allow_drag { "true" } else { "false" },
+                      title: if allow_drag {
+                        locale.pick(
+                          "拖入对话区即可插入 @引用或图片附件",
+                          "Drag into chat to insert @mention or attach image",
+                        )
+                      } else {
+                        ""
+                      },
                       class: "{row_cls}",
                       ondragstart: move |_| {
-                        if let Some(st) = state {
+                        if allow_drag && let Some(st) = state {
                           let mut df = st.dragged_file;
                           df.set(Some(InternalDraggedFile {
                             path: drag_path.clone(),

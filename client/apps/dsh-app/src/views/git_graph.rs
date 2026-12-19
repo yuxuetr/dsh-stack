@@ -661,8 +661,14 @@ pub fn UnifiedSplitDiffView(
 ) -> Element {
   let state = try_use_context::<AppState>();
   let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let allow_split_diff = state.map(|s| s.capabilities().split_diff_view).unwrap_or(true);
   let is_en = locale == Locale::EnUs;
   let mut mode = use_signal(|| DiffViewMode::Unified);
+  let effective_mode = if allow_split_diff {
+    mode()
+  } else {
+    DiffViewMode::Unified
+  };
 
   if files.is_empty() {
     return rsx! {
@@ -694,20 +700,22 @@ pub fn UnifiedSplitDiffView(
             }
           }
         }
-        div { class: "flex items-center gap-1",
-          Button {
-            variant: if mode() == DiffViewMode::Unified { ButtonVariant::Soft } else { ButtonVariant::Ghost },
-            size: ButtonSize::Xs,
-            class: "whitespace-nowrap shrink-0",
-            onclick: move |_| mode.set(DiffViewMode::Unified),
-            {locale.pick("统一视图", "Unified")}
-          }
-          Button {
-            variant: if mode() == DiffViewMode::Split { ButtonVariant::Soft } else { ButtonVariant::Ghost },
-            size: ButtonSize::Xs,
-            class: "whitespace-nowrap shrink-0",
-            onclick: move |_| mode.set(DiffViewMode::Split),
-            {locale.pick("双栏对比", "Split")}
+        if allow_split_diff {
+          div { class: "flex items-center gap-1",
+            Button {
+              variant: if effective_mode == DiffViewMode::Unified { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              onclick: move |_| mode.set(DiffViewMode::Unified),
+              {locale.pick("统一视图", "Unified")}
+            }
+            Button {
+              variant: if effective_mode == DiffViewMode::Split { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              onclick: move |_| mode.set(DiffViewMode::Split),
+              {locale.pick("双栏对比", "Split")}
+            }
           }
         }
       }
@@ -760,7 +768,7 @@ pub fn UnifiedSplitDiffView(
                 div { class: "p-3 text-xs text-muted-foreground",
                   {locale.pick("文件模式或重命名变更，无行内容差异。", "File mode or rename change with no line diff.")}
                 }
-              } else if mode() == DiffViewMode::Unified {
+              } else if effective_mode == DiffViewMode::Unified {
                 div { class: "overflow-x-auto dsh-mono text-xs leading-relaxed",
                   for (h_idx, hunk) in file.hunks.iter().enumerate() {
                     {

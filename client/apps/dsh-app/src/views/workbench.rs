@@ -371,14 +371,18 @@ pub fn RightWorkbenchPanel(
   let mut inner_split_pct = use_signal(|| initial_inner_split);
 
   let wb = workbench.read().clone();
+  let allow_drag_split = state
+    .map(|s| s.capabilities().desktop_drag_and_split)
+    .unwrap_or(true);
+  let effective_allow_split = allow_split && allow_drag_split;
   let active_tab = wb.active_tab().cloned();
-  let secondary_tab = if allow_split {
+  let secondary_tab = if effective_allow_split {
     wb.secondary_tab().cloned()
   } else {
     None
   };
   let is_split = secondary_tab.is_some();
-  let can_split = allow_split && wb.tabs.len() >= 2;
+  let can_split = effective_allow_split && wb.tabs.len() >= 2;
   let sid_for_fork = session_id.clone();
 
   rsx! {
@@ -395,16 +399,22 @@ pub fn RightWorkbenchPanel(
               let tid_split = tab.id.clone();
               let tid_close = tab.id.clone();
               let is_active = wb.active_tab_id.as_deref() == Some(tab.id.as_str());
-              let is_secondary = allow_split && wb.secondary_tab_id.as_deref() == Some(tab.id.as_str());
-              let is_drag_over = drag_over_tab_id.read().as_deref() == Some(tab.id.as_str())
+              let is_secondary = effective_allow_split && wb.secondary_tab_id.as_deref() == Some(tab.id.as_str());
+              let is_drag_over = allow_drag_split
+                && drag_over_tab_id.read().as_deref() == Some(tab.id.as_str())
                 && dragging_tab_id.read().as_deref() != Some(tab.id.as_str());
               let tab_display_title = format_tab_display_title(tab, locale);
-              let base_cls = if is_active {
-                "group inline-flex shrink-0 cursor-grab active:cursor-grabbing items-center gap-1 rounded border border-primary/40 bg-accent px-2 py-1 text-[11px] font-medium text-accent-foreground"
-              } else if is_secondary {
-                "group inline-flex shrink-0 cursor-grab active:cursor-grabbing items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-foreground"
+              let drag_cursor = if allow_drag_split {
+                "cursor-grab active:cursor-grabbing "
               } else {
-                "group inline-flex shrink-0 cursor-grab active:cursor-grabbing items-center gap-1 rounded border border-transparent px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                ""
+              };
+              let base_cls = if is_active {
+                format!("group inline-flex shrink-0 {drag_cursor}items-center gap-1 rounded border border-primary/40 bg-accent px-2 py-1 text-[11px] font-medium text-accent-foreground")
+              } else if is_secondary {
+                format!("group inline-flex shrink-0 {drag_cursor}items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-foreground")
+              } else {
+                format!("group inline-flex shrink-0 {drag_cursor}items-center gap-1 rounded border border-transparent px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/50 hover:text-foreground")
               };
               let drop_ring = if is_drag_over {
                 " ring-2 ring-primary/60"
@@ -416,23 +426,33 @@ pub fn RightWorkbenchPanel(
                 div {
                   key: "{tab.id}",
                   class: "{tab_cls}",
-                  draggable: "true",
-                  title: locale.pick("拖拽可调整标签顺序", "Drag to reorder tab"),
+                  draggable: if allow_drag_split { "true" } else { "false" },
+                  title: if allow_drag_split {
+                    locale.pick("拖拽可调整标签顺序", "Drag to reorder tab")
+                  } else {
+                    ""
+                  },
                   ondragstart: move |_| {
-                    dragging_tab_id.set(Some(tid_drag.clone()));
+                    if allow_drag_split {
+                      dragging_tab_id.set(Some(tid_drag.clone()));
+                    }
                   },
                   ondragover: move |evt: DragEvent| {
-                    evt.prevent_default();
-                    if drag_over_tab_id.peek().as_deref() != Some(tid_over.as_str()) {
-                      drag_over_tab_id.set(Some(tid_over.clone()));
+                    if allow_drag_split {
+                      evt.prevent_default();
+                      if drag_over_tab_id.peek().as_deref() != Some(tid_over.as_str()) {
+                        drag_over_tab_id.set(Some(tid_over.clone()));
+                      }
                     }
                   },
                   ondrop: move |evt: DragEvent| {
-                    evt.prevent_default();
-                    let from = dragging_tab_id.write().take();
-                    drag_over_tab_id.set(None);
-                    if let Some(from_id) = from {
-                      workbench.write().reorder_tab(&from_id, &tid_drop);
+                    if allow_drag_split {
+                      evt.prevent_default();
+                      let from = dragging_tab_id.write().take();
+                      drag_over_tab_id.set(None);
+                      if let Some(from_id) = from {
+                        workbench.write().reorder_tab(&from_id, &tid_drop);
+                      }
                     }
                   },
                   ondragend: move |_| {

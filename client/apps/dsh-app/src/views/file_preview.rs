@@ -1067,18 +1067,33 @@ pub fn FilePreviewPane(
     });
   };
 
+  let allow_drag_split = state
+    .map(|s| s.capabilities().desktop_drag_and_split)
+    .unwrap_or(true);
+  let allow_local_edit = state
+    .map(|s| s.capabilities().local_workspace_tools)
+    .unwrap_or(true);
+
   rsx! {
     div { class: "flex h-full min-h-0 flex-col overflow-hidden",
       div { class: "flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-2 text-xs shrink-0",
         div {
-          class: "min-w-0 flex-1 cursor-grab active:cursor-grabbing",
-          draggable: "true",
-          title: locale.pick(
-            "按住此处拖入对话区即可插入 @引用或图片附件",
-            "Drag header into chat to insert @mention or attach image",
-          ),
+          class: if allow_drag_split {
+            "min-w-0 flex-1 cursor-grab active:cursor-grabbing"
+          } else {
+            "min-w-0 flex-1"
+          },
+          draggable: if allow_drag_split { "true" } else { "false" },
+          title: if allow_drag_split {
+            locale.pick(
+              "按住此处拖入对话区即可插入 @引用或图片附件",
+              "Drag header into chat to insert @mention or attach image",
+            )
+          } else {
+            ""
+          },
           ondragstart: move |_| {
-            if let Some(st) = state {
+            if allow_drag_split && let Some(st) = state {
               let mut df = st.dragged_file;
               df.set(Some(InternalDraggedFile {
                 path: drag_header_path.clone(),
@@ -1143,7 +1158,7 @@ pub fn FilePreviewPane(
             },
             {locale.pick("复制路径", "Copy Path")}
           }
-          if is_local {
+          if is_local && allow_local_edit {
             if can_edit_local_text {
               if edit_mode() {
                 if edit_dirty() {
@@ -1657,7 +1672,7 @@ pub fn FilePreviewPane(
               };
               let has_structured_view =
                 csv_meta.is_some() || parsed_json.is_some() || is_markdown || is_html;
-              let supports_split = is_markdown || is_html;
+              let supports_split = allow_drag_split && (is_markdown || is_html);
               let structured_label = if let Some((_, lbl)) = csv_meta {
                 format!("{lbl} {}", locale.pick("表格", "Table"))
               } else if parsed_json.is_some() {

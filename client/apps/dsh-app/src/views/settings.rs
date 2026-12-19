@@ -12,7 +12,7 @@ use dioxus_shadcn::{
   Collapsible, CollapsibleContent, CollapsibleTrigger, Empty, EmptyActions, EmptyDescription,
   EmptyHeader, EmptyTitle, InputSize, Label, NativeSelect, NativeSelectOption,
   NativeSelectSize, Separator, Switch, SwitchSize, Tabs, TabsContent, TabsList, TabsTrigger,
-  TabsVariant, TextareaSize,
+  TabsVariant, TextareaSize, Theme,
 };
 use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
@@ -21,6 +21,7 @@ use dsh_client_rs::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::hosts::ComposerSendMode;
 use crate::i18n::{CopyKey, Locale};
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::views::notifications::NotificationsTab;
@@ -454,11 +455,14 @@ fn initial_user_json(ns: &SettingsNamespaceView) -> String {
 #[component]
 pub fn SettingsView() -> Element {
   let state = use_context::<AppState>();
+  let caps = state.capabilities();
+  let collapse_advanced = caps.collapse_advanced_settings;
   let connected = state.client.read().is_some();
   let conn_seq = (state.connection_seq)();
   let settings_tick = state.snapshot.read().settings_revision_tick;
 
   let mut active_tab = use_signal(|| "providers".to_string());
+  let mut advanced_open = use_signal(|| false);
 
   let mut described = use_signal(|| None::<SettingsDescribeValue>);
   let mut active_providers = use_signal(Vec::<LlmProviderInfo>::new);
@@ -797,6 +801,59 @@ pub fn SettingsView() -> Element {
         }
       }
 
+      if collapse_advanced {
+        div { class: "space-y-2",
+          div { class: "space-y-0.5",
+            h2 { class: "text-base font-semibold text-foreground",
+              {locale.pick("通知与机器人", "Notifications & Bots")}
+            }
+            p { class: "text-xs text-muted-foreground",
+              {locale.pick(
+                "管理移动端推送通道与飞书 / QQ 双向对话机器人。",
+                "Manage push notification channels and Feishu / QQ chat bots.",
+              )}
+            }
+          }
+          NotificationsTab {}
+        }
+
+        Card { class: "border-dashed border-border shadow-none",
+          CardContent { class: "flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between",
+            div { class: "space-y-1",
+              div { class: "flex flex-wrap items-center gap-2",
+                span { class: "text-sm font-semibold text-foreground",
+                  {locale.pick("高级设置（建议桌面端操作）", "Advanced Settings (Desktop Recommended)")}
+                }
+                Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                  {locale.pick("服务端底层配置", "Server Internals")}
+                }
+              }
+              p { class: "text-xs text-muted-foreground",
+                {locale.pick(
+                  "包含模型供应商底层参数（Base URL / 协议 / 模型清单）、常用运行时表单、加密凭证管理与原始 JSON 命名空间编辑器。",
+                  "Includes low-level LLM provider parameters, runtime forms, encrypted credentials, and the raw JSON namespace editor.",
+                )}
+              }
+            }
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Sm,
+              class: "whitespace-nowrap shrink-0",
+              onclick: move |_| {
+                let next = !*advanced_open.peek();
+                advanced_open.set(next);
+              },
+              if advanced_open() {
+                {locale.pick("收起高级设置", "Hide Advanced")}
+              } else {
+                {locale.pick("展开高级设置", "Show Advanced")}
+              }
+            }
+          }
+        }
+      }
+
+      if !collapse_advanced || advanced_open() {
       Tabs {
         value: Some(active_tab()),
         on_value_change: move |next: String| active_tab.set(next),
@@ -832,11 +889,13 @@ pub fn SettingsView() -> Element {
                 "高级 JSON 命名空间 ({desc_opt.as_ref().map(|d| d.namespaces.len()).unwrap_or(0)})"
               }
             }
-            TabsTrigger { value: "notifications".to_string(),
-              if locale == Locale::EnUs {
-                "Messages & Bots"
-              } else {
-                "消息与机器人"
+            if !collapse_advanced {
+              TabsTrigger { value: "notifications".to_string(),
+                if locale == Locale::EnUs {
+                  "Messages & Bots"
+                } else {
+                  "消息与机器人"
+                }
               }
             }
           }
@@ -2424,11 +2483,14 @@ pub fn SettingsView() -> Element {
         }
 
         // -------------------------------------------------------------------
-        // Tab 5: Notifications, Webhooks & Web Push
+        // Tab 5: Notifications, Webhooks & Web Push (Desktop/Web; Mobile renders inline above)
         // -------------------------------------------------------------------
-        TabsContent { value: "notifications".to_string(), class: "pt-4",
-          NotificationsTab {}
+        if !collapse_advanced {
+          TabsContent { value: "notifications".to_string(), class: "pt-4",
+            NotificationsTab {}
+          }
         }
+      }
       }
     }
   }
@@ -2439,29 +2501,96 @@ fn ClientLanguageCard() -> Element {
   let state = use_context::<AppState>();
   let locale = (state.locale)();
   let is_en = locale == Locale::EnUs;
+  let caps = state.capabilities();
+  let current_theme = state.theme.read().clone();
+  let send_mode = (state.composer_send_mode)();
+
   rsx! {
     Card { class: "shadow-none",
-      CardContent { class: "flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between",
-        div { class: "space-y-0.5",
-          div { class: "text-sm font-medium text-foreground",
-            if is_en { "Display Language" } else { "客户端界面语言" }
+      CardContent { class: "space-y-3 p-4",
+        div { class: "flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between",
+          div { class: "space-y-0.5",
+            div { class: "text-sm font-medium text-foreground",
+              if is_en { "Display Language" } else { "客户端界面语言" }
+            }
+            p { class: "text-xs text-muted-foreground",
+              "{locale.t(CopyKey::SettingsLanguageHint)}"
+            }
           }
-          p { class: "text-xs text-muted-foreground",
-            "{locale.t(CopyKey::SettingsLanguageHint)}"
+          div { class: "flex shrink-0 items-center gap-1.5",
+            Button {
+              variant: if locale == Locale::ZhCn { ButtonVariant::Primary } else { ButtonVariant::Outline },
+              size: ButtonSize::Xs,
+              onclick: move |_| state.set_locale(Locale::ZhCn),
+              "{Locale::ZhCn.display_name()}"
+            }
+            Button {
+              variant: if locale == Locale::EnUs { ButtonVariant::Primary } else { ButtonVariant::Outline },
+              size: ButtonSize::Xs,
+              onclick: move |_| state.set_locale(Locale::EnUs),
+              "{Locale::EnUs.display_name()}"
+            }
           }
         }
-        div { class: "flex shrink-0 items-center gap-1.5",
-          Button {
-            variant: if locale == Locale::ZhCn { ButtonVariant::Primary } else { ButtonVariant::Outline },
-            size: ButtonSize::Xs,
-            onclick: move |_| state.set_locale(Locale::ZhCn),
-            "{Locale::ZhCn.display_name()}"
+
+        if caps.collapse_advanced_settings {
+          Separator {}
+          div { class: "flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between",
+            div { class: "space-y-0.5",
+              div { class: "text-sm font-medium text-foreground",
+                {locale.pick("外观主题", "Appearance Theme")}
+              }
+              p { class: "text-xs text-muted-foreground",
+                {locale.pick("选择浅色、深色或自动跟随系统主题。", "Choose light, dark, or match system appearance.")}
+              }
+            }
+            div { class: "flex shrink-0 flex-wrap items-center gap-1.5",
+              for (target_theme, zh_lbl, en_lbl) in [
+                (Theme::System, "跟随系统", "System"),
+                (Theme::Light, "浅色", "Light"),
+                (Theme::Dark, "深色", "Dark"),
+              ] {
+                {
+                  let active = current_theme == target_theme;
+                  let t_clone = target_theme.clone();
+                  rsx! {
+                    Button {
+                      key: "mob-theme-{en_lbl}",
+                      variant: if active { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                      size: ButtonSize::Xs,
+                      onclick: move |_| state.set_theme(t_clone.clone()),
+                      {locale.pick(zh_lbl, en_lbl)}
+                    }
+                  }
+                }
+              }
+            }
           }
-          Button {
-            variant: if locale == Locale::EnUs { ButtonVariant::Primary } else { ButtonVariant::Outline },
-            size: ButtonSize::Xs,
-            onclick: move |_| state.set_locale(Locale::EnUs),
-            "{Locale::EnUs.display_name()}"
+
+          Separator {}
+          div { class: "flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between",
+            div { class: "space-y-0.5",
+              div { class: "text-sm font-medium text-foreground",
+                {locale.pick("消息发送方式", "Message Send Mode")}
+              }
+              p { class: "text-xs text-muted-foreground",
+                {locale.pick("控制外接键盘回车键行为。", "Choose hardware keyboard Enter behavior.")}
+              }
+            }
+            div { class: "flex shrink-0 flex-wrap items-center gap-1.5",
+              Button {
+                variant: if send_mode == ComposerSendMode::Enter { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                size: ButtonSize::Xs,
+                onclick: move |_| state.set_composer_send_mode(ComposerSendMode::Enter),
+                {locale.pick("Enter 发送", "Enter to Send")}
+              }
+              Button {
+                variant: if send_mode == ComposerSendMode::CmdEnter { ButtonVariant::Primary } else { ButtonVariant::Outline },
+                size: ButtonSize::Xs,
+                onclick: move |_| state.set_composer_send_mode(ComposerSendMode::CmdEnter),
+                {locale.pick("⌘/Ctrl+Enter 发送", "⌘/Ctrl+Enter")}
+              }
+            }
           }
         }
       }

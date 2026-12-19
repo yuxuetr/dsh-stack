@@ -3129,4 +3129,108 @@ flowchart LR
       );
     }
   }
+
+  #[tokio::test]
+  async fn ssr_mobile_files_diff_workbench_and_settings_slimming() {
+    use crate::i18n::Locale;
+    use crate::platform::ClientFormFactor;
+    use crate::views::git_graph::UnifiedSplitDiffView;
+    use crate::views::workbench::{RightWorkbenchPanel, WorkbenchState};
+    use dsh_client_rs::{ConnectionConfig, DshClient, GitDiffFile, GitDiffHunk};
+
+    fn sample_diff_files() -> Vec<GitDiffFile> {
+      vec![GitDiffFile {
+        path: "src/main.rs".to_string(),
+        old_path: None,
+        status: "M".to_string(),
+        additions: 1,
+        deletions: 1,
+        binary: false,
+        hunks: vec![GitDiffHunk {
+          header: "@@ -1,2 +1,2 @@".to_string(),
+          old_start: 1,
+          old_lines: 2,
+          new_start: 1,
+          new_lines: 2,
+          lines: vec!["-let old = 1;".to_string(), "+let next = 2;".to_string()],
+        }],
+      }]
+    }
+
+    fn render_slim_surface(ff: ClientFormFactor, loc: Locale) -> String {
+      let cfg = ConnectionConfig::new("http://127.0.0.1:1", Some("test-token".to_string()))
+        .expect("valid test connection config");
+      let client = DshClient::new(cfg).expect("create test client");
+      let client_for_close = client.clone();
+      let mut dom = VirtualDom::new_with_props(
+        |(form_factor, target, cli): (ClientFormFactor, Locale, DshClient)| {
+          let mut state = AppState::init_with_form_factor(form_factor);
+          state.locale.set(target);
+          state.client.set(Some(cli));
+          provide_context(state);
+          let mut wb_state = WorkbenchState::default();
+          wb_state.open_file("src/a.rs".to_string());
+          wb_state.open_file("src/b.rs".to_string());
+          let wb = use_signal(|| wb_state);
+          rsx! {
+            UnifiedSplitDiffView { files: sample_diff_files() }
+            RightWorkbenchPanel {
+              session_id: "sess-1".to_string(),
+              workbench: wb,
+              allow_split: true,
+            }
+            SettingsView {}
+          }
+        },
+        (ff, loc, client),
+      );
+      dom.rebuild_in_place();
+      let html = dioxus_ssr::render(&dom);
+      client_for_close.close();
+      html
+    }
+
+    // Mobile zh-CN: single-column unified diff only, no split diff / split workbench, advanced settings collapsed
+    let mob_zh = render_slim_surface(ClientFormFactor::Mobile, Locale::ZhCn);
+    assert!(!mob_zh.contains("双栏对比"), "Mobile diff must hide Split Diff toggle");
+    assert!(!mob_zh.contains("双分栏"), "Mobile workbench must hide Split Pane toggle");
+    assert!(!mob_zh.contains("拖拽可调整标签顺序"), "Mobile workbench must disable tab drag");
+    assert!(mob_zh.contains("外观主题"), "Mobile settings must expose Appearance Theme up front");
+    assert!(mob_zh.contains("消息发送方式"), "Mobile settings must expose Send Mode up front");
+    assert!(mob_zh.contains("通知与机器人"), "Mobile settings must surface Notifications & Bots");
+    assert!(
+      mob_zh.contains("高级设置（建议桌面端操作）"),
+      "Mobile settings must collapse server internals under Advanced Settings"
+    );
+    assert!(
+      !mob_zh.contains("高级 JSON 命名空间"),
+      "Mobile settings must keep raw JSON namespace editor collapsed by default"
+    );
+
+    // Mobile en-US: zero leaked CJK
+    let mob_en = render_slim_surface(ClientFormFactor::Mobile, Locale::EnUs);
+    assert!(!mob_en.contains(">Split<"), "Mobile en-US must hide Split Diff / Split Workbench");
+    assert!(mob_en.contains("Appearance Theme"));
+    assert!(mob_en.contains("Message Send Mode"));
+    assert!(
+      mob_en.contains("Notifications") && mob_en.contains("Bots"),
+      "Mobile en-US must surface Notifications & Bots"
+    );
+    assert!(mob_en.contains("Advanced Settings (Desktop Recommended)"));
+    assert!(!mob_en.contains("JSON Namespaces"));
+    let scrubbed = mob_en
+      .replace("简体中文", "")
+      .replace("EN / 中", "")
+      .replace("中 / EN", "");
+    assert!(
+      !scrubbed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US Mobile Files/Diff/Workbench/Settings"
+    );
+
+    // Desktop retains full Split Diff, Split Workbench, and expanded Settings tabs
+    let desk_zh = render_slim_surface(ClientFormFactor::Desktop, Locale::ZhCn);
+    assert!(desk_zh.contains("双栏对比"), "Desktop diff must preserve Split Diff toggle");
+    assert!(desk_zh.contains("双分栏"), "Desktop workbench must preserve Split Pane toggle");
+    assert!(desk_zh.contains("高级 JSON 命名空间"), "Desktop settings must show full tabs");
+  }
 }
