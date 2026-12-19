@@ -2637,4 +2637,103 @@ flowchart LR
       "leaked CJK in en-US quote reply UI"
     );
   }
+
+  #[test]
+  fn ssr_renders_unified_messages_and_im_bots_with_svg_qr_and_zero_en_cjk_leak() {
+    use std::collections::BTreeMap;
+
+    use crate::i18n::Locale;
+    use crate::views::im_bots::{ImBotsSeed, ProvisionNoticeState};
+    use crate::views::notifications::NotificationsTab;
+
+    let mut readiness_by_bot = BTreeMap::new();
+    readiness_by_bot.insert(
+      "bot-feishu-1".to_string(),
+      dsh_client_rs::ImBotReadinessView::Incomplete {
+        issues: vec![dsh_client_rs::ImBotIssueView {
+          code: "missing-scopes".to_string(),
+          message: "Missing im:message scope".to_string(),
+          items: Some(vec!["im:message".to_string()]),
+          url: Some("https://open.feishu.cn/app/cli_demo/auth".to_string()),
+        }],
+      },
+    );
+
+    let seed = ImBotsSeed {
+      snapshot: Some(dsh_client_rs::ImConnectorSnapshot {
+        platforms: vec!["lark".to_string(), "qq".to_string()],
+        bots: vec![dsh_client_rs::ImBotView {
+          id: "bot-feishu-1".to_string(),
+          platform: "lark".to_string(),
+          label: "Ops Bot".to_string(),
+          app_id: "cli_demo".to_string(),
+          owner: Some("ou_owner".to_string()),
+          owner_avatar: None,
+          enabled: true,
+          options: BTreeMap::new(),
+          access: dsh_client_rs::ImBotAccessView {
+            chats: vec!["oc_1".to_string()],
+            users: vec!["ou_owner".to_string()],
+            writable: true,
+            dispatch: Some(dsh_client_rs::ImBotDispatchView {
+              agent_preset: "standard".to_string(),
+              provider: "deepseek".to_string(),
+              model: "deepseek-chat".to_string(),
+              cwd: "/workspaces".to_string(),
+            }),
+          },
+          state: dsh_client_rs::ImBotStateView::Running {
+            status: "online".to_string(),
+            avatar: None,
+          },
+          created_at: 1_734_500_000_000,
+          updated_at: 1_734_500_000_000,
+        }],
+      }),
+      provision_notice: Some(ProvisionNoticeState {
+        message: "Scan with Feishu mobile app".to_string(),
+        url: Some("https://open.feishu.cn/qr/demo".to_string()),
+        code: Some("PAIR-8848".to_string()),
+      }),
+      readiness_by_bot,
+    };
+
+    fn render_bots(loc: Locale, seed: ImBotsSeed) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(target, s): (Locale, ImBotsSeed)| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            NotificationsTab {
+              initial_subtab: Some("bots".to_string()),
+              initial_im_seed: Some(s),
+            }
+          }
+        },
+        (loc, seed),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_bots(Locale::ZhCn, seed.clone());
+    assert!(zh.contains("双向对话机器人"));
+    assert!(zh.contains("扫码创建 (QR)"));
+    assert!(zh.contains("<svg"), "expected pure-Rust SVG QR code");
+    assert!(zh.contains("PAIR-8848"));
+    assert!(zh.contains("就绪体检"));
+    assert!(zh.contains("missing-scopes"));
+
+    let en = render_bots(Locale::EnUs, seed);
+    assert!(en.contains("Two-Way IM Bots"));
+    assert!(en.contains("QR Provisioning"));
+    assert!(en.contains("<svg"), "expected pure-Rust SVG QR code in en-US");
+    assert!(en.contains("Check Readiness"));
+    assert!(en.contains("Open Fix Page"));
+    assert!(
+      !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US IM bots panel"
+    );
+  }
 }

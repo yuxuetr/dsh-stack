@@ -15,6 +15,7 @@ use dsh_client_rs::{
 
 use crate::i18n::Locale;
 use crate::state::{AppState, BannerKind};
+use crate::views::im_bots::{ImBotsPanel, ImBotsSeed};
 use crate::web_push;
 
 fn kind_label(kind: &str, locale: Locale) -> &'static str {
@@ -43,15 +44,22 @@ fn to_webhook_input(view: &WebhookChannelView) -> WebhookChannelInput {
   }
 }
 
-/// Interactive Webhook & Web Push configuration tab inside `SettingsView`.
+/// Unified "Messages & Bots" tab inside `SettingsView`:
+/// - Outbound event notifications (Webhooks + Web Push)
+/// - Two-way IM Bots (`imConnector/*`: Feishu/Lark & QQ QR provisioning + CRUD)
 #[component]
 pub fn NotificationsTab(
   #[props(default)] initial_data: Option<NotificationsStateResponse>,
+  #[props(default)] initial_subtab: Option<String>,
+  #[props(default)] initial_im_seed: Option<ImBotsSeed>,
 ) -> Element {
   let state = use_context::<AppState>();
   let locale = (state.locale)();
   let is_en = locale == Locale::EnUs;
 
+  let mut active_subtab = use_signal(move || {
+    initial_subtab.unwrap_or_else(|| "push".to_string())
+  });
   let mut loading = use_signal(|| false);
   let mut saving = use_signal(|| false);
   let mut testing = use_signal(|| false);
@@ -137,6 +145,38 @@ pub fn NotificationsTab(
 
   rsx! {
     div { class: "space-y-4",
+      // Unified sub-navigation: Outbound Notifications (Webhook/Push) vs Two-Way IM Bots
+      div { class: "flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2",
+        div { class: "inline-flex flex-wrap items-center gap-1 rounded-md border border-border bg-background p-0.5",
+          Button {
+            variant: if active_subtab() == "push" { ButtonVariant::Primary } else { ButtonVariant::Ghost },
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| active_subtab.set("push".to_string()),
+            {locale.pick("单向事件通知 (Webhook / Push)", "Outbound Notifications (Webhook / Push)")}
+          }
+          Button {
+            variant: if active_subtab() == "bots" { ButtonVariant::Primary } else { ButtonVariant::Ghost },
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| active_subtab.set("bots".to_string()),
+            {locale.pick("双向对话机器人 (飞书 / QQ)", "Two-Way IM Bots (Feishu / QQ)")}
+          }
+        }
+        span { class: "text-[11px] text-muted-foreground",
+          if active_subtab() == "bots" {
+            {locale.pick("由服务端 imConnector/* 统一托管密钥与长连接", "Managed by server imConnector/* (secrets stay on Host)")}
+          } else {
+            {locale.pick("由服务端 notification-relay 负责单向事件推送", "Outbound event relay via server notification-relay")}
+          }
+        }
+      }
+
+      if active_subtab() == "bots" {
+        ImBotsPanel {
+          initial_seed: initial_im_seed,
+        }
+      } else {
       if let Some(err) = error_msg.read().clone() {
         Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-3",
           AlertDescription { class: "text-xs break-all", "{err}" }
@@ -858,6 +898,7 @@ pub fn NotificationsTab(
             {locale.pick("暂未获取到通知配置（请确保服务端已部署 notification-relay 插件）", "Notification settings unavailable (ensure server includes notification-relay plugin)")}
           }
         }
+      }
       }
     }
   }

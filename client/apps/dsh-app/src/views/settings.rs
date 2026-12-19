@@ -833,9 +833,9 @@ pub fn SettingsView() -> Element {
             }
             TabsTrigger { value: "notifications".to_string(),
               if locale == Locale::EnUs {
-                "Notifications & Push"
+                "Messages & Bots"
               } else {
-                "通知与推送"
+                "消息与机器人"
               }
             }
           }
