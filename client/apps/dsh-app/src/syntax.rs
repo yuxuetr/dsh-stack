@@ -1,8 +1,12 @@
 //! Pure-Rust lightweight syntax highlighter, RFC 4180 CSV/TSV table parser,
-//! and bounded PDF preview validator with zero `innerHTML`/`eval` and minimal WASM footprint.
+//! HTML sandbox sanitizer, and bounded PDF preview validator with zero
+//! `innerHTML`/`eval` and minimal WASM footprint.
 
 /// Hard PDF preview size ceiling (10 MiB) to protect WebView / browser WASM memory.
 pub const MAX_PDF_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+
+/// Hard HTML preview size ceiling (2 MiB) to protect sandboxed iframe `srcdoc` rendering.
+pub const MAX_HTML_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum highlighted lines before gracefully falling back to plain text per line.
 const MAX_HIGHLIGHT_LINES: usize = 4000;
@@ -1049,6 +1053,481 @@ pub fn is_pdf_path(path: &str) -> bool {
   path.trim().to_ascii_lowercase().ends_with(".pdf")
 }
 
+/// Detect whether `path` is an HTML document suitable for sandboxed preview.
+pub fn is_html_path(path: &str) -> bool {
+  let lower = path.trim().to_ascii_lowercase();
+  lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml")
+}
+
+/// Return the exact `<iframe sandbox="...">` attribute value for HTML preview.
+///
+/// Safe static mode uses an empty sandbox (`""`) which disables scripts, forms,
+/// popups, top-level navigation, and same-origin access. Interactive mode enables
+/// `allow-scripts` only and strictly omits `allow-same-origin` so the preview
+/// always runs in an isolated opaque origin.
+pub const fn html_iframe_sandbox_attr(interactive: bool) -> &'static str {
+  if interactive {
+    "allow-scripts"
+  } else {
+    ""
+  }
+}
+
+/// Result of pure-Rust HTML sanitization for safe static sandbox preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedHtml {
+  pub html: String,
+  pub stripped_scripts: usize,
+  pub stripped_events: usize,
+  pub stripped_urls: usize,
+}
+
+impl SanitizedHtml {
+  pub const fn total_stripped(&self) -> usize {
+    self.stripped_scripts + self.stripped_events + self.stripped_urls
+  }
+}
+
+/// Sanitize raw HTML for safe static `<iframe sandbox="" srcdoc>` preview.
+///
+/// Strips dangerous container tags (`<script>`, `<iframe>`, `<object>`,
+/// `<applet>`, `<frameset>`) along with their body, drops dangerous standalone
+/// tags (`<embed>`, `<frame>`, `<base>`, `<meta http-equiv=...>`), removes all
+/// `on*` inline event handlers and `srcdoc` attributes, and strips dangerous URL
+/// schemes (`javascript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`,
+/// `file:`, etc.) including entity-obfuscated variants.
+pub fn sanitize_html_for_safe_preview(raw: &str) -> SanitizedHtml {
+  let mut out = String::with_capacity(raw.len());
+  let bytes = raw.as_bytes();
+  let mut i = 0usize;
+  let mut stripped_scripts = 0usize;
+  let mut stripped_events = 0usize;
+  let mut stripped_urls = 0usize;
+
+  while i < bytes.len() {
+    if bytes[i] != b'<' {
+      let next_lt = bytes[i..].iter().position(|&b| b == b'<');
+      let end = match next_lt {
+        Some(rel) => i + rel,
+        None => bytes.len(),
+      };
+      out.push_str(&raw[i..end]);
+      i = end;
+      continue;
+    }
+
+    // HTML comment `<!-- ... -->`
+    if raw[i..].starts_with("<!--") {
+      if let Some(end_rel) = raw[i + 4..].find("-->") {
+        let end = i + 4 + end_rel + 3;
+        out.push_str(&raw[i..end]);
+        i = end;
+      } else {
+        i = bytes.len();
+      }
+      continue;
+    }
+
+    // Doctype or processing instruction (`<!DOCTYPE ...>`, `<?xml ...?>`)
+    if i + 1 < bytes.len() && matches!(bytes[i + 1], b'!' | b'?') {
+      let end = find_tag_end(bytes, i + 2);
+      out.push_str(&raw[i..end]);
+      i = end;
+      continue;
+    }
+
+    // Closing tag `</name ...>`
+    if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+      let name_start = skip_ascii_ws(bytes, i + 2);
+      let name_end = scan_tag_name_end(bytes, name_start);
+      let tag_end = find_tag_end(bytes, name_end);
+      let tag_name = raw[name_start..name_end].to_ascii_lowercase();
+      if !is_dropped_container_tag(&tag_name) && !is_dropped_void_tag(&tag_name) {
+        out.push_str(&raw[i..tag_end]);
+      }
+      i = tag_end;
+      continue;
+    }
+
+    // Start tag `<name ...>`
+    let name_start = i + 1;
+    let name_end = scan_tag_name_end(bytes, name_start);
+    if name_end == name_start {
+      // Bare `<` not starting a tag; escape defensively.
+      out.push_str("&lt;");
+      i += 1;
+      continue;
+    }
+
+    let tag_name = &raw[name_start..name_end];
+    let lower_tag = tag_name.to_ascii_lowercase();
+    let tag_end = find_tag_end(bytes, name_end);
+    let inner_end = if tag_end > name_end && bytes[tag_end - 1] == b'>' {
+      tag_end - 1
+    } else {
+      tag_end
+    };
+    let raw_attrs = &raw[name_end..inner_end];
+    let self_closing = raw_attrs.trim_end().ends_with('/');
+
+    if is_dropped_container_tag(&lower_tag) {
+      stripped_scripts += 1;
+      if self_closing {
+        i = tag_end;
+      } else {
+        i = skip_until_closing_tag(raw, tag_end, &lower_tag);
+      }
+      continue;
+    }
+
+    if is_dropped_void_tag(&lower_tag) {
+      stripped_scripts += 1;
+      i = tag_end;
+      continue;
+    }
+
+    let attrs_slice = if self_closing {
+      let trimmed = raw_attrs.trim_end();
+      &trimmed[..trimmed.len().saturating_sub(1)]
+    } else {
+      raw_attrs
+    };
+    let parsed_attrs = parse_html_attributes(attrs_slice);
+
+    if lower_tag == "meta"
+      && parsed_attrs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("http-equiv"))
+    {
+      stripped_scripts += 1;
+      i = tag_end;
+      continue;
+    }
+
+    out.push('<');
+    out.push_str(tag_name);
+    for (attr_name, attr_val) in parsed_attrs {
+      let lower_attr = attr_name.to_ascii_lowercase();
+      if lower_attr.starts_with("on") || lower_attr == "srcdoc" {
+        stripped_events += 1;
+        continue;
+      }
+      if is_url_attribute(&lower_attr)
+        && let Some(val) = attr_val.as_deref()
+        && !is_safe_html_url(val)
+      {
+        stripped_urls += 1;
+        continue;
+      }
+      if lower_attr == "style"
+        && let Some(val) = attr_val.as_deref()
+        && is_dangerous_css_inline(val)
+      {
+        stripped_urls += 1;
+        continue;
+      }
+
+      out.push(' ');
+      out.push_str(&attr_name);
+      if let Some(val) = attr_val {
+        out.push_str("=\"");
+        push_escaped_attr_value(&mut out, &val);
+        out.push('"');
+      }
+    }
+    if self_closing {
+      out.push_str(" />");
+    } else {
+      out.push('>');
+    }
+    i = tag_end;
+
+    // Neutralize dangerous constructs inside `<style>...</style>` without breaking normal CSS.
+    if lower_tag == "style" && !self_closing {
+      let body_start = i;
+      let after_close = skip_until_closing_tag(raw, body_start, "style");
+      let close_tag_start = find_closing_tag_start(raw, body_start, "style").unwrap_or(after_close);
+      let css_body = &raw[body_start..close_tag_start];
+      let (clean_css, css_hits) = sanitize_style_block(css_body);
+      stripped_urls += css_hits;
+      out.push_str(&clean_css);
+      if close_tag_start < after_close {
+        out.push_str("</style>");
+      }
+      i = after_close;
+    }
+  }
+
+  SanitizedHtml {
+    html: out,
+    stripped_scripts,
+    stripped_events,
+    stripped_urls,
+  }
+}
+
+fn is_dropped_container_tag(lower: &str) -> bool {
+  matches!(lower, "script" | "iframe" | "object" | "applet" | "frameset")
+}
+
+fn is_dropped_void_tag(lower: &str) -> bool {
+  matches!(lower, "embed" | "frame" | "base")
+}
+
+fn is_url_attribute(lower: &str) -> bool {
+  matches!(
+    lower,
+    "href"
+      | "src"
+      | "xlink:href"
+      | "action"
+      | "formaction"
+      | "poster"
+      | "data"
+      | "cite"
+      | "background"
+      | "ping"
+  )
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+  while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    i += 1;
+  }
+  i
+}
+
+fn scan_tag_name_end(bytes: &[u8], mut i: usize) -> usize {
+  if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+    i += 1;
+    while i < bytes.len()
+      && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+    {
+      i += 1;
+    }
+  }
+  i
+}
+
+fn find_tag_end(bytes: &[u8], mut i: usize) -> usize {
+  let mut quote: Option<u8> = None;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if let Some(q) = quote {
+      if b == q {
+        quote = None;
+      }
+    } else if b == b'"' || b == b'\'' {
+      quote = Some(b);
+    } else if b == b'>' {
+      return i + 1;
+    }
+    i += 1;
+  }
+  bytes.len()
+}
+
+fn find_closing_tag_start(raw: &str, start: usize, lower_tag: &str) -> Option<usize> {
+  let bytes = raw.as_bytes();
+  let mut i = start;
+  while i + 2 < bytes.len() {
+    if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+      let name_start = skip_ascii_ws(bytes, i + 2);
+      let name_end = scan_tag_name_end(bytes, name_start);
+      if raw[name_start..name_end].eq_ignore_ascii_case(lower_tag) {
+        return Some(i);
+      }
+    }
+    i += 1;
+  }
+  None
+}
+
+fn skip_until_closing_tag(raw: &str, start: usize, lower_tag: &str) -> usize {
+  let Some(close_start) = find_closing_tag_start(raw, start, lower_tag) else {
+    return raw.len();
+  };
+  find_tag_end(raw.as_bytes(), close_start + 2)
+}
+
+fn parse_html_attributes(attrs: &str) -> Vec<(String, Option<String>)> {
+  let mut result = Vec::new();
+  let bytes = attrs.as_bytes();
+  let mut i = 0usize;
+
+  while i < bytes.len() {
+    i = skip_ascii_ws(bytes, i);
+    if i >= bytes.len() {
+      break;
+    }
+    let name_start = i;
+    while i < bytes.len()
+      && !bytes[i].is_ascii_whitespace()
+      && !matches!(bytes[i], b'=' | b'/' | b'>')
+    {
+      i += 1;
+    }
+    if i == name_start {
+      i += 1;
+      continue;
+    }
+    let name = attrs[name_start..i].to_string();
+    i = skip_ascii_ws(bytes, i);
+    if i < bytes.len() && bytes[i] == b'=' {
+      i = skip_ascii_ws(bytes, i + 1);
+      if i >= bytes.len() {
+        result.push((name, Some(String::new())));
+        break;
+      }
+      if bytes[i] == b'"' || bytes[i] == b'\'' {
+        let q = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != q {
+          i += 1;
+        }
+        let val = attrs[val_start..i].to_string();
+        if i < bytes.len() {
+          i += 1;
+        }
+        result.push((name, Some(val)));
+      } else {
+        let val_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+          i += 1;
+        }
+        let val = attrs[val_start..i].to_string();
+        result.push((name, Some(val)));
+      }
+    } else {
+      result.push((name, None));
+    }
+  }
+  result
+}
+
+fn decode_basic_html_entities(input: &str) -> String {
+  let mut out = String::with_capacity(input.len());
+  let bytes = input.as_bytes();
+  let mut i = 0usize;
+  while i < bytes.len() {
+    if bytes[i] == b'&' {
+      let rest = &input[i + 1..];
+      if let Some(semi) = rest.find(';').filter(|&pos| pos <= 12) {
+        let entity = &rest[..semi];
+        if let Some(decoded) = decode_single_entity(entity) {
+          out.push(decoded);
+          i += semi + 2;
+          continue;
+        }
+      }
+    }
+    let ch_len = input[i..].chars().next().map_or(1, char::len_utf8);
+    out.push_str(&input[i..i + ch_len]);
+    i += ch_len;
+  }
+  out
+}
+
+fn decode_single_entity(entity: &str) -> Option<char> {
+  if let Some(hex) = entity
+    .strip_prefix("#x")
+    .or_else(|| entity.strip_prefix("#X"))
+  {
+    let code = u32::from_str_radix(hex, 16).ok()?;
+    return char::from_u32(code);
+  }
+  if let Some(dec) = entity.strip_prefix('#') {
+    let code = dec.parse::<u32>().ok()?;
+    return char::from_u32(code);
+  }
+  match entity.to_ascii_lowercase().as_str() {
+    "colon" => Some(':'),
+    "tab" => Some('\t'),
+    "newline" => Some('\n'),
+    "amp" => Some('&'),
+    "lt" => Some('<'),
+    "gt" => Some('>'),
+    "quot" => Some('"'),
+    "apos" => Some('\''),
+    _ => None,
+  }
+}
+
+fn is_safe_html_url(raw_url: &str) -> bool {
+  let decoded = decode_basic_html_entities(raw_url);
+  // Strip ASCII whitespace and control characters that browsers ignore inside schemes.
+  let compact: String = decoded
+    .chars()
+    .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+    .collect();
+  if compact.is_empty() || compact.starts_with('#') || compact.starts_with('/') {
+    return true;
+  }
+  let lower = compact.to_ascii_lowercase();
+  let colon_pos = lower.find(':');
+  let slash_pos = lower.find(['/', '?', '#']);
+  let has_scheme = match (colon_pos, slash_pos) {
+    (Some(c), Some(s)) => c < s,
+    (Some(_), None) => true,
+    (None, _) => false,
+  };
+  if !has_scheme {
+    return true;
+  }
+  if lower.starts_with("http:")
+    || lower.starts_with("https:")
+    || lower.starts_with("mailto:")
+    || lower.starts_with("tel:")
+  {
+    return true;
+  }
+  // Allow only safe raster data URIs (explicitly excluding `data:image/svg+xml` and `data:text/html`).
+  lower.starts_with("data:image/png;")
+    || lower.starts_with("data:image/jpeg;")
+    || lower.starts_with("data:image/jpg;")
+    || lower.starts_with("data:image/gif;")
+    || lower.starts_with("data:image/webp;")
+}
+
+fn is_dangerous_css_inline(css: &str) -> bool {
+  let decoded = decode_basic_html_entities(css);
+  let normalized: String = decoded
+    .chars()
+    .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+    .map(|c| c.to_ascii_lowercase())
+    .collect();
+  normalized.contains("javascript:")
+    || normalized.contains("vbscript:")
+    || normalized.contains("expression(")
+    || normalized.contains("@import")
+}
+
+fn sanitize_style_block(css: &str) -> (String, usize) {
+  let mut hits = 0usize;
+  let mut out = String::with_capacity(css.len());
+  for line in css.split_inclusive('\n') {
+    if is_dangerous_css_inline(line) {
+      hits += 1;
+      out.push_str("/* stripped unsafe css rule */\n");
+    } else {
+      out.push_str(line);
+    }
+  }
+  (out, hits)
+}
+
+fn push_escaped_attr_value(out: &mut String, val: &str) {
+  for ch in val.chars() {
+    match ch {
+      '"' => out.push_str("&quot;"),
+      '<' => out.push_str("&lt;"),
+      '>' => out.push_str("&gt;"),
+      _ => out.push(ch),
+    }
+  }
+}
+
 /// Parse RFC 4180 CSV/TSV text with proper quoted-field and `""` escape handling.
 pub fn parse_delimited_table(input: &str, delimiter: char, max_rows: usize) -> DelimitedTable {
   let mut records: Vec<Vec<String>> = Vec::new();
@@ -1286,5 +1765,68 @@ mod tests {
     assert_eq!(md[0][0].kind, TokenKind::Keyword);
     assert!(md[1].iter().any(|s| s.kind == TokenKind::String && s.text == "`code`"));
     assert!(md[1].iter().any(|s| s.kind == TokenKind::Key && s.text == "(docs/a.md)"));
+  }
+
+  #[test]
+  fn detects_html_paths_and_enforces_iframe_sandbox_invariants() {
+    assert!(is_html_path("index.html"));
+    assert!(is_html_path("reports/summary.HTM"));
+    assert!(is_html_path("docs/page.xhtml"));
+    assert!(!is_html_path("README.md"));
+    assert!(!is_html_path("app.tsx"));
+
+    assert_eq!(html_iframe_sandbox_attr(false), "");
+    assert_eq!(html_iframe_sandbox_attr(true), "allow-scripts");
+    assert!(!html_iframe_sandbox_attr(true).contains("allow-same-origin"));
+    assert!(!html_iframe_sandbox_attr(false).contains("allow-same-origin"));
+  }
+
+  #[test]
+  fn sanitizes_html_scripts_inline_events_dangerous_urls_and_meta_refresh() {
+    let dirty = concat!(
+      "<!DOCTYPE html><html><head>",
+      "<meta charset=\"utf-8\">",
+      "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+      "<base href=\"https://evil.example/\">",
+      "<style>body { color: #111; }\n@import url(https://evil.example/a.css);</style>",
+      "<script>alert('xss')</script>",
+      "</head><body onload=\"evil()\">",
+      "<h1 onclick='boom()' data-ok=\"1\">Hello</h1>",
+      "<a href=\"javascript:alert(1)\">bad1</a>",
+      "<a href=\"&#106;avascript:alert(2)\">bad2</a>",
+      "<a href=\"https://example.com/docs\">good</a>",
+      "<img src=\"data:image/svg+xml,<svg onload=alert(1)>\" alt=\"svg\">",
+      "<img src=\"data:image/png;base64,AAAA\" alt=\"png\">",
+      "<iframe src=\"https://evil.example\">nested</iframe>",
+      "<div style=\"background: url(javascript:alert(1))\">styled</div>",
+      "</body></html>"
+    );
+
+    let clean = sanitize_html_for_safe_preview(dirty);
+    assert!(clean.stripped_scripts >= 4, "expected script/meta-refresh/base/iframe stripped");
+    assert_eq!(clean.stripped_events, 2, "expected onload & onclick stripped");
+    assert_eq!(clean.stripped_urls, 5, "expected js/entity-js/svg-data/inline-css/@import stripped");
+    assert!(!clean.html.contains("alert('xss')"));
+    assert!(!clean.html.contains("<script"));
+    assert!(!clean.html.contains("<iframe"));
+    assert!(!clean.html.contains("http-equiv"));
+    assert!(!clean.html.contains("<base"));
+    assert!(!clean.html.contains("onload="));
+    assert!(!clean.html.contains("onclick="));
+    assert!(!clean.html.contains("javascript:"));
+    assert!(!clean.html.contains("data:image/svg+xml"));
+    assert!(clean.html.contains("charset=\"utf-8\""));
+    assert!(clean.html.contains("data-ok=\"1\""));
+    assert!(clean.html.contains("href=\"https://example.com/docs\""));
+    assert!(clean.html.contains("src=\"data:image/png;base64,AAAA\""));
+    assert!(clean.html.contains("body { color: #111; }"));
+  }
+
+  #[test]
+  fn handles_unclosed_script_tag_without_leaking_payload() {
+    let dirty = "<p>Safe</p><script>window.top.location='evil'";
+    let clean = sanitize_html_for_safe_preview(dirty);
+    assert_eq!(clean.stripped_scripts, 1);
+    assert_eq!(clean.html, "<p>Safe</p>");
   }
 }

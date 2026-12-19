@@ -1,10 +1,11 @@
 //! Shared pure-Rust rich workspace file preview pane reused across the standalone
 //! Workspace Files page and the dockable right-side Chat Workbench.
 //!
-//! Supports Markdown (Preview / Split / Source), interactive JSON tree, RFC 4180
-//! CSV/TSV tables, bounded raster images (up to 5 MiB, excluding SVG) with lightbox,
-//! bounded read-only PDF preview (up to 10 MiB), syntax-highlighted source with
-//! line pagination, and live `watch_workspace_file` remote change notifications.
+//! Supports Markdown (Preview / Split / Source), HTML dual-mode sandboxed preview,
+//! interactive JSON tree, RFC 4180 CSV/TSV tables, bounded raster images (up to 5 MiB,
+//! excluding SVG) with lightbox, bounded read-only PDF preview (up to 10 MiB),
+//! syntax-highlighted source with line pagination, and live `watch_workspace_file`
+//! remote change notifications.
 
 use std::time::Duration;
 
@@ -32,8 +33,9 @@ use crate::markdown::{
 };
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::syntax::{
-  MAX_PDF_PREVIEW_BYTES, SyntaxLang, delimited_table_kind, encode_pdf_data_uri_for, is_json_path,
-  is_markdown_path, is_pdf_path, parse_delimited_table,
+  MAX_HTML_PREVIEW_BYTES, MAX_PDF_PREVIEW_BYTES, SyntaxLang, delimited_table_kind,
+  encode_pdf_data_uri_for, html_iframe_sandbox_attr, is_html_path, is_json_path, is_markdown_path,
+  is_pdf_path, parse_delimited_table, sanitize_html_for_safe_preview,
 };
 use crate::views::files::format_file_at_mention;
 
@@ -41,6 +43,7 @@ use crate::views::files::format_file_at_mention;
 pub const MAX_IMAGE_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
 
 const FILE_PAGE_LINES: u64 = 250;
+const HTML_INITIAL_LINES: u64 = 2000;
 
 /// Supported safe raster image MIME types (SVG intentionally excluded to avoid embedded script risks).
 pub fn image_mime_for_path(path: &str) -> Option<&'static str> {
@@ -260,6 +263,7 @@ pub fn FilePreviewPane(
   let mut reload_tick = use_signal(|| 0u64);
   let mut watch_seq = use_signal(|| 0u64);
   let mut text_mode = use_signal(|| TextPreviewMode::Structured);
+  let mut html_interactive = use_signal(|| false);
   let mut show_toc = use_signal(|| true);
   let mut lightbox_open = use_signal(|| false);
   let mut edit_mode = use_signal(|| false);
@@ -285,6 +289,7 @@ pub fn FilePreviewPane(
       edit_dirty.set(false);
       edit_base_version.set(None);
       text_mode.set(TextPreviewMode::Structured);
+      html_interactive.set(false);
       spawn(async move {
         let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
         if let Some(root) = lroot {
@@ -399,6 +404,11 @@ pub fn FilePreviewPane(
               }
             }
           } else {
+            let initial_limit = if is_html_path(&p) {
+              HTML_INITIAL_LINES
+            } else {
+              FILE_PAGE_LINES
+            };
             let res = {
               #[cfg(not(target_arch = "wasm32"))]
               {
@@ -412,7 +422,7 @@ pub fn FilePreviewPane(
                       &r_c,
                       &p_c,
                       None,
-                      Some(FILE_PAGE_LINES),
+                      Some(initial_limit),
                     ));
                   });
                 rx.await
@@ -420,7 +430,7 @@ pub fn FilePreviewPane(
               }
               #[cfg(target_arch = "wasm32")]
               {
-                read_local_file_text(&root, &p, None, Some(FILE_PAGE_LINES))
+                read_local_file_text(&root, &p, None, Some(initial_limit))
               }
             };
             match res {
@@ -533,9 +543,14 @@ pub fn FilePreviewPane(
             }
           }
         } else {
+          let initial_limit = if is_html_path(&p) {
+            HTML_INITIAL_LINES
+          } else {
+            FILE_PAGE_LINES
+          };
           let range = WorkspaceFileRange {
             offset: None,
-            limit: Some(FILE_PAGE_LINES),
+            limit: Some(initial_limit),
           };
           match client.read_workspace_file(sid, p, range).await {
             Ok(page) => payload.set(Some(FilePreviewPayload::Text(page))),
@@ -1268,22 +1283,27 @@ pub fn FilePreviewPane(
               let syntax_lang = SyntaxLang::from_path(&path);
               let csv_meta = delimited_table_kind(&path);
               let is_markdown = is_markdown_path(&path);
+              let is_html = is_html_path(&path);
               let parsed_json = if is_json_path(&path) {
                 serde_json::from_str::<serde_json::Value>(&file.text).ok()
               } else {
                 None
               };
-              let has_structured_view = csv_meta.is_some() || parsed_json.is_some() || is_markdown;
+              let has_structured_view =
+                csv_meta.is_some() || parsed_json.is_some() || is_markdown || is_html;
+              let supports_split = is_markdown || is_html;
               let structured_label = if let Some((_, lbl)) = csv_meta {
                 format!("{lbl} {}", locale.pick("表格", "Table"))
               } else if parsed_json.is_some() {
                 locale.pick("JSON 树", "JSON Tree").to_string()
+              } else if is_html {
+                locale.pick("HTML 预览", "HTML Preview").to_string()
               } else {
                 locale.pick("Markdown 预览", "Markdown Preview").to_string()
               };
               let active_mode = if !has_structured_view {
                 TextPreviewMode::Source
-              } else if !is_markdown && text_mode() == TextPreviewMode::Split {
+              } else if !supports_split && text_mode() == TextPreviewMode::Split {
                 TextPreviewMode::Structured
               } else {
                 text_mode()
@@ -1324,7 +1344,7 @@ pub fn FilePreviewPane(
                           onclick: move |_| text_mode.set(TextPreviewMode::Structured),
                           "{structured_label}"
                         }
-                        if is_markdown {
+                        if supports_split {
                           Button {
                             variant: if active_mode == TextPreviewMode::Split { ButtonVariant::Soft } else { ButtonVariant::Ghost },
                             size: ButtonSize::Xs,
@@ -1471,6 +1491,16 @@ pub fn FilePreviewPane(
                         }
                       } else if let Some(val) = parsed_json {
                         rsx! { JsonTreePreview { value: val } }
+                      } else if is_html {
+                        rsx! {
+                          HtmlSandboxPreview {
+                            path: path.clone(),
+                            content: file.text.clone(),
+                            truncated_eof: !file.eof,
+                            interactive: html_interactive(),
+                            on_toggle_interactive: move |next: bool| html_interactive.set(next),
+                          }
+                        }
                       } else {
                         rsx! {
                           div { class: "rounded-md border border-border bg-background p-4",
@@ -1493,12 +1523,24 @@ pub fn FilePreviewPane(
                             show_line_numbers: true,
                           }
                         }
-                        div { class: "min-w-0 rounded-md border border-border bg-background p-4",
-                          MarkdownView {
-                            content: file.text.clone(),
-                            session_id: Some(session_id.clone()),
-                            base_path: Some(path.clone()),
-                            on_navigate_relative: on_navigate_file,
+                        if is_html {
+                          div { class: "min-w-0",
+                            HtmlSandboxPreview {
+                              path: path.clone(),
+                              content: file.text.clone(),
+                              truncated_eof: !file.eof,
+                              interactive: html_interactive(),
+                              on_toggle_interactive: move |next: bool| html_interactive.set(next),
+                            }
+                          }
+                        } else {
+                          div { class: "min-w-0 rounded-md border border-border bg-background p-4",
+                            MarkdownView {
+                              content: file.text.clone(),
+                              session_id: Some(session_id.clone()),
+                              base_path: Some(path.clone()),
+                              on_navigate_relative: on_navigate_file,
+                            }
                           }
                         }
                       }
@@ -1598,6 +1640,150 @@ pub fn FilePreviewPane(
             }
           }
         }
+      }
+    }
+  }
+}
+
+/// Dual-mode sandboxed HTML preview: safe static sanitized mode (`sandbox=""`) by default,
+/// with an explicit opt-in interactive toggle (`sandbox="allow-scripts"`, strictly omitting
+/// `allow-same-origin`) plus original HTML file download.
+#[component]
+pub fn HtmlSandboxPreview(
+  path: String,
+  content: String,
+  #[props(default = false)] truncated_eof: bool,
+  #[props(default = false)] interactive: bool,
+  #[props(default)] on_toggle_interactive: Option<EventHandler<bool>>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let is_en = locale == Locale::EnUs;
+
+  if content.len() > MAX_HTML_PREVIEW_BYTES {
+    return rsx! {
+      Alert { variant: AlertVariant::Warning, style: AlertStyle::Soft, class: "p-3",
+        AlertDescription { class: "text-xs",
+          {locale.pick(
+            "HTML 文件超过 2 MiB 安全沙箱渲染上限，请切换至高亮源码或下载原文件查看。",
+            "HTML document exceeds the 2 MiB safe sandbox preview limit. Switch to Source view or download the file.",
+          )}
+        }
+      }
+    };
+  }
+
+  let sanitized = if interactive {
+    None
+  } else {
+    Some(sanitize_html_for_safe_preview(&content))
+  };
+  let sandbox_attr = html_iframe_sandbox_attr(interactive);
+  let srcdoc_html = match sanitized.as_ref() {
+    Some(clean) => clean.html.clone(),
+    None => content.clone(),
+  };
+  let stripped_summary = sanitized.as_ref().and_then(|s| {
+    if s.total_stripped() == 0 {
+      None
+    } else if is_en {
+      Some(format!(
+        "Blocked {} script/embed · {} event · {} URL",
+        s.stripped_scripts, s.stripped_events, s.stripped_urls
+      ))
+    } else {
+      Some(format!(
+        "已剥离 {} 脚本/嵌入 · {} 内联事件 · {} 危险链接",
+        s.stripped_scripts, s.stripped_events, s.stripped_urls
+      ))
+    }
+  });
+  let dl_name = file_basename(&path);
+  let raw_for_download = content.clone();
+
+  rsx! {
+    div { class: "flex flex-col gap-2",
+      div { class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card/70 px-2.5 py-1.5 text-[11px]",
+        div { class: "flex flex-wrap items-center gap-1.5 min-w-0",
+          if interactive {
+            Badge { variant: BadgeVariant::Warning, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+              {locale.pick(
+                "交互沙箱 (allow-scripts · 禁用同源)",
+                "Interactive sandbox (allow-scripts · no same-origin)",
+              )}
+            }
+          } else {
+            Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+              {locale.pick(
+                "安全静态沙箱 (已剥离脚本与事件)",
+                "Safe static sandbox (scripts & events stripped)",
+              )}
+            }
+          }
+          if let Some(summary) = stripped_summary {
+            span { class: "text-muted-foreground", "{summary}" }
+          }
+          if truncated_eof {
+            Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+              {locale.pick("仅展示已加载行", "Partial lines loaded")}
+            }
+          }
+        }
+        div { class: "flex flex-wrap items-center gap-1.5 shrink-0",
+          if let Some(handler) = on_toggle_interactive {
+            Button {
+              variant: if interactive { ButtonVariant::Soft } else { ButtonVariant::Outline },
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              title: locale.pick(
+                "交互模式仅允许脚本运行，且始终隔离宿主同源凭证",
+                "Interactive mode allows scripts only while keeping host origin and credentials isolated",
+              ),
+              onclick: move |_| handler.call(!interactive),
+              if interactive {
+                {locale.pick("切回安全静态", "Back to Safe Static")}
+              } else {
+                {locale.pick("交互预览", "Interactive Preview")}
+              }
+            }
+          }
+          Button {
+            variant: ButtonVariant::Outline,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| {
+              let data = raw_for_download.as_bytes().to_vec();
+              let name = dl_name.clone();
+              spawn(async move {
+                let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+                match download::save_exported_bytes(&name, "text/html;charset=utf-8", &data) {
+                  Ok(saved) => {
+                    if let Some(st) = state {
+                      st.notify_with_reveal(
+                        BannerKind::Success,
+                        format!("{}{saved}", loc.pick("已保存 HTML：", "Saved HTML: ")),
+                        saved,
+                      );
+                    }
+                  }
+                  Err(err) => {
+                    if let Some(st) = state {
+                      st.notify(BannerKind::Error, err);
+                    }
+                  }
+                }
+              });
+            },
+            {locale.pick("下载 HTML", "Download HTML")}
+          }
+        }
+      }
+      iframe {
+        "sandbox": "{sandbox_attr}",
+        srcdoc: "{srcdoc_html}",
+        "referrerpolicy": "no-referrer",
+        title: "{path}",
+        class: "min-h-[62vh] w-full rounded-md border border-border bg-white",
       }
     }
   }

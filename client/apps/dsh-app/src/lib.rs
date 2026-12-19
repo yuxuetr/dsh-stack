@@ -2179,4 +2179,89 @@ flowchart LR
       "leaked CJK in en-US LocalPrPanel"
     );
   }
+
+  #[test]
+  fn ssr_renders_html_sandbox_preview_dual_modes_and_zero_en_cjk_leak() {
+    use crate::i18n::Locale;
+    use crate::views::file_preview::{FilePreviewPane, FilePreviewPayload, HtmlSandboxPreview};
+
+    let sample_html = "<!DOCTYPE html><html><body><h1 onclick=\"evil()\">Report</h1><script>alert(1)</script><a href=\"javascript:void(0)\">bad</a></body></html>";
+
+    fn render_pane(loc: Locale, html_body: &str) -> String {
+      let owned = html_body.to_string();
+      let mut dom = VirtualDom::new_with_props(
+        |(target, content): (Locale, String)| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            FilePreviewPane {
+              session_id: "sess-1".to_string(),
+              path: "reports/index.html".to_string(),
+              initial_payload: Some(FilePreviewPayload::Text(
+                dsh_client_rs::WorkspaceFileText {
+                  absolute_path: "/workspaces/reports/index.html".to_string(),
+                  version: "v1".to_string(),
+                  offset: 1,
+                  lines: 1,
+                  eof: true,
+                  bytes: Some(content.len() as u64),
+                  text: content,
+                },
+              )),
+            }
+          }
+        },
+        (loc, owned),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh_safe = render_pane(Locale::ZhCn, sample_html);
+    assert!(zh_safe.contains("HTML 预览"), "missing zh HTML preview button");
+    assert!(zh_safe.contains("安全静态沙箱"), "missing zh safe static badge");
+    assert!(zh_safe.contains("交互预览"), "missing zh interactive toggle");
+    assert!(zh_safe.contains("下载 HTML"), "missing zh download html button");
+    assert!(zh_safe.contains("sandbox=\"\""), "default HTML preview must use empty sandbox");
+    assert!(!zh_safe.contains("allow-same-origin"), "HTML preview must never grant allow-same-origin");
+    assert!(!zh_safe.contains("alert(1)"), "safe static mode must strip script bodies");
+
+    let en_safe = render_pane(Locale::EnUs, sample_html);
+    assert!(en_safe.contains("HTML Preview"), "missing en HTML preview button");
+    assert!(en_safe.contains("Safe static sandbox"), "missing en safe static badge");
+    assert!(en_safe.contains("Interactive Preview"), "missing en interactive toggle");
+    assert!(en_safe.contains("Download HTML"), "missing en download html button");
+    assert!(
+      !en_safe.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US HTML safe preview"
+    );
+
+    // Interactive mode uses allow-scripts only (strictly no allow-same-origin) in both locales.
+    let mut dom_interactive = VirtualDom::new_with_props(
+      |content: String| {
+        let mut state = AppState::init();
+        state.locale.set(Locale::EnUs);
+        provide_context(state);
+        rsx! {
+          HtmlSandboxPreview {
+            path: "reports/index.html".to_string(),
+            content,
+            interactive: true,
+            on_toggle_interactive: Some(EventHandler::new(|_: bool| {})),
+          }
+        }
+      },
+      sample_html.to_string(),
+    );
+    dom_interactive.rebuild_in_place();
+    let en_interactive = dioxus_ssr::render(&dom_interactive);
+    assert!(en_interactive.contains("sandbox=\"allow-scripts\""));
+    assert!(!en_interactive.contains("allow-same-origin"));
+    assert!(en_interactive.contains("Back to Safe Static"));
+    assert!(
+      !en_interactive.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US HTML interactive preview"
+    );
+  }
 }
