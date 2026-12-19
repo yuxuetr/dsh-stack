@@ -642,14 +642,30 @@ impl AppState {
               break;
             }
             let pal = st.terminal_appearance.peek().effective_palette();
-            let replies = if let Ok(mut scr) = reader_screen.try_borrow_mut() {
+            let (replies, osc_cwd) = if let Ok(mut scr) = reader_screen.try_borrow_mut() {
               scr.push_chunk_with_palette(&chunk, &pal);
-              scr.take_replies()
+              (scr.take_replies(), scr.cwd().map(str::to_string))
             } else {
-              Vec::new()
+              (Vec::new(), None)
             };
             for reply in replies {
               let _ = handle.write_bytes(reply.as_bytes());
+            }
+            if let Some(next_cwd) = osc_cwd
+              && std::path::Path::new(&next_cwd).is_dir()
+            {
+              let changed = st
+                .local_terminals
+                .peek()
+                .iter()
+                .find(|s| s.id == reader_id)
+                .is_some_and(|s| s.cwd != next_cwd);
+              if changed {
+                let mut list = st.local_terminals.write();
+                if let Some(s) = list.iter_mut().find(|s| s.id == reader_id) {
+                  s.cwd = next_cwd;
+                }
+              }
             }
             st.bump_local_terminal_tick();
           }
@@ -669,6 +685,20 @@ impl AppState {
     });
 
     Ok(id)
+  }
+
+  /// Whether the currently active local PTY session has DEC `?2004` bracketed paste enabled.
+  pub fn active_local_terminal_bracketed_paste(self) -> bool {
+    let Some(cur_id) = self.active_local_terminal_id.peek().clone() else {
+      return false;
+    };
+    self
+      .local_terminals
+      .peek()
+      .iter()
+      .find(|s| s.id == cur_id)
+      .and_then(|s| s.screen.try_borrow().ok().map(|scr| scr.bracketed_paste()))
+      .unwrap_or(false)
   }
 
   /// Send raw keystrokes or pasted bytes to the currently active running local PTY.
@@ -691,26 +721,33 @@ impl AppState {
 
   /// Resize the active local PTY grid and notify the OS PTY (`TIOCSWINSZ`).
   pub fn resize_local_terminal(mut self, cols: u16, rows: u16) {
-    self.local_terminal_dims.set((cols, rows));
+    if *self.local_terminal_dims.peek() != (cols, rows) {
+      self.local_terminal_dims.set((cols, rows));
+    }
     let Some(cur_id) = self.active_local_terminal_id.peek().clone() else {
       return;
     };
+    let needs_resize = self
+      .local_terminals
+      .peek()
+      .iter()
+      .find(|s| s.id == cur_id)
+      .is_some_and(|s| s.cols != cols || s.rows != rows);
+    if !needs_resize {
+      return;
+    }
     let resize_err = {
       let mut list = self.local_terminals.write();
       if let Some(sess) = list.iter_mut().find(|s| s.id == cur_id) {
-        if sess.cols == cols && sess.rows == rows {
-          None
+        sess.cols = cols;
+        sess.rows = rows;
+        if let Ok(mut scr) = sess.screen.try_borrow_mut() {
+          scr.resize(cols, rows);
+        }
+        if sess.exited.is_none() {
+          sess.handle.resize(cols, rows).err()
         } else {
-          sess.cols = cols;
-          sess.rows = rows;
-          if let Ok(mut scr) = sess.screen.try_borrow_mut() {
-            scr.resize(cols, rows);
-          }
-          if sess.exited.is_none() {
-            sess.handle.resize(cols, rows).err()
-          } else {
-            None
-          }
+          None
         }
       } else {
         None

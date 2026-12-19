@@ -3,6 +3,7 @@
 //! Launch (`desktop`), and Background Jobs (`job/*`) workbench.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use dioxus::prelude::*;
 use dioxus_shadcn::{
@@ -104,6 +105,24 @@ pub fn normalize_terminal_paste(raw: &str) -> String {
     out.push(next);
   }
   out
+}
+
+/// Format clipboard text for PTY injection, wrapping in DEC `?2004` bracketed paste
+/// delimiters (`ESC [ 200 ~ ... ESC [ 201 ~`) when enabled by the active shell while
+/// stripping any embedded bracketed-paste markers to prevent command-injection breakout.
+pub fn format_terminal_paste(raw: &str, bracketed: bool) -> String {
+  let normalized = normalize_terminal_paste(raw);
+  if normalized.is_empty() {
+    return normalized;
+  }
+  if bracketed {
+    let safe = normalized
+      .replace("\x1b[200~", "")
+      .replace("\x1b[201~", "");
+    format!("\x1b[200~{safe}\x1b[201~")
+  } else {
+    normalized
+  }
 }
 
 fn job_badge_variant(status: &str) -> BadgeVariant {
@@ -1134,6 +1153,8 @@ fn TerminalPanel(session_id: String) -> Element {
     send_terminal_bytes(format!("{line}\r"));
   };
 
+  let mut fit_gen = use_signal(|| 0u64);
+
   let fit_terminal_to_viewport = move || {
     if let Some(el) = term_viewport.peek().clone() {
       spawn(async move {
@@ -1149,13 +1170,33 @@ fn TerminalPanel(session_id: String) -> Element {
     }
   };
 
+  let mut schedule_remote_fit = move || {
+    let next = fit_gen.peek().wrapping_add(1);
+    fit_gen.set(next);
+    spawn(async move {
+      dsh_client_rs::transport::sleep(Duration::from_millis(60)).await;
+      if *fit_gen.peek() != next {
+        return;
+      }
+      fit_terminal_to_viewport();
+    });
+  };
+
+  let font_metrics = (appearance.font_size_px, appearance.line_height_pct);
+  use_effect(use_reactive(&font_metrics, move |_| {
+    if uplink_sender.peek().is_some() {
+      schedule_remote_fit();
+    }
+  }));
+
   let paste_clipboard_to_terminal = move || {
     spawn(async move {
       match clipboard::read_text().await {
         Ok(raw) => {
-          let normalized = normalize_terminal_paste(&raw);
-          if !normalized.is_empty() {
-            send_terminal_bytes(normalized);
+          let bracketed = screen.peek().bracketed_paste();
+          let payload = format_terminal_paste(&raw, bracketed);
+          if !payload.is_empty() {
+            send_terminal_bytes(payload);
           }
         }
         Err(err) => {
@@ -1346,16 +1387,28 @@ fn TerminalPanel(session_id: String) -> Element {
             div { class: "flex flex-wrap items-center justify-between gap-2",
               div { class: "min-w-0 flex items-center gap-2",
                 if let Some(info) = &current_info {
-                  span { class: "truncate text-sm font-semibold text-foreground", "{info.title}" }
-                  Badge {
-                    variant: terminal_badge_variant(&info.state),
-                    style: BadgeStyle::Soft,
-                    size: BadgeSize::Xs,
-                    "{info.state}"
-                  }
-                  if !writable() {
-                    Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
-                      "{locale.pick(\"只读\", \"Read-only\")} ({info.control})"
+                  {
+                    let live_remote_cwd = screen
+                      .read()
+                      .cwd()
+                      .map(str::to_string)
+                      .unwrap_or_else(|| info.cwd.clone());
+                    rsx! {
+                      span { class: "truncate text-sm font-semibold text-foreground", "{info.title}" }
+                      Badge {
+                        variant: terminal_badge_variant(&info.state),
+                        style: BadgeStyle::Soft,
+                        size: BadgeSize::Xs,
+                        "{info.state}"
+                      }
+                      if !writable() {
+                        Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+                          "{locale.pick(\"只读\", \"Read-only\")} ({info.control})"
+                        }
+                      }
+                      span { class: "hidden sm:inline truncate dsh-mono text-[11px] text-muted-foreground max-w-52",
+                        "{live_remote_cwd}"
+                      }
                     }
                   }
                 } else {
@@ -1366,9 +1419,11 @@ fn TerminalPanel(session_id: String) -> Element {
               }
               if let Some(tid) = selected_tid.clone() {
                 {
-                  let ext_cwd = current_info
-                    .as_ref()
-                    .map(|i| i.cwd.clone())
+                  let ext_cwd = screen
+                    .read()
+                    .cwd()
+                    .map(str::to_string)
+                    .or_else(|| current_info.as_ref().map(|i| i.cwd.clone()))
                     .unwrap_or_else(|| "/workspaces".to_string());
                   rsx! {
                     div { class: "flex flex-wrap items-center gap-1.5",
@@ -1703,7 +1758,12 @@ fn TerminalPanel(session_id: String) -> Element {
                   onmounted: move |evt: MountedEvent| {
                     term_viewport.set(Some(evt.data()));
                     if is_attached {
-                      fit_terminal_to_viewport();
+                      schedule_remote_fit();
+                    }
+                  },
+                  onresize: move |_: ResizeEvent| {
+                    if is_attached {
+                      schedule_remote_fit();
                     }
                   },
                   onscroll: move |_| {
@@ -1925,6 +1985,8 @@ pub fn LocalTerminalPanel() -> Element {
     state.resize_local_terminal(cols, rows);
   };
 
+  let mut fit_gen = use_signal(|| 0u64);
+
   let fit_local_to_viewport = move || {
     if let Some(el) = term_viewport.peek().clone() {
       spawn(async move {
@@ -1932,21 +1994,43 @@ pub fn LocalTerminalPanel() -> Element {
           let app = state.terminal_appearance.peek().clone();
           let (cols, rows) =
             compute_fit_terminal_dims_for(rect.size.width, rect.size.height, &app);
-          if *term_dims.peek() != (cols, rows) {
-            resize_active_local(cols, rows);
-          }
+          resize_active_local(cols, rows);
         }
       });
     }
   };
 
+  let mut schedule_local_fit = move || {
+    let next = fit_gen.peek().wrapping_add(1);
+    fit_gen.set(next);
+    spawn(async move {
+      dsh_client_rs::transport::sleep(Duration::from_millis(60)).await;
+      if *fit_gen.peek() != next {
+        return;
+      }
+      fit_local_to_viewport();
+    });
+  };
+
+  let local_fit_deps = (
+    active_id.read().clone(),
+    appearance.font_size_px,
+    appearance.line_height_pct,
+  );
+  use_effect(use_reactive(&local_fit_deps, move |(cur_id, _, _)| {
+    if cur_id.is_some() {
+      schedule_local_fit();
+    }
+  }));
+
   let paste_local_clipboard = move || {
     spawn(async move {
       match clipboard::read_text().await {
         Ok(raw) => {
-          let normalized = normalize_terminal_paste(&raw);
-          if !normalized.is_empty() {
-            send_local_bytes(normalized);
+          let bracketed = state.active_local_terminal_bracketed_paste();
+          let payload = format_terminal_paste(&raw, bracketed);
+          if !payload.is_empty() {
+            send_local_bytes(payload);
           }
         }
         Err(err) => {
@@ -2554,7 +2638,12 @@ pub fn LocalTerminalPanel() -> Element {
               onmounted: move |evt: MountedEvent| {
                 term_viewport.set(Some(evt.data()));
                 if active_running {
-                  fit_local_to_viewport();
+                  schedule_local_fit();
+                }
+              },
+              onresize: move |_: ResizeEvent| {
+                if active_running {
+                  schedule_local_fit();
                 }
               },
               onscroll: move |_| {
@@ -3070,6 +3159,19 @@ mod tests {
     assert_eq!(
       normalize_terminal_paste("echo hi\r\necho bye\n\0ok"),
       "echo hi\recho bye\rok"
+    );
+    assert_eq!(
+      format_terminal_paste("line1\nline2", false),
+      "line1\rline2"
+    );
+    assert_eq!(
+      format_terminal_paste("line1\r\nline2", true),
+      "\x1b[200~line1\rline2\x1b[201~"
+    );
+    // Embedded bracketed-paste end markers are stripped to prevent paste-escape injection.
+    assert_eq!(
+      format_terminal_paste("safe\x1b[201~evil\x1b[200~", true),
+      "\x1b[200~safeevil\x1b[201~"
     );
   }
 }

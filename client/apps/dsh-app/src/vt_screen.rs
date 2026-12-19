@@ -232,6 +232,8 @@ pub struct VtScreen {
   scroll_bottom: usize,
   alt_screen: Option<SavedMainScreen>,
   title: Option<String>,
+  cwd: Option<String>,
+  bracketed_paste: bool,
   state: ParseState,
   pending_replies: Vec<String>,
 }
@@ -262,6 +264,8 @@ impl VtScreen {
       scroll_bottom: r.saturating_sub(1),
       alt_screen: None,
       title: None,
+      cwd: None,
+      bracketed_paste: false,
       state: ParseState::Normal,
       pending_replies: Vec::new(),
     }
@@ -287,6 +291,16 @@ impl VtScreen {
     self.title.as_deref()
   }
 
+  /// Latest working directory reported by the shell via `OSC 7;file://...`.
+  pub fn cwd(&self) -> Option<&str> {
+    self.cwd.as_deref()
+  }
+
+  /// Whether DEC private mode `?2004` (Bracketed Paste Mode) is currently active.
+  pub fn bracketed_paste(&self) -> bool {
+    self.bracketed_paste
+  }
+
   pub fn in_alt_screen(&self) -> bool {
     self.alt_screen.is_some()
   }
@@ -295,9 +309,12 @@ impl VtScreen {
     self.scrollback.len()
   }
 
-  /// Reset grid, scrollback, style, and feed an initial snapshot string.
+  /// Reset grid, scrollback, style, and protocol modes, then feed an initial snapshot string.
   pub fn reset_with(&mut self, raw: &str) {
     self.clear();
+    self.title = None;
+    self.cwd = None;
+    self.bracketed_paste = false;
     self.push_chunk(raw);
   }
 
@@ -764,6 +781,11 @@ impl VtScreen {
             self.title = Some(trimmed.to_string());
           }
         }
+        "7" => {
+          if let Some(dir) = parse_osc7_cwd(rest) {
+            self.cwd = Some(dir);
+          }
+        }
         "10" if rest.trim() == "?" => {
           self.queue_reply(format!(
             "\x1b]10;{}\x1b\\",
@@ -795,6 +817,7 @@ impl VtScreen {
             match p {
               25 => self.cursor_visible = true,
               47 | 1047 | 1049 => self.enter_alt_screen(),
+              2004 => self.bracketed_paste = true,
               _ => {}
             }
           }
@@ -804,6 +827,7 @@ impl VtScreen {
             match p {
               25 => self.cursor_visible = false,
               47 | 1047 | 1049 => self.leave_alt_screen(),
+              2004 => self.bracketed_paste = false,
               _ => {}
             }
           }
@@ -1295,6 +1319,63 @@ pub fn encode_terminal_key(key: &Key, mods: Modifiers) -> Option<String> {
   }
 }
 
+/// Parse an `OSC 7` current-working-directory URI (`file://<host>/<percent-encoded-path>`)
+/// into a validated absolute POSIX path.
+pub fn parse_osc7_cwd(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.len() < 8 || trimmed.len() > 2048 {
+    return None;
+  }
+  let (scheme, after_scheme) = trimmed.split_at(7);
+  if !scheme.eq_ignore_ascii_case("file://") {
+    return None;
+  }
+  let slash_idx = after_scheme.find('/')?;
+  let raw_path = &after_scheme[slash_idx..];
+
+  let bytes = raw_path.as_bytes();
+  let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' {
+      if i + 2 >= bytes.len() {
+        return None;
+      }
+      let hi = hex_nibble(bytes[i + 1])?;
+      let lo = hex_nibble(bytes[i + 2])?;
+      decoded.push((hi << 4) | lo);
+      i += 3;
+    } else {
+      decoded.push(bytes[i]);
+      i += 1;
+    }
+  }
+
+  let path = String::from_utf8(decoded).ok()?;
+  if !path.starts_with('/') || path.len() > 2048 || path.chars().any(char::is_control) {
+    return None;
+  }
+  let normalized = if path.len() > 1 {
+    path.trim_end_matches('/').to_string()
+  } else {
+    path
+  };
+  if normalized.is_empty() {
+    Some("/".to_string())
+  } else {
+    Some(normalized)
+  }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    b'A'..=b'F' => Some(b - b'A' + 10),
+    _ => None,
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1465,5 +1546,50 @@ mod tests {
     assert!(green_cmd.contains("color:#3fb950;"));
     assert!(green_cmd.contains("background-color:transparent;"));
     assert!(!green_cmd.contains(&pal.cursor));
+  }
+
+  #[test]
+  fn parses_osc7_cwd_with_percent_encoding_and_rejects_invalid_uris() {
+    assert_eq!(
+      parse_osc7_cwd("file://my-mac.local/Users/dev/My%20Project/%E4%B8%AD%E6%96%87/").as_deref(),
+      Some("/Users/dev/My Project/中文")
+    );
+    assert_eq!(parse_osc7_cwd("file:///tmp/demo").as_deref(), Some("/tmp/demo"));
+    assert_eq!(parse_osc7_cwd("FILE:///").as_deref(), Some("/"));
+    assert_eq!(parse_osc7_cwd("https://example.com/tmp"), None);
+    assert_eq!(parse_osc7_cwd("file://host"), None);
+    assert_eq!(parse_osc7_cwd("file:///bad%ZZpath"), None);
+    assert_eq!(parse_osc7_cwd("file:///bad%00path"), None);
+
+    let mut vt = VtScreen::new(80, 24);
+    assert_eq!(vt.cwd(), None);
+    vt.push_chunk("\x1b]7;file://devbox.local/var/tmp/work%20dir\x07");
+    assert_eq!(vt.cwd(), Some("/var/tmp/work dir"));
+    // ST terminator (`ESC \`) also works
+    vt.push_chunk("\x1b]7;file:///opt/app/\x1b\\");
+    assert_eq!(vt.cwd(), Some("/opt/app"));
+  }
+
+  #[test]
+  fn tracks_dec_2004_bracketed_paste_mode_and_preserves_across_clear() {
+    let mut vt = VtScreen::new(80, 24);
+    assert!(!vt.bracketed_paste());
+    vt.push_chunk("\x1b[?2004h\x1b]7;file:///tmp/proj\x07hello");
+    assert!(vt.bracketed_paste());
+    assert_eq!(vt.cwd(), Some("/tmp/proj"));
+
+    // User-triggered clear preserves cwd & bracketed paste mode.
+    vt.clear();
+    assert!(vt.bracketed_paste());
+    assert_eq!(vt.cwd(), Some("/tmp/proj"));
+
+    vt.push_chunk("\x1b[?2004l");
+    assert!(!vt.bracketed_paste());
+
+    // Full snapshot reset clears both.
+    vt.push_chunk("\x1b[?2004h");
+    vt.reset_with("fresh");
+    assert!(!vt.bracketed_paste());
+    assert_eq!(vt.cwd(), None);
   }
 }

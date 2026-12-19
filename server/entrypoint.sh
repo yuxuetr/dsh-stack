@@ -123,6 +123,14 @@ if [[ -r "${ZDOTDIR:-$HOME}/.zshrc.local" ]]; then
   source "${ZDOTDIR:-$HOME}/.zshrc.local"
 fi
 
+# Emit OSC 7 working-directory updates on each cd so remote terminal UIs track cwd live.
+__dsh_emit_osc7() {
+  printf '\033]7;file://%s%s\033\\' "${HOST:-localhost}" "$PWD"
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook chpwd __dsh_emit_osc7
+__dsh_emit_osc7
+
 if command -v starship >/dev/null 2>&1; then
   eval "$(starship init zsh)"
 fi
