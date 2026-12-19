@@ -7,7 +7,8 @@
 use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
-  Button, ButtonSize, ButtonVariant, Spinner, SpinnerSize, Textarea, TextareaSize,
+  Button, ButtonSize, ButtonVariant, LayoutOrientation, ResizableHandle, ResizablePanel,
+  ResizablePanelGroup, Spinner, SpinnerSize, Textarea, TextareaSize,
 };
 use dsh_client_rs::{
   PromptContentPart, PromptMode, SessionAddress, SessionFollowRequest, SessionPromptRequest,
@@ -108,6 +109,7 @@ pub struct WorkbenchState {
   pub width: WorkbenchWidth,
   pub tabs: Vec<WorkbenchTab>,
   pub active_tab_id: Option<String>,
+  pub secondary_tab_id: Option<String>,
 }
 
 impl Default for WorkbenchState {
@@ -117,6 +119,7 @@ impl Default for WorkbenchState {
       width: WorkbenchWidth::Medium,
       tabs: Vec::new(),
       active_tab_id: None,
+      secondary_tab_id: None,
     }
   }
 }
@@ -201,19 +204,84 @@ impl WorkbenchState {
       .collect()
   }
 
+  /// Reorder one open tab (`from_id`) to the position currently occupied by `to_id`.
+  pub fn reorder_tab(&mut self, from_id: &str, to_id: &str) -> bool {
+    if from_id == to_id {
+      return false;
+    }
+    let Some(from_idx) = self.tabs.iter().position(|t| t.id == from_id) else {
+      return false;
+    };
+    let Some(to_idx) = self.tabs.iter().position(|t| t.id == to_id) else {
+      return false;
+    };
+    let moved = self.tabs.remove(from_idx);
+    self.tabs.insert(to_idx, moved);
+    true
+  }
+
+  /// Select `id` into the primary pane; if it is currently displayed in the secondary pane, swap panes.
+  pub fn select_primary_tab(&mut self, id: &str) {
+    if !self.tabs.iter().any(|t| t.id == id) {
+      return;
+    }
+    if self.secondary_tab_id.as_deref() == Some(id) {
+      self.secondary_tab_id = self.active_tab_id.clone();
+    }
+    self.active_tab_id = Some(id.to_string());
+  }
+
+  /// Toggle 2-pane horizontal side-by-side split inside the right workbench.
+  pub fn toggle_split(&mut self) {
+    if self.secondary_tab_id.is_some() {
+      self.secondary_tab_id = None;
+      return;
+    }
+    let active = self.active_tab_id.as_deref();
+    if let Some(other) = self.tabs.iter().find(|t| Some(t.id.as_str()) != active) {
+      self.secondary_tab_id = Some(other.id.clone());
+    }
+  }
+
+  /// Pin a specific tab into the secondary split pane (or unsplit if it is already pinned there).
+  pub fn pin_secondary_tab(&mut self, id: &str) {
+    if !self.tabs.iter().any(|t| t.id == id) {
+      return;
+    }
+    if self.secondary_tab_id.as_deref() == Some(id) {
+      self.secondary_tab_id = None;
+      return;
+    }
+    if self.active_tab_id.as_deref() == Some(id) {
+      if let Some(other) = self.tabs.iter().find(|t| t.id != id) {
+        self.secondary_tab_id = Some(other.id.clone());
+      }
+      return;
+    }
+    self.secondary_tab_id = Some(id.to_string());
+  }
+
   /// Close one tab by id, returning the closed tab and falling back to an adjacent tab.
   pub fn close_tab(&mut self, id: &str) -> Option<WorkbenchTab> {
     let pos = self.tabs.iter().position(|t| t.id == id)?;
     let removed = self.tabs.remove(pos);
+    if self.secondary_tab_id.as_deref() == Some(id) {
+      self.secondary_tab_id = None;
+    }
     if self.active_tab_id.as_deref() == Some(id) {
-      self.active_tab_id = self
+      let next = self
         .tabs
         .get(pos)
         .or_else(|| pos.checked_sub(1).and_then(|p| self.tabs.get(p)))
         .map(|t| t.id.clone());
+      self.active_tab_id = next;
+    }
+    if self.active_tab_id.is_some() && self.active_tab_id == self.secondary_tab_id {
+      self.secondary_tab_id = None;
     }
     if self.tabs.is_empty() {
       self.open = false;
+      self.secondary_tab_id = None;
     }
     Some(removed)
   }
@@ -222,6 +290,7 @@ impl WorkbenchState {
   pub fn reset_for_session(&mut self) {
     self.tabs.clear();
     self.active_tab_id = None;
+    self.secondary_tab_id = None;
     if self.open {
       self.open_browser();
     }
@@ -231,6 +300,34 @@ impl WorkbenchState {
     let active_id = self.active_tab_id.as_deref()?;
     self.tabs.iter().find(|t| t.id == active_id)
   }
+
+  pub fn secondary_tab(&self) -> Option<&WorkbenchTab> {
+    let sec_id = self.secondary_tab_id.as_deref()?;
+    if self.active_tab_id.as_deref() == Some(sec_id) {
+      return None;
+    }
+    self.tabs.iter().find(|t| t.id == sec_id)
+  }
+}
+
+fn format_tab_display_title(tab: &WorkbenchTab, locale: Locale) -> String {
+  match &tab.kind {
+    WorkbenchTabKind::FilesBrowser => locale.t(CopyKey::WbFilesTree).to_string(),
+    WorkbenchTabKind::Sidechat { side_session_id } => {
+      if let Some(rest) = tab.title.strip_prefix("支线 · ") {
+        format!("{} · {rest}", locale.t(CopyKey::ChatSidechat))
+      } else if tab.title.trim().is_empty() {
+        let short: String = side_session_id.chars().take(8).collect();
+        format!("{} · {short}", locale.t(CopyKey::ChatSidechat))
+      } else {
+        tab.title.clone()
+      }
+    }
+    WorkbenchTabKind::File { path } if path.trim_matches('/').is_empty() => {
+      locale.pick("文件", "File").to_string()
+    }
+    _ => tab.title.clone(),
+  }
 }
 
 /// Multi-tab right workbench body reusable inside both the docked desktop pane and mobile Sheet.
@@ -239,6 +336,7 @@ pub fn RightWorkbenchPanel(
   session_id: String,
   mut workbench: Signal<WorkbenchState>,
   #[props(default)] show_width_toggle: bool,
+  #[props(default = true)] allow_split: bool,
 ) -> Element {
   let state = try_use_context::<AppState>();
   let locale = state
@@ -246,51 +344,104 @@ pub fn RightWorkbenchPanel(
     .map(|s| (s.locale)())
     .unwrap_or(Locale::ZhCn);
   let mut forking_side = use_signal(|| false);
+  let mut dragging_tab_id = use_signal(|| None::<String>);
+  let mut drag_over_tab_id = use_signal(|| None::<String>);
+  let initial_inner_split = state
+    .map(|s| s.hosts.peek().workbench_inner_split_pct_f64())
+    .unwrap_or(50.0);
+  let mut inner_split_pct = use_signal(|| initial_inner_split);
+
   let wb = workbench.read().clone();
   let active_tab = wb.active_tab().cloned();
+  let secondary_tab = if allow_split {
+    wb.secondary_tab().cloned()
+  } else {
+    None
+  };
+  let is_split = secondary_tab.is_some();
+  let can_split = allow_split && wb.tabs.len() >= 2;
   let sid_for_fork = session_id.clone();
 
   rsx! {
     div { class: "flex h-full min-h-0 flex-col bg-card/60 overflow-hidden",
-      // Top tab bar + actions
+      // Top tab bar + actions (draggable tab reordering + side-by-side split controls)
       div { class: "flex items-center justify-between gap-1.5 border-b border-border bg-card px-2 py-1.5 shrink-0",
         div { class: "flex min-w-0 flex-1 items-center gap-1 overflow-x-auto",
           for tab in wb.tabs.iter() {
             {
               let tid = tab.id.clone();
+              let tid_drag = tab.id.clone();
+              let tid_over = tab.id.clone();
+              let tid_drop = tab.id.clone();
+              let tid_split = tab.id.clone();
               let tid_close = tab.id.clone();
               let is_active = wb.active_tab_id.as_deref() == Some(tab.id.as_str());
-              let tab_display_title = match &tab.kind {
-                WorkbenchTabKind::FilesBrowser => locale.t(CopyKey::WbFilesTree).to_string(),
-                WorkbenchTabKind::Sidechat { side_session_id } => {
-                  if let Some(rest) = tab.title.strip_prefix("支线 · ") {
-                    format!("{} · {rest}", locale.t(CopyKey::ChatSidechat))
-                  } else if tab.title.trim().is_empty() {
-                    let short: String = side_session_id.chars().take(8).collect();
-                    format!("{} · {short}", locale.t(CopyKey::ChatSidechat))
-                  } else {
-                    tab.title.clone()
-                  }
-                }
-                WorkbenchTabKind::File { path } if path.trim_matches('/').is_empty() => {
-                  locale.pick("文件", "File").to_string()
-                }
-                _ => tab.title.clone(),
-              };
-              let tab_cls = if is_active {
-                "group inline-flex shrink-0 items-center gap-1 rounded border border-primary/40 bg-accent px-2 py-1 text-[11px] font-medium text-accent-foreground"
+              let is_secondary = allow_split && wb.secondary_tab_id.as_deref() == Some(tab.id.as_str());
+              let is_drag_over = drag_over_tab_id.read().as_deref() == Some(tab.id.as_str())
+                && dragging_tab_id.read().as_deref() != Some(tab.id.as_str());
+              let tab_display_title = format_tab_display_title(tab, locale);
+              let base_cls = if is_active {
+                "group inline-flex shrink-0 cursor-grab active:cursor-grabbing items-center gap-1 rounded border border-primary/40 bg-accent px-2 py-1 text-[11px] font-medium text-accent-foreground"
+              } else if is_secondary {
+                "group inline-flex shrink-0 cursor-grab active:cursor-grabbing items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-foreground"
               } else {
-                "group inline-flex shrink-0 items-center gap-1 rounded border border-transparent px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                "group inline-flex shrink-0 cursor-grab active:cursor-grabbing items-center gap-1 rounded border border-transparent px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/50 hover:text-foreground"
               };
+              let drop_ring = if is_drag_over {
+                " ring-2 ring-primary/60"
+              } else {
+                ""
+              };
+              let tab_cls = format!("{base_cls}{drop_ring}");
               rsx! {
-                div { key: "{tab.id}", class: "{tab_cls}",
+                div {
+                  key: "{tab.id}",
+                  class: "{tab_cls}",
+                  draggable: "true",
+                  title: locale.pick("拖拽可调整标签顺序", "Drag to reorder tab"),
+                  ondragstart: move |_| {
+                    dragging_tab_id.set(Some(tid_drag.clone()));
+                  },
+                  ondragover: move |evt: DragEvent| {
+                    evt.prevent_default();
+                    if drag_over_tab_id.peek().as_deref() != Some(tid_over.as_str()) {
+                      drag_over_tab_id.set(Some(tid_over.clone()));
+                    }
+                  },
+                  ondrop: move |evt: DragEvent| {
+                    evt.prevent_default();
+                    let from = dragging_tab_id.write().take();
+                    drag_over_tab_id.set(None);
+                    if let Some(from_id) = from {
+                      workbench.write().reorder_tab(&from_id, &tid_drop);
+                    }
+                  },
+                  ondragend: move |_| {
+                    dragging_tab_id.set(None);
+                    drag_over_tab_id.set(None);
+                  },
                   button {
                     r#type: "button",
                     class: "max-w-32 truncate dsh-mono",
                     onclick: move |_| {
-                      workbench.write().active_tab_id = Some(tid.clone());
+                      workbench.write().select_primary_tab(&tid);
                     },
                     "{tab_display_title}"
+                  }
+                  if can_split && !is_active {
+                    button {
+                      r#type: "button",
+                      title: if is_secondary {
+                        locale.pick("移出右侧分栏", "Remove from right split pane")
+                      } else {
+                        locale.pick("在右侧分栏对照打开", "Compare side-by-side in right pane")
+                      },
+                      class: "rounded px-0.5 text-[10px] opacity-60 hover:bg-background hover:opacity-100",
+                      onclick: move |_| {
+                        workbench.write().pin_secondary_tab(&tid_split);
+                      },
+                      "◫"
+                    }
                   }
                   button {
                     r#type: "button",
@@ -363,6 +514,20 @@ pub fn RightWorkbenchPanel(
         }
 
         div { class: "flex shrink-0 items-center gap-1",
+          if can_split {
+            Button {
+              variant: if is_split { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              title: locale.pick("左右双分栏并排对照两个标签", "Compare two tabs side-by-side"),
+              onclick: move |_| workbench.write().toggle_split(),
+              if is_split {
+                {locale.pick("取消分栏", "Unsplit")}
+              } else {
+                {locale.pick("双分栏", "Split")}
+              }
+            }
+          }
           if show_width_toggle {
             Button {
               variant: ButtonVariant::Ghost,
@@ -392,82 +557,178 @@ pub fn RightWorkbenchPanel(
         }
       }
 
-      // Active tab body
+      // Active tab body (single pane or 2-pane horizontal side-by-side comparison)
       div { class: "min-h-0 flex-1 overflow-hidden",
-        match active_tab {
-          Some(WorkbenchTab {
-            kind: WorkbenchTabKind::FilesBrowser,
-            ..
-          }) => rsx! {
-            div { class: "h-full p-2.5 overflow-hidden",
-              WorkspaceFilesPanel {
-                session_id: session_id.clone(),
-                compact: true,
-                on_select_file: move |path: String| {
-                  workbench.write().open_file(path);
-                },
+        if let (Some(primary), Some(secondary)) = (active_tab.clone(), secondary_tab) {
+          {
+            let left_size = inner_split_pct().clamp(25.0, 75.0);
+            let right_size = (100.0 - left_size).clamp(25.0, 75.0);
+            let pri_label = format_tab_display_title(&primary, locale);
+            let sec_label = format_tab_display_title(&secondary, locale);
+            rsx! {
+              ResizablePanelGroup {
+                orientation: LayoutOrientation::Horizontal,
+                class: "h-full min-h-0 flex-1 overflow-hidden",
+                ResizablePanel {
+                  size: left_size,
+                  min_size: 25.0,
+                  max_size: 75.0,
+                  class: "flex min-w-0 flex-col overflow-hidden",
+                  div { class: "flex items-center justify-between gap-2 border-b border-border/70 bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground shrink-0",
+                    span { class: "truncate dsh-mono font-medium text-foreground", "{pri_label}" }
+                    Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                      {locale.pick("主栏", "Primary")}
+                    }
+                  }
+                  div { class: "min-h-0 flex-1 overflow-hidden",
+                    WorkbenchTabBody {
+                      session_id: session_id.clone(),
+                      tab: primary,
+                      workbench,
+                    }
+                  }
+                }
+                ResizableHandle {
+                  orientation: LayoutOrientation::Horizontal,
+                  value: left_size,
+                  min: 25.0,
+                  max: 75.0,
+                  step: 2.0,
+                  class: "shrink-0",
+                  title: locale.pick("拖拽调整双分栏比例", "Drag to resize split panes"),
+                  on_resize: move |delta: f64| {
+                    let next = (inner_split_pct() + delta).clamp(25.0, 75.0);
+                    inner_split_pct.set(next);
+                  },
+                  on_resize_commit: move |committed: f64| {
+                    let clean = committed.round().clamp(25.0, 75.0);
+                    inner_split_pct.set(clean);
+                    if let Some(st) = state {
+                      st.save_workbench_inner_split(clean as u8);
+                    }
+                  },
+                }
+                ResizablePanel {
+                  size: right_size,
+                  min_size: 25.0,
+                  max_size: 75.0,
+                  class: "flex min-w-0 flex-col border-l border-border/60 overflow-hidden",
+                  div { class: "flex items-center justify-between gap-2 border-b border-border/70 bg-sky-500/10 px-2.5 py-1 text-[11px] text-muted-foreground shrink-0",
+                    span { class: "truncate dsh-mono font-medium text-foreground", "{sec_label}" }
+                    div { class: "flex items-center gap-1 shrink-0",
+                      Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+                        {locale.pick("对照栏", "Compare")}
+                      }
+                      button {
+                        r#type: "button",
+                        title: locale.pick("关闭对照分栏", "Close comparison pane"),
+                        class: "rounded px-1 text-[10px] hover:bg-background",
+                        onclick: move |_| {
+                          workbench.write().secondary_tab_id = None;
+                        },
+                        "✕"
+                      }
+                    }
+                  }
+                  div { class: "min-h-0 flex-1 overflow-hidden",
+                    WorkbenchTabBody {
+                      session_id: session_id.clone(),
+                      tab: secondary,
+                      workbench,
+                    }
+                  }
+                }
               }
             }
-          },
-          Some(WorkbenchTab {
-            id,
-            kind: WorkbenchTabKind::File { path },
-            ..
-          }) => rsx! {
-            FilePreviewPane {
-              key: "{id}",
-              session_id: session_id.clone(),
-              path,
-              show_mention_and_download: false,
-              on_navigate_file: move |next_path: String| {
-                workbench.write().open_file(next_path);
-              },
+          }
+        } else if let Some(tab) = active_tab {
+          WorkbenchTabBody {
+            session_id: session_id.clone(),
+            tab,
+            workbench,
+          }
+        } else {
+          div { class: "flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground",
+            span { "{locale.t(CopyKey::WbEmpty)}" }
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Xs,
+              onclick: move |_| workbench.write().open_browser(),
+              "{locale.t(CopyKey::WbFilesTree)}"
             }
-          },
-          Some(WorkbenchTab {
-            id,
-            kind: WorkbenchTabKind::Diff {
-              seq,
-              index,
-              display,
-            },
-            ..
-          }) => rsx! {
-            WorkbenchDiffTab {
-              key: "{id}",
-              session_id: session_id.clone(),
-              seq,
-              index,
-              display,
-              on_open_file: move |path: String| {
-                workbench.write().open_file(path);
-              },
-            }
-          },
-          Some(WorkbenchTab {
-            id,
-            kind: WorkbenchTabKind::Sidechat { side_session_id },
-            ..
-          }) => rsx! {
-            WorkbenchSidechatTab {
-              key: "{id}",
-              side_session_id,
-            }
-          },
-          None => rsx! {
-            div { class: "flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground",
-              span { "{locale.t(CopyKey::WbEmpty)}" }
-              Button {
-                variant: ButtonVariant::Outline,
-                size: ButtonSize::Xs,
-                onclick: move |_| workbench.write().open_browser(),
-                "{locale.t(CopyKey::WbFilesTree)}"
-              }
-            }
-          },
+          }
         }
       }
     }
+  }
+}
+
+#[component]
+fn WorkbenchTabBody(
+  session_id: String,
+  tab: WorkbenchTab,
+  mut workbench: Signal<WorkbenchState>,
+) -> Element {
+  match tab {
+    WorkbenchTab {
+      kind: WorkbenchTabKind::FilesBrowser,
+      ..
+    } => rsx! {
+      div { class: "h-full p-2.5 overflow-hidden",
+        WorkspaceFilesPanel {
+          session_id,
+          compact: true,
+          on_select_file: move |path: String| {
+            workbench.write().open_file(path);
+          },
+        }
+      }
+    },
+    WorkbenchTab {
+      id,
+      kind: WorkbenchTabKind::File { path },
+      ..
+    } => rsx! {
+      FilePreviewPane {
+        key: "{id}",
+        session_id,
+        path,
+        show_mention_and_download: false,
+        on_navigate_file: move |next_path: String| {
+          workbench.write().open_file(next_path);
+        },
+      }
+    },
+    WorkbenchTab {
+      id,
+      kind: WorkbenchTabKind::Diff {
+        seq,
+        index,
+        display,
+      },
+      ..
+    } => rsx! {
+      WorkbenchDiffTab {
+        key: "{id}",
+        session_id,
+        seq,
+        index,
+        display,
+        on_open_file: move |path: String| {
+          workbench.write().open_file(path);
+        },
+      }
+    },
+    WorkbenchTab {
+      id,
+      kind: WorkbenchTabKind::Sidechat { side_session_id },
+      ..
+    } => rsx! {
+      WorkbenchSidechatTab {
+        key: "{id}",
+        side_session_id,
+      }
+    },
   }
 }
 
@@ -839,5 +1100,35 @@ mod tests {
     assert!(encode_image_data_uri("image/png", &[]).is_err());
     let oversized = vec![0u8; MAX_IMAGE_PREVIEW_BYTES + 1];
     assert!(encode_image_data_uri("image/png", &oversized).is_err());
+  }
+
+  #[test]
+  fn reorders_tabs_and_manages_two_pane_split_comparison() {
+    let mut wb = WorkbenchState::default();
+    wb.open_file("src/a.rs".to_string());
+    wb.open_file("src/b.rs".to_string());
+    wb.open_diff(1, 0, "src/a.rs".to_string());
+
+    assert!(wb.reorder_tab("diff:1:0", "file:src/a.rs"));
+    let ids: Vec<&str> = wb.tabs.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["diff:1:0", "file:src/a.rs", "file:src/b.rs"]);
+
+    // Toggle split opens another tab alongside active (`diff:1:0`)
+    wb.toggle_split();
+    assert_eq!(wb.active_tab_id.as_deref(), Some("diff:1:0"));
+    assert_eq!(wb.secondary_tab_id.as_deref(), Some("file:src/a.rs"));
+
+    // Selecting the secondary tab as primary swaps the two panes cleanly
+    wb.select_primary_tab("file:src/a.rs");
+    assert_eq!(wb.active_tab_id.as_deref(), Some("file:src/a.rs"));
+    assert_eq!(wb.secondary_tab_id.as_deref(), Some("diff:1:0"));
+
+    // Pinning another tab updates the comparison pane
+    wb.pin_secondary_tab("file:src/b.rs");
+    assert_eq!(wb.secondary_tab_id.as_deref(), Some("file:src/b.rs"));
+
+    // Closing the secondary tab exits split mode cleanly
+    wb.close_tab("file:src/b.rs");
+    assert!(wb.secondary_tab_id.is_none());
   }
 }

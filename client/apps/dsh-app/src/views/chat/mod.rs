@@ -893,9 +893,11 @@ pub fn ChatView() -> Element {
 
   let send_mode = (state.composer_send_mode)();
   let workbench_docked_open = workbench.read().open && active_session_id.is_some();
+  let workbench_is_split = workbench.read().secondary_tab_id.is_some();
+  let wb_ceiling = if workbench_is_split { 64.0 } else { 50.0 };
   let (rail_size, main_size, wb_size) =
     clamp_pane_layout(session_rail_pct(), workbench_pct(), workbench_docked_open);
-  let wb_max_pct = (100.0 - rail_size - 30.0).clamp(22.0, 50.0);
+  let wb_max_pct = (100.0 - rail_size - 26.0).clamp(22.0, wb_ceiling);
   let more_trigger_cls = button_class(ButtonVariant::Outline, ButtonSize::Xs, use_density(), "");
 
   rsx! {
@@ -2742,7 +2744,7 @@ pub fn ChatView() -> Element {
             workbench_pct.set(next);
           },
           on_resize_commit: move |committed_left: f64| {
-            let next = (100.0 - committed_left).round().clamp(22.0, 50.0);
+            let next = (100.0 - committed_left).round().clamp(22.0, 64.0);
             workbench_pct.set(next);
             state.save_pane_splits(None, Some(next as u8));
           },
@@ -2756,6 +2758,7 @@ pub fn ChatView() -> Element {
             session_id: sid_wb,
             workbench,
             show_width_toggle: false,
+            allow_split: true,
           }
         }
       }
@@ -2811,6 +2814,7 @@ pub fn ChatView() -> Element {
               session_id: sid_wb_sheet,
               workbench,
               show_width_toggle: false,
+              allow_split: false,
             }
           }
         }

@@ -999,9 +999,15 @@ impl AppState {
         h.session_rail_pct = Some(r.clamp(14, 36));
       }
       if let Some(w) = workbench_pct {
-        h.workbench_pct = Some(w.clamp(22, 50));
+        h.workbench_pct = Some(w.clamp(22, 64));
       }
     }
+    let _ = self.persist_hosts();
+  }
+
+  /// Persist right workbench inner side-by-side split percentage (`25..=75`).
+  pub fn save_workbench_inner_split(mut self, left_pct: u8) {
+    self.hosts.write().workbench_inner_split_pct = Some(left_pct.clamp(25, 75));
     let _ = self.persist_hosts();
   }
 

@@ -198,6 +198,8 @@ pub struct HostsStore {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub workbench_pct: Option<u8>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub workbench_inner_split_pct: Option<u8>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub window_geometry: Option<WindowGeometry>,
   #[serde(default)]
   pub terminal_appearance: TerminalAppearance,
@@ -260,6 +262,7 @@ impl Default for HostsStore {
       composer_send_mode: String::new(),
       session_rail_pct: None,
       workbench_pct: None,
+      workbench_inner_split_pct: None,
       window_geometry: None,
       terminal_appearance: TerminalAppearance::default(),
       local_projects: Vec::new(),
@@ -305,9 +308,14 @@ impl HostsStore {
     f64::from(self.session_rail_pct.unwrap_or(22).clamp(14, 36))
   }
 
-  /// Sanitized right workbench split width percentage (`22..=50`, default `32`).
+  /// Sanitized right workbench split width percentage (`22..=64`, default `32`).
   pub fn workbench_pct_f64(&self) -> f64 {
-    f64::from(self.workbench_pct.unwrap_or(32).clamp(22, 50))
+    f64::from(self.workbench_pct.unwrap_or(32).clamp(22, 64))
+  }
+
+  /// Sanitized inner 2-pane horizontal split percentage inside the right workbench (`25..=75`, default `50`).
+  pub fn workbench_inner_split_pct_f64(&self) -> f64 {
+    f64::from(self.workbench_inner_split_pct.unwrap_or(50).clamp(25, 75))
   }
 
   /// Persisted composer submit shortcut mode (`CmdEnter` default / `Enter`).
@@ -878,6 +886,7 @@ mod storage {
       composer_send_mode: String::new(),
       session_rail_pct: None,
       workbench_pct: None,
+      workbench_inner_split_pct: None,
       window_geometry: None,
       terminal_appearance: crate::terminal_theme::TerminalAppearance::default(),
       local_projects: Vec::new(),

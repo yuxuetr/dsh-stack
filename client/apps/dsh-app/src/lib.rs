@@ -985,6 +985,7 @@ flowchart LR
         sidebar_collapsed: false,
         session_rail_pct: Some(22),
         workbench_pct: Some(32),
+        workbench_inner_split_pct: Some(50),
         composer_send_mode: "cmd-enter".into(),
         window_geometry: None,
         terminal_appearance: crate::terminal_theme::TerminalAppearance::default(),
@@ -2521,5 +2522,52 @@ flowchart LR
     let html = dioxus_ssr::render(&dom);
     assert!(html.contains("draggable=\"true\""));
     assert!(!html.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+  }
+
+  #[test]
+  fn ssr_renders_split_right_workbench_with_draggable_tabs_in_both_locales() {
+    use crate::i18n::Locale;
+    use crate::views::workbench::{RightWorkbenchPanel, WorkbenchState};
+
+    fn render_wb(loc: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |target: Locale| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          let mut wb = WorkbenchState::default();
+          wb.open_file("src/a.rs".to_string());
+          wb.open_file("docs/README.md".to_string());
+          wb.toggle_split();
+          let wb_sig = use_signal(move || wb);
+          rsx! {
+            RightWorkbenchPanel {
+              session_id: "sess-1".to_string(),
+              workbench: wb_sig,
+              allow_split: true,
+            }
+          }
+        },
+        loc,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_wb(Locale::ZhCn);
+    assert!(zh.contains("取消分栏"));
+    assert!(zh.contains("主栏"));
+    assert!(zh.contains("对照栏"));
+    assert!(zh.contains("draggable=\"true\""));
+
+    let en = render_wb(Locale::EnUs);
+    assert!(en.contains("Unsplit"));
+    assert!(en.contains("Primary"));
+    assert!(en.contains("Compare"));
+    assert!(en.contains("draggable=\"true\""));
+    assert!(
+      !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US split workbench"
+    );
   }
 }
