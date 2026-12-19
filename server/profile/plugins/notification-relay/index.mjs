@@ -645,6 +645,25 @@ export function createNotificationRelay({
       const title = typeof first?.title === 'string' && first.title.trim() ? first.title.trim() : 'Scheduled task updated'
       return handleEvent('schedule', 'DSH · Schedule Update', `${title}${status ? ` (${status})` : ''}`)
     },
+    onHandoffPublished(record) {
+      if (!record || typeof record !== 'object') return Promise.resolve()
+      const title = typeof record.title === 'string' && record.title.trim()
+        ? record.title.trim()
+        : (typeof record.sessionId === 'string' ? record.sessionId : 'Session')
+      const source = typeof record.sourceDevice === 'string' && record.sourceDevice.trim()
+        ? record.sourceDevice.trim()
+        : 'DSH Desktop'
+      const nodeSuffix = typeof record.nodeName === 'string' && record.nodeName.trim()
+        ? ` [${record.nodeName.trim()}]`
+        : ''
+      const sid = typeof record.sessionId === 'string' ? record.sessionId : undefined
+      return handleEvent(
+        'handoff',
+        'DSH · Continue on Mobile',
+        `${source} sent session "${title}"${nodeSuffix} to your mobile client.`,
+        sid,
+      )
+    },
   }
 }
 
@@ -792,5 +811,9 @@ export function apply(ctx) {
 
   ctx.on('schedule/changed', (...args) => {
     void relay.onScheduleChanged(args).catch(() => {})
+  })
+
+  ctx.on('dsh-handoff/published', (record) => {
+    void relay.onHandoffPublished(record).catch(() => {})
   })
 }
