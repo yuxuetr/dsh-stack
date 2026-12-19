@@ -567,3 +567,17 @@ Typert 网关对 `payload.args` 做**严格键集合校验**（多键或缺失�
 | `forgePanel/reviewComment` | unary | `{ "url": string, "body": string }` | `void` |
 | `forgePanel/reviewThreadWrite` / `reviewSubmit` | unary | `{ "url", "write": ForgeReviewWrite }` / `{ "url", "request": ForgeReviewRequest }` | `ForgeReviewWriteResult` / `ForgeReviewResult` |
 | `forgePanel/reviewChangeState` / `reviewMerge` / `reviewSetAutoMerge` / `reviewRerunChecks` / `reviewUpdateBranch` | unary | 参见 `dsh-client-rs` `forge_review_*` 方法精确签名 | `void` |
+
+### 7.12 `imConnector` 命名空间（`DSH_ENABLE_IM=1` 可选挂载，纯 Host `client-ui-im-connector`）
+
+> 密钥（`secret`）仅写入 Host 凭据库，所有查询与流帧永不返回明文密钥；错误码归类为 `imConnector/{configuration,conflict,not-found,unavailable,provision-failed}`。
+
+| Endpoint | 模式 | `payload.args` | 返回值 / 流帧 |
+| :--- | :--- | :--- | :--- |
+| `imConnector/watch` | stream | `{}` | `{ platforms: string[], bots: ImBotView[] }`（全量快照推送，零轮询） |
+| `imConnector/provision` | stream | `{ "request": { "platform", "label", "options"?, "enabled"?, "access", "admitOwner" } }` | `{ kind: "notice", message, url?, code? }` → `{ kind: "created", bot: ImBotView }` |
+| `imConnector/create` | unary | `{ "request": { "platform", "label", "appId", "secret", "options"?, "enabled"?, "access" } }` | `ImBotView` |
+| `imConnector/update` | unary | `{ "id": ImBotId, "patch": { "label"?, "options"?, "enabled"?, "access"? } }` | `ImBotView` |
+| `imConnector/setSecret` | unary | `{ "id": ImBotId, "secret": string }` | `void` |
+| `imConnector/removeBot` | unary | `{ "id": ImBotId }` | `void` |
+| `imConnector/check` | unary | `{ "id": ImBotId }` | `{ kind: "ready" } \| { kind: "incomplete", issues: ImBotIssueView[] } \| { kind: "unknown", error }` |

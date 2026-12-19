@@ -3987,3 +3987,307 @@ mod forge_types_tests {
     assert_eq!(items[0].cr_ref.number, 42);
   }
 }
+
+// ---------------------------------------------------------------------------
+// IM Connector (`imConnector/*`: Feishu/Lark & QQ two-way bot provisioning/CRUD)
+// ---------------------------------------------------------------------------
+
+/// Scalar platform option value accepted by `imConnector/*`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ImBotOptionValue {
+  Bool(bool),
+  Number(f64),
+  String(String),
+}
+
+pub type ImBotOptions = std::collections::BTreeMap<String, ImBotOptionValue>;
+
+/// Dispatcher target binding a bot's admitted chats/users to an Agent preset, model, and workspace cwd.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImBotDispatchView {
+  pub agent_preset: String,
+  pub provider: String,
+  pub model: String,
+  pub cwd: String,
+}
+
+/// Admission allowlists and optional dispatcher binding of one IM bot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImBotAccessView {
+  #[serde(default)]
+  pub chats: Vec<String>,
+  #[serde(default)]
+  pub users: Vec<String>,
+  #[serde(default)]
+  pub writable: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dispatch: Option<ImBotDispatchView>,
+}
+
+/// Runtime adapter state of one stored IM bot (`ImBotStateView`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ImBotStateView {
+  #[default]
+  Stopped,
+  Unavailable,
+  Conflict,
+  Starting,
+  Running {
+    #[serde(default)]
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avatar: Option<String>,
+  },
+  Failed {
+    #[serde(default)]
+    error: String,
+  },
+}
+
+/// One stored IM bot returned by `imConnector/*` (secrets never leave the Host).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImBotView {
+  pub id: String,
+  pub platform: String,
+  pub label: String,
+  pub app_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub owner: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub owner_avatar: Option<String>,
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub options: ImBotOptions,
+  #[serde(default)]
+  pub access: ImBotAccessView,
+  #[serde(default)]
+  pub state: ImBotStateView,
+  #[serde(default)]
+  pub created_at: u64,
+  #[serde(default)]
+  pub updated_at: u64,
+}
+
+/// Complete snapshot streamed by `imConnector/watch`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImConnectorSnapshot {
+  #[serde(default)]
+  pub platforms: Vec<String>,
+  #[serde(default)]
+  pub bots: Vec<ImBotView>,
+}
+
+/// Request payload for `imConnector/create` (credentials mode).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImBotCreateRequest {
+  pub platform: String,
+  pub label: String,
+  pub app_id: String,
+  pub secret: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub options: Option<ImBotOptions>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub enabled: Option<bool>,
+  pub access: ImBotAccessView,
+}
+
+/// Patch payload for `imConnector/update`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImBotUpdateRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub label: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub options: Option<ImBotOptions>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub enabled: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub access: Option<ImBotAccessView>,
+}
+
+/// Request payload for `imConnector/provision` (streaming QR-code / link provisioning).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImProvisionStart {
+  pub platform: String,
+  pub label: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub options: Option<ImBotOptions>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub enabled: Option<bool>,
+  pub access: ImBotAccessView,
+  pub admit_owner: bool,
+}
+
+/// One streamed frame yielded by `imConnector/provision`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ImProvisionFrame {
+  Notice {
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+  },
+  Created {
+    bot: Box<ImBotView>,
+  },
+}
+
+/// One missing setup/permission issue reported by `imConnector/check`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImBotIssueView {
+  pub code: String,
+  pub message: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub items: Option<Vec<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
+}
+
+/// Readiness inspection outcome returned by `imConnector/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ImBotReadinessView {
+  Ready,
+  Incomplete {
+    #[serde(default)]
+    issues: Vec<ImBotIssueView>,
+  },
+  Unknown {
+    #[serde(default)]
+    error: String,
+  },
+}
+
+/// Typed `imConnector/*` remote failure codes emitted by `ImConnectorController`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImConnectorErrorCode {
+  Configuration,
+  Conflict,
+  NotFound,
+  Unavailable,
+  ProvisionFailed { reason: Option<String> },
+}
+
+impl ImConnectorErrorCode {
+  /// Classify a [`crate::DshError`] returned by any `imConnector/*` call.
+  pub fn from_dsh_error(err: &crate::DshError) -> Option<Self> {
+    let crate::DshError::Rpc { code, details, .. } = err else {
+      return None;
+    };
+    match code.as_str() {
+      "imConnector/configuration" => Some(Self::Configuration),
+      "imConnector/conflict" => Some(Self::Conflict),
+      "imConnector/not-found" => Some(Self::NotFound),
+      "imConnector/unavailable" => Some(Self::Unavailable),
+      "imConnector/provision-failed" => Some(Self::ProvisionFailed {
+        reason: details
+          .get("reason")
+          .and_then(Value::as_str)
+          .map(ToOwned::to_owned),
+      }),
+      _ => None,
+    }
+  }
+}
+
+#[cfg(test)]
+mod im_connector_types_tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn deserializes_im_connector_snapshot_provision_frames_and_readiness() {
+    let snap_raw = json!({
+      "platforms": ["lark", "qq"],
+      "bots": [{
+        "id": "bot-01ab",
+        "platform": "lark",
+        "label": "Ops Feishu Bot",
+        "appId": "cli_a1b2c3",
+        "owner": "ou_123",
+        "enabled": true,
+        "options": { "domain": "feishu" },
+        "access": {
+          "chats": ["oc_abc"],
+          "users": ["ou_123"],
+          "writable": true,
+          "dispatch": {
+            "agentPreset": "standard",
+            "provider": "deepseek",
+            "model": "deepseek-chat",
+            "cwd": "/workspaces"
+          }
+        },
+        "state": { "kind": "running", "status": "online" },
+        "createdAt": 1734500000000u64,
+        "updatedAt": 1734500001000u64
+      }]
+    });
+    let snap: ImConnectorSnapshot = serde_json::from_value(snap_raw).expect("parse snapshot");
+    assert_eq!(snap.platforms, vec!["lark", "qq"]);
+    assert_eq!(snap.bots.len(), 1);
+    assert_eq!(snap.bots[0].app_id, "cli_a1b2c3");
+    assert_eq!(
+      snap.bots[0].state,
+      ImBotStateView::Running {
+        status: "online".to_string(),
+        avatar: None,
+      }
+    );
+
+    let notice: ImProvisionFrame = serde_json::from_value(json!({
+      "kind": "notice",
+      "message": "Scan the QR code in Feishu",
+      "url": "https://open.feishu.cn/qr/123",
+      "code": "ABCD-1234"
+    }))
+    .expect("parse notice frame");
+    assert!(matches!(
+      notice,
+      ImProvisionFrame::Notice {
+        url: Some(ref u),
+        code: Some(ref c),
+        ..
+      } if u == "https://open.feishu.cn/qr/123" && c == "ABCD-1234"
+    ));
+
+    let readiness: ImBotReadinessView = serde_json::from_value(json!({
+      "kind": "incomplete",
+      "issues": [{
+        "code": "missing-scopes",
+        "message": "Missing message permission",
+        "items": ["im:message"],
+        "url": "https://open.feishu.cn/app/cli_a1b2c3/auth"
+      }]
+    }))
+    .expect("parse readiness");
+    assert!(matches!(
+      readiness,
+      ImBotReadinessView::Incomplete { ref issues } if issues.len() == 1 && issues[0].code == "missing-scopes"
+    ));
+
+    let err = crate::DshError::Rpc {
+      code: "imConnector/provision-failed".to_string(),
+      message: "QR code expired".to_string(),
+      details: json!({ "reason": "expired" }),
+    };
+    assert_eq!(
+      ImConnectorErrorCode::from_dsh_error(&err),
+      Some(ImConnectorErrorCode::ProvisionFailed {
+        reason: Some("expired".to_string())
+      })
+    );
+  }
+}

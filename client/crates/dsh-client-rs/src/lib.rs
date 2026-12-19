@@ -2110,4 +2110,80 @@ impl DshClient {
       )
       .await
   }
+
+  // -------------------------------------------------------------------------
+  // IM Connector (`imConnector/*`: Feishu/Lark & QQ two-way bot management)
+  // -------------------------------------------------------------------------
+
+  /// Stream registered IM platforms and stored bots with live run states (`imConnector/watch`).
+  pub async fn watch_im_connector(&self) -> Result<LogicalStream<ImConnectorSnapshot>> {
+    let (stream, _uplink) = self.mux.open_stream("imConnector/watch", json!({})).await?;
+    Ok(stream)
+  }
+
+  /// Stream QR-code / link provisioning notices and finally the newly stored bot (`imConnector/provision`).
+  pub async fn provision_im_bot(
+    &self,
+    request: ImProvisionStart,
+  ) -> Result<LogicalStream<ImProvisionFrame>> {
+    let (stream, _uplink) = self
+      .mux
+      .open_stream("imConnector/provision", json!({ "request": request }))
+      .await?;
+    Ok(stream)
+  }
+
+  /// Store and optionally start an IM bot from existing app credentials (`imConnector/create`).
+  pub async fn create_im_bot(&self, request: ImBotCreateRequest) -> Result<ImBotView> {
+    self
+      .http
+      .call("imConnector/create", json!({ "request": request }))
+      .await
+  }
+
+  /// Update one IM bot's label, options, enablement, or access/dispatcher rules (`imConnector/update`).
+  pub async fn update_im_bot(
+    &self,
+    id: impl Into<String>,
+    patch: ImBotUpdateRequest,
+  ) -> Result<ImBotView> {
+    self
+      .http
+      .call(
+        "imConnector/update",
+        json!({ "id": id.into(), "patch": patch }),
+      )
+      .await
+  }
+
+  /// Replace one IM bot's secret on the Host credential store and restart its adapter (`imConnector/setSecret`).
+  pub async fn set_im_bot_secret(
+    &self,
+    id: impl Into<String>,
+    secret: impl Into<String>,
+  ) -> Result<()> {
+    self
+      .http
+      .call_void(
+        "imConnector/setSecret",
+        json!({ "id": id.into(), "secret": secret.into() }),
+      )
+      .await
+  }
+
+  /// Stop and remove one stored IM bot along with its Host secret and admission rule (`imConnector/removeBot`).
+  pub async fn remove_im_bot(&self, id: impl Into<String>) -> Result<()> {
+    self
+      .http
+      .call_void("imConnector/removeBot", json!({ "id": id.into() }))
+      .await
+  }
+
+  /// Inspect one IM bot's platform permissions and readiness status (`imConnector/check`).
+  pub async fn check_im_bot(&self, id: impl Into<String>) -> Result<ImBotReadinessView> {
+    self
+      .http
+      .call("imConnector/check", json!({ "id": id.into() }))
+      .await
+  }
 }
