@@ -192,3 +192,5 @@ dsh-tui
   - **本地 Git 拓扑与快捷操作**：查看多分支 SVG 提交图与双栏 Diff，支持逐文件/全部 Stage 与 Unstage、本地分支切换、Fetch、Pull（`--ff-only`）以及一键把当前 Diff 发给 AI 生成 Conventional Commit Message；
   - **本地 PR / MR 审查**：直调本机已登录的 `gh` / `glab` CLI（自动兼容 Homebrew PATH 与本机企业 VPN/代理/CA 证书），支持 GitHub / GHES / GitLab / 企业自托管 HTTPS GitLab 列表、详情、Diff、CI Checks 与引用到会话；
   - **可选本机 Agent 节点（`127.0.0.1`）**：「服务器」页提供一键启停/连接本机回环 `dsh-api-server`（由 `dsh-stack/server/scripts/local-agent.sh` 管理，仅监听 `127.0.0.1:23081` 且自动绕过系统代理），需要 AI 直接改写与测试本机项目时可一键切至本机节点，24×7 后台任务与手机端仍由云端节点承载。
+  - **多格式轻量文档预览（Desktop + Web WASM 零服务端依赖）**：除 Markdown、代码、JSON、CSV 与 PDF（含版本/页数徽标与外部打开）外，新增双模式沙箱 HTML 预览（默认纯静态 `sandbox=""`，可选 `allow-scripts` 且严禁 `allow-same-origin`）、纯 Rust 多 Sheet 电子表格（`.xlsx`/`.xls`/`.xlsb`/`.ods`）以及零解压 `.docx` / `.pptx` / `.epub` 阅读视图。
+  - **工作台拖拽、双分栏、引用与实验能力适配**：支持文件树/预览头纯 Dioxus 拖拽入对话、右侧工作台 Tab 拖拽排序与持久化双分栏对照、消息与代码块一键引用回复；设置页升级为统一「消息与机器人」工作台（纯 Rust SVG 扫码接入飞书/Lark 与 QQ 机器人）；服务端开启对应开关后自动展示「会话崩溃恢复卡片」「思考过程一键翻译」「SSH 远程执行主机选择」与 `timeline` 任务树，并内置工作台只读「原始事件检查器」。

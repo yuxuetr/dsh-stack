@@ -341,3 +341,29 @@ bash dsh-stack/server/scripts/local-agent.sh stop
 ```
 
 桌面端在「服务器」页顶部「本机 Agent 节点（仅 `127.0.0.1`）」卡片中支持一键启动、自动写入 `bypass_proxy = true` 的回环节点配置并直接切换连接。
+
+---
+
+## 12. 启用双向 IM 机器人、实验能力套件与 SSH 远程执行主机
+
+以下三类纯 Host 能力叠加层默认均为关闭态，可在 `/data/dsh-server/.env` 中按需独立开启（均不加载任何浏览器 `./client` 前端模块）：
+
+```bash
+# 1. 双向 IM 机器人（飞书/Lark 扫码或凭证接入、可选 QQ 官方机器人，暴露 imConnector/*）
+DSH_ENABLE_IM=1
+DSH_IM_ENABLE_QQ=0
+
+# 2. 纯 Host 实验能力套件（session-auto-resume 崩溃恢复、session-search 历史搜索、
+#    ralph-bundle 循环委托、auto-review 二次审查、cot-translation 思考翻译、timeline 任务树）
+DSH_ENABLE_EXPERIMENTAL=1
+# 可选：仅在配置了对应 hooks.json 路径时自动激活 Claude Code / Codex Hook 桥接
+# DSH_CLAUDE_HOOKS_CONFIG=/var/lib/dsh/hooks/claude-hooks.json
+# DSH_CODEX_HOOKS_CONFIG=/var/lib/dsh/hooks/codex-hooks.json
+
+# 3. 原生 SSH 远程执行主机（自动读取持久化 $DSH_HOME/ssh/config，暴露 execHostOption/*）
+DSH_ENABLE_EXEC_HOST=1
+# 可选：限制允许暴露给会话的 SSH Host 别名白名单（逗号分隔；留空表示发现全部具体别名）
+# DSH_EXEC_HOST_ALLOWLIST=build-box,gpu-node
+```
+
+> 启用后重启容器即可生效；客户端会自动探测服务端是否开启对应能力，未开启时 UI 入口自动隐藏，不产生报错。

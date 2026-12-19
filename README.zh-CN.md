@@ -49,7 +49,7 @@ flowchart LR
 
 | 目标端 | 产物 / 入口 | 核心能力 |
 | :--- | :--- | :--- |
-| **无前端服务端** | `server/Dockerfile` + `docker-compose.yml` | 剥离 60+ 浏览器 UI 插件的纯 Host 运行时、Linux `bubblewrap` + `Landlock` 沙箱、Rust/TS/Python 工具链 + Host LSP（`DSH_ENABLE_LSP=1`）、持久化 Zsh + Starship（`INSTALL_ZSH_STARSHIP=1`、`sync-shell-config.sh`）、按需 Playwright 无头浏览器（`DSH_ENABLE_BROWSER=1`）、按需 Forge PR/MR 纯 Host 栈（`DSH_ENABLE_FORGE=1`，内置 `gh` + `glab` + 企业自签 CA 合并）、只读 `/api/git/*`、按需飞书/Telegram IM 遥控、在线 SQLite 备份与版本回滚 |
+| **无前端服务端** | `server/Dockerfile` + `docker-compose.yml` | 剥离 60+ 浏览器 UI 插件的纯 Host 运行时、Linux `bubblewrap` + `Landlock` 沙箱、Rust/TS/Python 工具链 + Host LSP（`DSH_ENABLE_LSP=1`）、持久化 Zsh + Starship（`INSTALL_ZSH_STARSHIP=1`、`sync-shell-config.sh`）、按需 Playwright 无头浏览器（`DSH_ENABLE_BROWSER=1`）、按需 Forge PR/MR 纯 Host 栈（`DSH_ENABLE_FORGE=1`，内置 `gh` + `glab` + 企业自签 CA 合并）、只读 `/api/git/*`、按需飞书/Lark 与 QQ 双向 IM 机器人 Host（`DSH_ENABLE_IM=1`，`imConnector/*`）、按需纯 Host 实验能力套件（`DSH_ENABLE_EXPERIMENTAL=1`）与 SSH 远程执行主机（`DSH_ENABLE_EXEC_HOST=1`）、在线 SQLite 备份与版本回滚 |
 | **macOS 桌面端** | `DSH Desktop.app` 与 `.dmg` | 透明一体化标题栏、双语 AppKit 原生菜单栏与系统托盘、关窗驻留托盘、Dock 角标与弹跳提醒、可选 macOS Keychain（`dev.dshstack.desktop`）、可拖拽三栏工作台、`⌘K` 全局命令面板、Local-First 本地项目浏览/轻量编辑/Git/本机 `gh`&`glab` PR 审查、全局保活本机 PTY（`zsh`/Starship）与底部快捷终端抽屉（`⌃\``）、CoreText Nerd Font 与 iTerm2/Terminal 配色字体同步、可选 `127.0.0.1` 本机 Agent 节点 |
 | **Web (WASM) PWA** | 由 `dsh-server` 同源托管 | 设备绑定 `HttpOnly; SameSite=Strict; Secure` 会话 Cookie、可安装全屏 PWA（`manifest.webmanifest` + `sw.js`）、零 `eval` `web-sys` `PushManager` 标准后台 Web Push |
 | **iOS** | Simulator（`run-ios-sim.sh`）与真机（`run-ios-device.sh`） | 适配新版 iOS SDK 的 `DshSceneDelegate` 桥接、`< 768px` 安全区底部导航栏、切回前台快连、`xcrun devicectl` 真机签名安装 |
@@ -61,9 +61,10 @@ flowchart LR
 ## 核心特性
 
 - **官方桌面端完整功能迁移（零 Electron）**：
-  - 多工作区与多会话管理、SQLite FTS5 跨会话全文搜索、置顶/归档/分叉（Fork）、回合大纲与整会话统计抽屉、Markdown / ZIP 导出、消息回退（Rewind）与右侧支线对话（Sidechat）。
-  - 多文件拖拽与剪贴板截图上传（单文件 20 MiB）、待发送消息队列（编辑/立即插队/取消）、`/` 斜杠指令与 `@` 文件/会话内联补全、用户消息凭证密文遮挡、统一 Diff 与交付物卡片、Plan Mode 与 Goal 状态栏、Subagent 子代理树、Agent Teams 任务看板与 Workflow 折叠卡片。
-  - 纯 Rust 零 `eval` / 零 `innerHTML` 的统一文件富预览与 GFM Markdown 渲染引擎（`FilePreviewPane`）：支持 TOC 文档大纲、预览/分屏/源码三态切换、安全 HTTPS 与工作区相对路径图片预览、相对 `.md` 文档跳转、16 语言词法高亮、LaTeX → MathML 数学公式、Mermaid 结构化图表、CSV/TSV 表格、JSON 折叠树与 10 MiB 只读 PDF 内嵌预览。
+  - 多工作区与多会话管理、SQLite FTS5 跨会话全文搜索、置顶/归档/分叉（Fork）、回合大纲与整会话统计抽屉、Markdown / ZIP 导出、消息回退（Rewind）、右侧支线对话（Sidechat）、消息与代码块一键引用回复（Quote）、重启/崩溃会话恢复确认卡片（`sessionAutoResume/*`）、思考过程一键翻译/原文切换（`cotTranslation/*`）、树形 `timeline` 任务进度/阶段报告卡片，以及工作台只读「原始事件检查器」标签。
+  - 多文件拖拽与剪贴板截图上传（单文件 20 MiB）、零 `eval` 文件树与预览头内部拖拽入对话（自动插入 `@path` 引用或暂存图片附件）、右侧工作台 Tab 拖拽重排与持久化左右双分栏对照、待发送消息队列（编辑/立即插队/取消）、`/` 斜杠指令与 `@` 文件/会话内联补全、用户消息凭证密文遮挡、统一 Diff 与交付物卡片、Plan Mode 与 Goal 状态栏、Subagent 子代理树、Agent Teams 任务看板、Workflow 折叠卡片与原生 SSH 远程执行主机选择器（`execHostOption/*`）。
+  - 纯 Rust 零 `eval` / 零 `innerHTML` 的多格式文件富预览与 GFM Markdown 渲染引擎（`FilePreviewPane`，全端兼容 Desktop + WASM）：支持 TOC 文档大纲、预览/分屏/源码三态切换、HTML 安全沙箱双模式预览（默认纯静态 `<iframe sandbox="" srcdoc>` + 显式 `allow-scripts` 交互开关，严禁 `allow-same-origin`）、纯 Rust 多 Sheet 电子表格（`.xlsx`/`.xls`/`.xlsb`/`.ods`，基于 `calamine`）、零解压轻量 `.docx`/`.pptx`/`.epub` 阅读器（`zip` + `roxmltree`）、安全 HTTPS 与工作区相对路径图片预览、相对 `.md` 文档跳转、16 语言词法高亮、LaTeX → MathML 数学公式、Mermaid 结构化图表、CSV/TSV 表格、JSON 折叠树与 10 MiB 只读 PDF 内嵌预览（含版本/页数徽标与外部打开）。
+  - 统一「消息与机器人」工作台：整合单向 Webhook / Web Push 推送通知与实时 `imConnector/*` 双向飞书/Lark 与 QQ 官方机器人管理（纯 Rust SVG 二维码扫码创建、凭证接入、用户/群聊白名单、默认 Agent Preset/Model/工作目录绑定与一键权限/发布就绪体检）。
   - 工作区三标签代码中心（**文件 | Git | PR / MR**）与 **Local-First 本机项目 / 远端工作区** 自由切换：`⌘O` 直接打开本地项目，支持轻量内联编辑（`⌘S` 乐观锁原子保存 + 2 秒磁盘变更刷新提示）、纯 Rust 拓扑泳道 `<svg>` 多分支提交图、Unified / Split 双栏 Diff、本地 Git 暂存/取消暂存/切分支/Fetch/Pull（`--ff-only`）与「AI 生成 Commit」，本地直调 `gh` / `glab` 审查 PR/MR（自动继承本机 VPN 与企业证书），并保留远端上游 Forge PR/MR 审查中心。
   - 交互式 ANSI/VT100 24 位真彩色虚拟终端（`terminal/attach`）+ 全局保活 Desktop 本机 PTY（切页/切标签不断连，完整继承本地 `zsh` / Starship）+ 底部可折叠快捷本机终端抽屉（`⌃\``）、`OSC 7` 动态 `cd` 目录同步、`DEC ?2004` 安全多行 Bracketed Paste、`onresize` 防抖自动 Fit、60fps 合帧与 O(1) 历史行记忆化渲染、9 套终端配色 + CoreText Nerd Font 自动解析 + macOS 一键同步 iTerm2 / Terminal 配色字体与 `.itermcolors` 导入、一键外跳 iTerm2 / Terminal、可选仅监听 `127.0.0.1` 的本机 Agent 节点（`local-agent.sh`）、后台任务流（`job/follow`）、自动化定时任务（`schedule/*`）与扩展中心。
 - **生产级自托管安全与运维**：
@@ -101,7 +102,9 @@ dsh-stack/
 │   │   ├── lsp.patch.yml           # 默认启用的 Host LSP（Rust / TS / Python）
 │   │   ├── browser-use.patch.yml   # 按需启用的 Playwright MCP 无头浏览器
 │   │   ├── forge.patch.yml         # 按需启用的纯 Host Forge 栈（GitHub / GHES / 私有自托管 GitLab）
-│   │   ├── im-connector.patch.yml  # 按需启用的飞书 / Telegram 纯 Host 遥控层
+│   │   ├── im-connector.patch.yml  # 按需启用的飞书/Lark、QQ 与 Telegram 纯 Host 遥控层（`imConnector/*`）
+│   │   ├── experimental.patch.yml  # 按需启用的纯 Host 实验能力套件（崩溃恢复、历史搜索、Hooks、Ralph、Auto Review、思考翻译、Timeline）
+│   │   ├── exec-host.patch.yml     # 按需启用的纯 Host SSH 远程执行主机叠加层（`execHostOption/*`）
 │   │   └── plugins/
 │   │       ├── api-server-runtime/ # 同源 PWA 托管、/api/git/*、/api/workspace.clone、/api/ops/status
 │   │       ├── static-token-auth/  # 多设备 SHA-256 鉴权 + HttpOnly Cookie + 审计日志
