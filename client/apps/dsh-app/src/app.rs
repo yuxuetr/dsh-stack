@@ -283,7 +283,11 @@ pub fn App() -> Element {
     }
     DesktopMenuAction::NavRuntime => {
       let mut nav = state.nav;
-      nav.set(NavSection::Runtime);
+      if state.peek_capabilities().shows_runtime_nav() {
+        nav.set(NavSection::Runtime);
+      } else {
+        nav.set(NavSection::Schedule);
+      }
     }
     DesktopMenuAction::NavSchedule => {
       let mut nav = state.nav;
@@ -487,18 +491,22 @@ pub fn App() -> Element {
       0
     };
   let running_local_terminals = (state.local_terminal_running_count)();
-  let nav_sections: [(NavSection, Option<usize>); 7] = [
+  let mut nav_sections: Vec<(NavSection, Option<usize>)> = vec![
     (NavSection::Chat, Some(snap.sessions.len())),
     (NavSection::Files, Some(files_badge_count)),
-    (
+  ];
+  if caps.shows_runtime_nav() {
+    nav_sections.push((
       NavSection::Runtime,
       (running_local_terminals > 0).then_some(running_local_terminals),
-    ),
+    ));
+  }
+  nav_sections.extend([
     (NavSection::Schedule, (active_schedules > 0).then_some(active_schedules)),
     (NavSection::Extensions, Some(snap.bundles.len())),
     (NavSection::Settings, None),
     (NavSection::Hosts, Some(store.hosts.len())),
-  ];
+  ]);
 
   rsx! {
     document::Title { "DSH Desktop · DeepSeek Harness" }
@@ -666,39 +674,44 @@ pub fn App() -> Element {
                 SidebarGroupLabel { "{locale.t(CopyKey::SidebarGroupWorkspace)}" }
               }
               for (section, count) in nav_sections {
-                SidebarItem {
-                  active: current_nav == section,
-                  title: section.label_for(locale),
-                  "aria-label": section.label_for(locale),
-                  onclick: move |_| {
-                    let mut nav = state.nav;
-                    nav.set(section);
-                    mobile_open.set(false);
-                  },
-                  class: if rail_collapsed {
-                    "relative w-full justify-center px-0"
-                  } else {
-                    "w-full justify-between text-left"
-                  },
-                  if rail_collapsed {
-                    NavIcon { section }
-                    if let Some(n) = count
-                      && n > 0
-                    {
-                      span { class: "absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary" }
-                    }
-                  } else {
-                    div { class: "flex min-w-0 items-center gap-2",
-                      NavIcon { section }
-                      span { class: "truncate", "{section.label_for(locale)}" }
-                    }
-                    if let Some(n) = count {
-                      Badge {
-                        variant: if current_nav == section { BadgeVariant::Default } else { BadgeVariant::Secondary },
-                        style: BadgeStyle::Soft,
-                        size: BadgeSize::Xs,
-                        pill: true,
-                        "{n}"
+                {
+                  let section_label = section.label_for_caps(locale, caps);
+                  rsx! {
+                    SidebarItem {
+                      active: current_nav == section,
+                      title: section_label,
+                      "aria-label": section_label,
+                      onclick: move |_| {
+                        let mut nav = state.nav;
+                        nav.set(section);
+                        mobile_open.set(false);
+                      },
+                      class: if rail_collapsed {
+                        "relative w-full justify-center px-0"
+                      } else {
+                        "w-full justify-between text-left"
+                      },
+                      if rail_collapsed {
+                        NavIcon { section }
+                        if let Some(n) = count
+                          && n > 0
+                        {
+                          span { class: "absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary" }
+                        }
+                      } else {
+                        div { class: "flex min-w-0 items-center gap-2",
+                          NavIcon { section }
+                          span { class: "truncate", "{section_label}" }
+                        }
+                        if let Some(n) = count {
+                          Badge {
+                            variant: if current_nav == section { BadgeVariant::Default } else { BadgeVariant::Secondary },
+                            style: BadgeStyle::Soft,
+                            size: BadgeSize::Xs,
+                            pill: true,
+                            "{n}"
+                          }
+                        }
                       }
                     }
                   }
@@ -906,10 +919,10 @@ pub fn App() -> Element {
               }
               div { class: "min-w-0 flex-1 overflow-hidden",
                 div { class: "truncate text-sm font-semibold leading-tight text-foreground",
-                  "{current_nav.label_for(locale)}"
+                  "{current_nav.label_for_caps(locale, caps)}"
                 }
                 div { class: "hidden truncate text-xs leading-tight text-muted-foreground sm:block",
-                  "{current_nav.subtitle_for(locale)}"
+                  "{current_nav.subtitle_for_caps(locale, caps)}"
                 }
               }
             }
@@ -1042,13 +1055,17 @@ pub fn App() -> Element {
             for (section, short_zh, short_en) in [
               (NavSection::Chat, "会话", "Chat"),
               (NavSection::Files, "文件", "Files"),
-              (NavSection::Runtime, "终端", "Term"),
+              (NavSection::Schedule, "任务", "Tasks"),
+              (NavSection::Hosts, "节点", "Nodes"),
               (NavSection::Settings, "设置", "Settings"),
-              (NavSection::Hosts, "服务器", "Hosts"),
             ] {
               {
-                let is_active = current_nav == section;
+                let is_active = current_nav == section
+                  || (section == NavSection::Schedule
+                    && current_nav == NavSection::Runtime
+                    && !caps.shows_runtime_nav());
                 let show_pending = section == NavSection::Chat && pending_interactions_count > 0;
+                let show_active_tasks = section == NavSection::Schedule && active_schedules > 0;
                 let show_conn_dot = section == NavSection::Hosts;
                 let btn_cls = if is_active {
                   "relative flex min-h-[52px] flex-col items-center justify-center gap-1 px-1 py-1.5 text-[10px] font-semibold leading-none text-primary transition-colors"
@@ -1072,6 +1089,11 @@ pub fn App() -> Element {
                         span {
                           class: "absolute -right-2 -top-1 inline-flex min-w-[14px] h-[14px] items-center justify-center rounded-full bg-warning px-1 text-[9px] font-bold text-warning-foreground",
                           "{pending_interactions_count}"
+                        }
+                      } else if show_active_tasks {
+                        span {
+                          class: "absolute -right-2 -top-1 inline-flex min-w-[14px] h-[14px] items-center justify-center rounded-full bg-primary px-1 text-[9px] font-bold text-primary-foreground",
+                          "{active_schedules}"
                         }
                       } else if show_conn_dot {
                         span { class: "absolute -right-1.5 -top-0.5",

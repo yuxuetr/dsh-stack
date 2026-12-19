@@ -3044,4 +3044,89 @@ flowchart LR
       "leaked CJK in en-US timeline / raw event inspector"
     );
   }
+
+  #[test]
+  fn ssr_mobile_nav_and_tasks_hub_hide_docker_pty_and_preserve_desktop_pty() {
+    use crate::i18n::Locale;
+    use crate::platform::ClientFormFactor;
+    use crate::views::schedule::ScheduleView;
+
+    // 1) Root App shell bottom nav uses the new 5-tab layout: Chat | Files | Tasks | Nodes | Settings
+    let mut app_dom = VirtualDom::new(App);
+    app_dom.rebuild_in_place();
+    let app_html = dioxus_ssr::render(&app_dom);
+    assert!(app_html.contains("data-form-factor=\"desktop\""));
+    assert!(app_html.contains(">任务<"), "missing Tasks bottom nav tab");
+    assert!(app_html.contains(">节点<"), "missing Nodes bottom nav tab");
+    assert!(!app_html.contains("mob-Term"), "legacy mobile Term tab must be removed");
+
+    // 2) Mobile form factor renders unified Tasks hub (Schedules + Background Jobs) and hides Docker PTY
+    fn render_mobile_surface(loc: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |target: Locale| {
+          let mut state = AppState::init_with_form_factor(ClientFormFactor::Mobile);
+          state.locale.set(target);
+          if target == Locale::EnUs {
+            let mut store = state.hosts.peek().clone();
+            for h in &mut store.hosts {
+              h.name = "Test Server".to_string();
+              h.notes = "Primary node".to_string();
+            }
+            state.hosts.set(store);
+          }
+          provide_context(state);
+          let open = use_signal(|| true);
+          rsx! {
+            ScheduleView {}
+            RuntimeView {}
+            CommandPalette {
+              open,
+              on_action: move |_| {},
+            }
+          }
+        },
+        loc,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let mob_zh = render_mobile_surface(Locale::ZhCn);
+    assert!(mob_zh.contains("定时任务"), "Mobile Tasks must expose Schedules tab");
+    assert!(mob_zh.contains("后台任务"), "Mobile Tasks must expose Background Jobs tab");
+    assert!(!mob_zh.contains("外观与主题"), "Mobile Jobs-only view must hide terminal theme bar");
+    assert!(!mob_zh.contains("终端与任务"), "Mobile palette must hide interactive Terminal nav");
+
+    let mob_en = render_mobile_surface(Locale::EnUs);
+    assert!(mob_en.contains("Tasks"), "Mobile Tasks heading missing in en-US");
+    assert!(mob_en.contains("Schedules"), "Mobile Schedules tab missing in en-US");
+    assert!(mob_en.contains("Background Jobs"), "Mobile Background Jobs tab missing in en-US");
+    assert!(!mob_en.contains("Theme &amp; Font"), "Mobile must hide terminal theme bar in en-US");
+    let scrubbed = mob_en
+      .replace("简体中文", "")
+      .replace("EN / 中", "")
+      .replace("中 / EN", "");
+    assert!(
+      !scrubbed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US Mobile Tasks / Runtime / CommandPalette"
+    );
+
+    // 3) Desktop & Web form factors preserve interactive PTY terminals tab
+    for ff in [ClientFormFactor::Desktop, ClientFormFactor::Web] {
+      let mut dom = VirtualDom::new_with_props(
+        |form_factor: ClientFormFactor| {
+          let state = AppState::init_with_form_factor(form_factor);
+          provide_context(state);
+          rsx! { RuntimeView {} }
+        },
+        ff,
+      );
+      dom.rebuild_in_place();
+      let html = dioxus_ssr::render(&dom);
+      assert!(
+        html.contains("外观与主题"),
+        "{ff:?} RuntimeView must keep interactive terminal theme controls"
+      );
+    }
+  }
 }

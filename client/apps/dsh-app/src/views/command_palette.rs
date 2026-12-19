@@ -132,17 +132,65 @@ pub fn CommandPalette(
     Locale::ZhCn => "跳转到：",
     Locale::EnUs => "Go to: ",
   };
-  let nav_entries: Vec<(&str, String, &str, DesktopMenuAction)> = vec![
-    ("nav:chat", format!("{nav_prefix}{}", NavSection::Chat.label_for(locale)), "⌘1", DesktopMenuAction::NavChat),
-    ("nav:files", format!("{nav_prefix}{}", NavSection::Files.label_for(locale)), "⌘2", DesktopMenuAction::NavFiles),
-    ("nav:runtime", format!("{nav_prefix}{}", NavSection::Runtime.label_for(locale)), "⌘3", DesktopMenuAction::NavRuntime),
-    ("nav:schedule", format!("{nav_prefix}{}", NavSection::Schedule.label_for(locale)), "⌘4", DesktopMenuAction::NavSchedule),
-    ("nav:extensions", format!("{nav_prefix}{}", NavSection::Extensions.label_for(locale)), "⌘5", DesktopMenuAction::NavExtensions),
-    ("nav:settings", format!("{nav_prefix}{}", NavSection::Settings.label_for(locale)), "⌘6 / ⌘,", DesktopMenuAction::NavSettings),
-    ("nav:hosts", format!("{nav_prefix}{}", NavSection::Hosts.label_for(locale)), "⌘7", DesktopMenuAction::NavHosts),
+  let nav_entries: Vec<(&str, String, &str, DesktopMenuAction)> = [
+    (
+      true,
+      "nav:chat",
+      format!("{nav_prefix}{}", NavSection::Chat.label_for_caps(locale, caps)),
+      "⌘1",
+      DesktopMenuAction::NavChat,
+    ),
+    (
+      true,
+      "nav:files",
+      format!("{nav_prefix}{}", NavSection::Files.label_for_caps(locale, caps)),
+      "⌘2",
+      DesktopMenuAction::NavFiles,
+    ),
+    (
+      caps.shows_runtime_nav(),
+      "nav:runtime",
+      format!("{nav_prefix}{}", NavSection::Runtime.label_for_caps(locale, caps)),
+      "⌘3",
+      DesktopMenuAction::NavRuntime,
+    ),
+    (
+      true,
+      "nav:schedule",
+      format!("{nav_prefix}{}", NavSection::Schedule.label_for_caps(locale, caps)),
+      "⌘4",
+      DesktopMenuAction::NavSchedule,
+    ),
+    (
+      true,
+      "nav:extensions",
+      format!("{nav_prefix}{}", NavSection::Extensions.label_for_caps(locale, caps)),
+      "⌘5",
+      DesktopMenuAction::NavExtensions,
+    ),
+    (
+      true,
+      "nav:settings",
+      format!("{nav_prefix}{}", NavSection::Settings.label_for_caps(locale, caps)),
+      "⌘6 / ⌘,",
+      DesktopMenuAction::NavSettings,
+    ),
+    (
+      true,
+      "nav:hosts",
+      format!("{nav_prefix}{}", NavSection::Hosts.label_for_caps(locale, caps)),
+      "⌘7",
+      DesktopMenuAction::NavHosts,
+    ),
   ]
   .into_iter()
-  .filter(|(_, label, _, _)| command_matches(label, &q))
+  .filter_map(|(enabled, id, label, shortcut, action)| {
+    if enabled && command_matches(&label, &q) {
+      Some((id, label, shortcut, action))
+    } else {
+      None
+    }
+  })
   .collect();
 
   let matching_sessions: Vec<(String, String)> = snap

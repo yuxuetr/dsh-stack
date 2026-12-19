@@ -6,7 +6,7 @@ use dioxus_shadcn::{
   Button, ButtonSize, ButtonVariant, Card, CardContent, Dialog, DialogClose, DialogContent,
   DialogDescription, DialogOverlay, DialogTitle, Empty, EmptyActions, EmptyDescription,
   EmptyHeader, EmptyTitle, InputSize, Label, NativeSelect, NativeSelectOption,
-  NativeSelectSize, Spinner, SpinnerSize, TextareaSize,
+  NativeSelectSize, Spinner, SpinnerSize, Tabs, TabsContent, TabsList, TabsTrigger, TextareaSize,
 };
 use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
@@ -18,6 +18,7 @@ use dsh_client_rs::{
 use crate::i18n::{CopyKey, Locale};
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::transcript::session_display_title;
+use crate::views::runtime::SessionJobsSection;
 
 /// Pure validated form draft used by Create / Edit Schedule dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,11 +419,14 @@ pub fn format_schedule_rule_for(entry: &ScheduleCatalogEntry, locale: Locale) ->
 pub fn ScheduleView() -> Element {
   let state = use_context::<AppState>();
   let locale = (state.locale)();
+  let caps = state.capabilities();
+  let unified_tasks_hub = !caps.interactive_remote_pty;
   let connected = state.client.read().is_some();
   let conn_seq = (state.connection_seq)();
   let snap = state.snapshot.read().clone();
   let schedule_tick = snap.schedule_tick;
 
+  let mut tasks_tab = use_signal(|| "schedules".to_string());
   let mut filter_status = use_signal(|| "all".to_string());
   let mut loading = use_signal(|| false);
   let mut busy_id = use_signal(|| None::<String>);
@@ -462,7 +466,7 @@ pub fn ScheduleView() -> Element {
     }
   }));
 
-  if !connected {
+  if !connected && !unified_tasks_hub {
     return rsx! {
       div { class: "mx-auto max-w-2xl p-6",
         Empty {
@@ -501,79 +505,168 @@ pub fn ScheduleView() -> Element {
     .filter(|t| status_filter == "all" || t.status == status_filter)
     .collect();
 
+  let active_tasks_tab = if unified_tasks_hub {
+    tasks_tab()
+  } else {
+    "schedules".to_string()
+  };
+
   rsx! {
     div { class: "mx-auto flex w-full max-w-5xl flex-col gap-5 p-4 sm:p-6",
       // Header
       div { class: "flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between",
         div { class: "space-y-1",
           h1 { class: "text-xl font-semibold tracking-tight text-foreground",
-            "{locale.t(CopyKey::ScheduleHeading)}"
+            if unified_tasks_hub {
+              {locale.pick("任务", "Tasks")}
+            } else {
+              "{locale.t(CopyKey::ScheduleHeading)}"
+            }
           }
           p { class: "text-sm text-muted-foreground",
-            "{locale.t(CopyKey::ScheduleSubtitle)}"
+            if unified_tasks_hub {
+              {locale.pick(
+                "管理定时自动化任务并实时监控只读后台任务状态与日志。",
+                "Manage scheduled automations and monitor read-only background jobs and logs.",
+              )}
+            } else {
+              "{locale.t(CopyKey::ScheduleSubtitle)}"
+            }
           }
         }
         div { class: "flex flex-wrap items-center gap-2",
-          if ended_cnt > 0 {
+          if !unified_tasks_hub {
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Sm,
+              class: "md:hidden whitespace-nowrap shrink-0",
+              onclick: move |_| {
+                let mut tab = state.preferred_runtime_tab;
+                tab.set("jobs".to_string());
+                let mut nav = state.nav;
+                nav.set(NavSection::Runtime);
+              },
+              {locale.pick("后台任务", "Background Jobs")}
+            }
+          }
+          if connected && active_tasks_tab == "schedules" {
+            if ended_cnt > 0 {
+              Button {
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Sm,
+                class: "whitespace-nowrap shrink-0",
+                loading: cleaning(),
+                onclick: move |_| {
+                  cleaning.set(true);
+                  spawn(async move {
+                    if let Some(client) = state.client.peek().clone() {
+                      let loc = *state.locale.peek();
+                      match client.delete_inactive_schedules().await {
+                        Ok(res) => {
+                          let msg = if loc == Locale::EnUs {
+                            format!("Cleaned up {} ended schedules", res.deleted)
+                          } else {
+                            format!("已清理 {} 条已结束任务", res.deleted)
+                          };
+                          state.notify(BannerKind::Info, msg);
+                          load_schedules();
+                        }
+                        Err(err) => state.notify(
+                          BannerKind::Error,
+                          format!("{}{err}", loc.pick("清理失活任务失败：", "Failed to clean up inactive schedules: ")),
+                        ),
+                      }
+                    }
+                    cleaning.set(false);
+                  });
+                },
+                "{locale.pick(\"清理已结束\", \"Clean Ended\")} ({ended_cnt})"
+              }
+            }
             Button {
               variant: ButtonVariant::Outline,
               size: ButtonSize::Sm,
               class: "whitespace-nowrap shrink-0",
-              loading: cleaning(),
-              onclick: move |_| {
-                cleaning.set(true);
-                spawn(async move {
-                  if let Some(client) = state.client.peek().clone() {
-                    let loc = *state.locale.peek();
-                    match client.delete_inactive_schedules().await {
-                      Ok(res) => {
-                        let msg = if loc == Locale::EnUs {
-                          format!("Cleaned up {} ended schedules", res.deleted)
-                        } else {
-                          format!("已清理 {} 条已结束任务", res.deleted)
-                        };
-                        state.notify(BannerKind::Info, msg);
-                        load_schedules();
-                      }
-                      Err(err) => state.notify(
-                        BannerKind::Error,
-                        format!("{}{err}", loc.pick("清理失活任务失败：", "Failed to clean up inactive schedules: ")),
-                      ),
-                    }
-                  }
-                  cleaning.set(false);
-                });
-              },
-              "{locale.pick(\"清理已结束\", \"Clean Ended\")} ({ended_cnt})"
+              loading: loading(),
+              onclick: move |_| load_schedules(),
+              "{locale.t(CopyKey::CommonRefresh)}"
             }
-          }
-          Button {
-            variant: ButtonVariant::Outline,
-            size: ButtonSize::Sm,
-            class: "whitespace-nowrap shrink-0",
-            loading: loading(),
-            onclick: move |_| load_schedules(),
-            "{locale.t(CopyKey::CommonRefresh)}"
-          }
-          Button {
-            variant: ButtonVariant::Primary,
-            size: ButtonSize::Sm,
-            class: "whitespace-nowrap shrink-0",
-            onclick: move |_| {
-              editing_entry.set(None);
-              let mut initial = ScheduleFormDraft::default();
-              if let Some(sid) = state.snapshot.peek().active_session_id.clone() {
-                initial.target_session_id = sid;
-              }
-              draft.set(initial);
-              form_error.set(None);
-              editor_open.set(true);
-            },
-            "{locale.t(CopyKey::ScheduleNewTask)}"
+            Button {
+              variant: ButtonVariant::Primary,
+              size: ButtonSize::Sm,
+              class: "whitespace-nowrap shrink-0",
+              onclick: move |_| {
+                editing_entry.set(None);
+                let mut initial = ScheduleFormDraft::default();
+                if let Some(sid) = state.snapshot.peek().active_session_id.clone() {
+                  initial.target_session_id = sid;
+                }
+                draft.set(initial);
+                form_error.set(None);
+                editor_open.set(true);
+              },
+              "{locale.t(CopyKey::ScheduleNewTask)}"
+            }
           }
         }
       }
 
+      if unified_tasks_hub {
+        Tabs {
+          value: active_tasks_tab.clone(),
+          on_value_change: move |v| tasks_tab.set(v),
+          div { class: "w-full dsh-tabs-scroll pb-0.5",
+            TabsList { class: "inline-flex w-max min-w-full sm:min-w-0",
+              TabsTrigger { value: "schedules",
+                span { class: "whitespace-nowrap",
+                  if active_cnt > 0 {
+                    "{locale.pick(\"定时任务\", \"Schedules\")} ({active_cnt})"
+                  } else {
+                    {locale.pick("定时任务", "Schedules")}
+                  }
+                }
+              }
+              TabsTrigger { value: "jobs",
+                span { class: "whitespace-nowrap",
+                  {locale.pick("后台任务", "Background Jobs")}
+                }
+              }
+            }
+          }
+          TabsContent { value: "jobs", class: "pt-3",
+            SessionJobsSection {}
+          }
+          TabsContent { value: "schedules", class: "pt-3",
+            if !connected {
+              div { class: "mx-auto max-w-2xl py-4",
+                Empty {
+                  EmptyHeader {
+                    EmptyTitle { {locale.pick("尚未连接到 DSH Server", "Not connected to DSH Server")} }
+                    EmptyDescription {
+                      {locale.pick(
+                        "连接远端服务器后，即可创建、触发并管理服务端 Cron 与一次性定时自动化任务。",
+                        "Connect to a remote server to create, trigger, and manage server-side Cron and one-shot scheduled automations.",
+                      )}
+                    }
+                  }
+                  EmptyActions {
+                    Button {
+                      size: ButtonSize::Sm,
+                      onclick: move |_| {
+                        let mut nav = state.nav;
+                        nav.set(NavSection::Hosts);
+                      },
+                      "{locale.t(CopyKey::CommonGoToHosts)}"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if connected && active_tasks_tab == "schedules" {
       // Status filter chips
       div { class: "flex flex-wrap items-center justify-between gap-2",
         div { class: "flex flex-wrap items-center gap-1.5",
@@ -879,6 +972,7 @@ pub fn ScheduleView() -> Element {
             }
           }
         }
+      }
       }
 
       // Create / Edit Schedule Dialog

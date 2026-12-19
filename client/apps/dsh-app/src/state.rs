@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::hosts::{ComposerSendMode, HostsStore, load_hosts_store, save_hosts_store};
 use crate::i18n::{CopyKey, Locale};
 use crate::local_pty::{LocalPtyEvent, LocalPtyHandle, LocalPtySpawnRequest, spawn_local_pty};
-use crate::platform::{ClientCapabilities, ClientFormFactor};
+use crate::platform::{ClientCapabilities, ClientFormFactor, PrimaryNavMode};
 use crate::terminal_theme::TerminalAppearance;
 use crate::vt_screen::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, VtScreen};
 
@@ -67,6 +67,41 @@ impl NavSection {
       Self::Hosts => CopyKey::NavDescHosts,
     };
     locale.t(key)
+  }
+
+  /// Localized navigation label adapted to the active [`ClientCapabilities`].
+  pub const fn label_for_caps(self, locale: Locale, caps: ClientCapabilities) -> &'static str {
+    if matches!(caps.primary_nav, PrimaryNavMode::MobileCompanionTabs) {
+      return match self {
+        Self::Schedule => locale.pick("任务", "Tasks"),
+        Self::Hosts => locale.pick("节点", "Nodes"),
+        Self::Runtime => locale.pick("后台任务", "Background Jobs"),
+        _ => self.label_for(locale),
+      };
+    }
+    self.label_for(locale)
+  }
+
+  /// Localized navigation subtitle adapted to the active [`ClientCapabilities`].
+  pub const fn subtitle_for_caps(self, locale: Locale, caps: ClientCapabilities) -> &'static str {
+    if matches!(caps.primary_nav, PrimaryNavMode::MobileCompanionTabs) {
+      return match self {
+        Self::Schedule => locale.pick(
+          "定时自动化任务与只读后台任务状态/日志监控",
+          "Scheduled automations and read-only background job monitoring",
+        ),
+        Self::Hosts => locale.pick(
+          "切换云端服务器与在线远程桌面节点",
+          "Switch cloud servers and online bridged desktop nodes",
+        ),
+        Self::Runtime => locale.pick(
+          "实时查看后台任务状态、日志流与终止操作",
+          "Inspect live background job status, log streams, and termination",
+        ),
+        _ => self.subtitle_for(locale),
+      };
+    }
+    self.subtitle_for(locale)
   }
 }
 

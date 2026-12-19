@@ -262,12 +262,13 @@ pub fn RuntimeView() -> Element {
   let palette = appearance.effective_palette();
   let caps = state.capabilities();
   let supports_local = caps.local_pty;
+  let show_remote_pty = caps.interactive_remote_pty;
 
   let mut preferred_tab = state.preferred_runtime_tab;
   let active_tab_val = {
     let cur = preferred_tab();
-    if cur == "local" && !supports_local {
-      "terminals".to_string()
+    if (cur == "local" && !supports_local) || (cur == "terminals" && !show_remote_pty) {
+      caps.default_runtime_tab().to_string()
     } else {
       cur
     }
@@ -284,6 +285,25 @@ pub fn RuntimeView() -> Element {
 
   let current_sid = selected_session.read().clone();
   let theme_dot_style = format!("background-color:{};border-color:{};", palette.bg, palette.fg);
+
+  if !supports_local && !show_remote_pty {
+    return rsx! {
+      div { class: "mx-auto flex w-full max-w-5xl flex-col gap-5 p-4 sm:p-6",
+        div { class: "space-y-1",
+          h1 { class: "text-xl font-semibold tracking-tight text-foreground",
+            {locale.pick("后台任务", "Background Jobs")}
+          }
+          p { class: "text-sm text-muted-foreground",
+            {locale.pick(
+              "实时监控当前会话的后台任务状态、日志输出与终止操作。",
+              "Monitor live background job status, streaming logs, and termination for the active session.",
+            )}
+          }
+        }
+        SessionJobsSection {}
+      }
+    };
+  }
 
   rsx! {
     div { class: "mx-auto flex w-full max-w-6xl flex-col gap-5 p-4 sm:p-6",
@@ -361,8 +381,10 @@ pub fn RuntimeView() -> Element {
                 }
               }
             }
-            TabsTrigger { value: "terminals",
-              span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabTerminals)}" }
+            if show_remote_pty {
+              TabsTrigger { value: "terminals",
+                span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabTerminals)}" }
+              }
             }
             TabsTrigger { value: "jobs",
               span { class: "whitespace-nowrap", "{locale.t(CopyKey::RuntimeTabJobs)}" }
@@ -376,13 +398,15 @@ pub fn RuntimeView() -> Element {
           }
         }
 
-        TabsContent { value: "terminals", class: "pt-3",
-          if !connected {
-            DisconnectedRemoteCard { locale }
-          } else if let Some(sid) = current_sid.clone() {
-            TerminalPanel { session_id: sid }
-          } else {
-            NoSessionSelectedCard { locale }
+        if show_remote_pty {
+          TabsContent { value: "terminals", class: "pt-3",
+            if !connected {
+              DisconnectedRemoteCard { locale }
+            } else if let Some(sid) = current_sid.clone() {
+              TerminalPanel { session_id: sid }
+            } else {
+              NoSessionSelectedCard { locale }
+            }
           }
         }
 
@@ -396,6 +420,88 @@ pub fn RuntimeView() -> Element {
           }
         }
       }
+    }
+  }
+}
+
+/// Self-contained read-only Background Jobs monitor with session selector.
+/// Embedded inside the Mobile unified `Tasks` view and Mobile fallback `RuntimeView`.
+#[component]
+pub fn SessionJobsSection() -> Element {
+  let state = use_context::<AppState>();
+  let locale = (state.locale)();
+  let connected = state.client.read().is_some();
+  let snap = state.snapshot.read().clone();
+  let mut selected_session = use_signal(|| snap.active_session_id.clone());
+
+  if selected_session.read().is_none()
+    && let Some(sid) = snap.active_session_id.clone()
+  {
+    selected_session.set(Some(sid));
+  }
+  let current_sid = selected_session.read().clone();
+
+  if !connected {
+    return rsx! {
+      div { class: "mx-auto max-w-2xl py-4",
+        Empty {
+          EmptyHeader {
+            EmptyTitle { "{locale.t(CopyKey::CommonNotConnected)}" }
+            EmptyDescription {
+              {locale.pick(
+                "连接远端服务器后，即可实时查看当前会话的后台任务状态、日志输出并支持一键终止。",
+                "Connect to a remote server to monitor background job status, live log output, and stop running jobs.",
+              )}
+            }
+          }
+          EmptyActions {
+            Button {
+              size: ButtonSize::Sm,
+              onclick: move |_| {
+                let mut nav = state.nav;
+                nav.set(NavSection::Hosts);
+              },
+              "{locale.t(CopyKey::CommonGoToHosts)}"
+            }
+          }
+        }
+      }
+    };
+  }
+
+  let Some(sid) = current_sid else {
+    return rsx! { NoSessionSelectedCard { locale } };
+  };
+
+  rsx! {
+    div { class: "space-y-3",
+      if !snap.sessions.is_empty() {
+        div { class: "flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between",
+          span { class: "text-xs text-muted-foreground",
+            {locale.pick("监听会话", "Session scope")}
+          }
+          div { class: "w-full sm:w-64",
+            NativeSelect {
+              size: NativeSelectSize::Sm,
+              "aria-label": locale.pick("选择会话作用域", "Select session scope"),
+              on_value_change: move |next_sid: String| {
+                selected_session.set(Some(next_sid.clone()));
+                let mut s = state.snapshot;
+                s.write().active_session_id = Some(next_sid);
+              },
+              for s in snap.sessions.iter() {
+                NativeSelectOption {
+                  key: "{s.session_id}",
+                  value: s.session_id.clone(),
+                  selected: sid == s.session_id,
+                  "{session_display_title(s)}"
+                }
+              }
+            }
+          }
+        }
+      }
+      JobsPanel { session_id: sid }
     }
   }
 }
@@ -1975,6 +2081,9 @@ fn TerminalPanel(session_id: String) -> Element {
                 Input {
                   size: InputSize::Sm,
                   class: "dsh-mono flex-1",
+                  autocapitalize: "none",
+                  autocorrect: "off",
+                  "spellcheck": "false",
                   placeholder: locale.pick(
                     "输入 Shell 命令并按 Enter 发送到远端 PTY...",
                     "Enter a shell command and press Enter to send to remote PTY...",
@@ -3290,7 +3399,7 @@ pub fn QuickLocalTerminalDrawer() -> Element {
 }
 
 #[component]
-fn JobsPanel(session_id: String) -> Element {
+pub fn JobsPanel(session_id: String) -> Element {
   let state = use_context::<AppState>();
   let locale = try_use_context::<AppState>()
     .map(|s| (s.locale)())
