@@ -6,8 +6,10 @@ mod dialogs;
 mod messages;
 mod sidebar;
 
-pub use composer::AttachmentDock;
-pub use composer::QueueDockPanel;
+pub use composer::{
+  AttachmentDock, QueueDockPanel, QuoteSourceKind, QuotedSnippet, QuotedSnippetsDock,
+  format_quoted_prompt, quote_preview_excerpt,
+};
 pub use messages::{
   DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner, UserMessageBubble,
 };
@@ -178,6 +180,7 @@ pub fn ChatView() -> Element {
   let mut completion_dismissed_draft = use_signal(|| None::<String>);
 
   let mut attachment_queue = use_signal(AttachmentQueue::default);
+  let mut pending_quotes = use_signal(Vec::<QuotedSnippet>::new);
   let mut drag_depth = use_signal(|| 0i32);
   let mut pasting_image = use_signal(|| false);
   let mut sending = use_signal(|| false);
@@ -254,6 +257,7 @@ pub fn ChatView() -> Element {
       follow_seq.set(next_fseq);
       follow_error.set(None);
       attachment_queue.write().clear();
+      pending_quotes.write().clear();
       drag_depth.set(0);
       highlighted_seq.set(None);
       scroll_target_seq.set(None);
@@ -719,22 +723,30 @@ pub fn ChatView() -> Element {
       return;
     }
     let ready_receipts = attachment_queue.read().ready_receipt_ids();
-    if text.is_empty() && ready_receipts.is_empty() {
+    let staged_quotes = pending_quotes.read().clone();
+    if text.is_empty() && ready_receipts.is_empty() && staged_quotes.is_empty() {
       return;
     }
+    let final_text = if staged_quotes.is_empty() {
+      text.clone()
+    } else {
+      format_quoted_prompt(&staged_quotes, &text, *state.locale.peek())
+    };
     let mode = prompt_mode();
-    let matched_host_cmd = parse_leading_slash_command(&text)
-      .map(|name| {
-        let known = session_commands.peek();
-        known.iter().any(|c| c.name.eq_ignore_ascii_case(name))
-      })
-      .unwrap_or(false);
+    let matched_host_cmd = staged_quotes.is_empty()
+      && parse_leading_slash_command(&text)
+        .map(|name| {
+          let known = session_commands.peek();
+          known.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+        })
+        .unwrap_or(false);
 
     sending.set(true);
     pinned_to_bottom.set(true);
     scroll_target_seq.set(None);
     state.clear_draft_for_session(Some(&sid));
     attachment_queue.write().retain_unsent(&ready_receipts);
+    pending_quotes.write().clear();
     completion_dismissed_draft.set(None);
 
     spawn(async move {
@@ -798,8 +810,8 @@ pub fn ChatView() -> Element {
       for rid in ready_receipts {
         parts.push(PromptContentPart::file(rid));
       }
-      if !text.is_empty() {
-        parts.push(PromptContentPart::text(text));
+      if !final_text.is_empty() {
+        parts.push(PromptContentPart::text(final_text));
       }
       let req = SessionPromptRequest {
         request_id: format!("req-{}", Uuid::new_v4()),
@@ -1996,6 +2008,24 @@ pub fn ChatView() -> Element {
                                   on_rewind: move |(mid, raw_text): (String, String)| {
                                     rewind_target.set(Some((sid_rewind.clone(), mid, raw_text)));
                                   },
+                                  on_quote: move |(kind, lang, raw_content): (QuoteSourceKind, Option<String>, String)| {
+                                    let trimmed = raw_content.trim().to_string();
+                                    if trimmed.is_empty() {
+                                      return;
+                                    }
+                                    let mut list = pending_quotes.write();
+                                    if !list.iter().any(|q| q.kind == kind && q.content == trimmed) {
+                                      if list.len() >= 6 {
+                                        list.remove(0);
+                                      }
+                                      list.push(QuotedSnippet {
+                                        id: format!("quote-{}", Uuid::new_v4()),
+                                        kind,
+                                        lang,
+                                        content: trimmed,
+                                      });
+                                    }
+                                  },
                                   on_open_file: move |path: String| {
                                     workbench.write().open_file(path);
                                   },
@@ -2229,6 +2259,19 @@ pub fn ChatView() -> Element {
                       }
                     }
                   }
+                }
+              }
+
+              // Staged quote-reply context capsules
+              if !pending_quotes.read().is_empty() {
+                QuotedSnippetsDock {
+                  quotes: pending_quotes.read().clone(),
+                  on_remove: move |qid: String| {
+                    pending_quotes.write().retain(|q| q.id != qid);
+                  },
+                  on_clear: move |_| {
+                    pending_quotes.write().clear();
+                  },
                 }
               }
 
@@ -2715,7 +2758,8 @@ pub fn ChatView() -> Element {
                     loading: sending(),
                     disabled: attachment_queue.read().has_in_flight()
                       || (draft_now.trim().is_empty()
-                        && attachment_queue.read().ready_count() == 0),
+                        && attachment_queue.read().ready_count() == 0
+                        && pending_quotes.read().is_empty()),
                     onclick: move |_| send_prompt(),
                     "{locale.t(CopyKey::ChatSend)}"
                   }

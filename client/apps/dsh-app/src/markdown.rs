@@ -696,6 +696,7 @@ struct MarkdownRenderCtx {
   session_id: Option<String>,
   base_path: Option<String>,
   on_navigate_relative: Option<EventHandler<String>>,
+  on_quote_code: Option<EventHandler<(Option<String>, String)>>,
 }
 
 fn alignment_class(alignment: Alignment) -> &'static str {
@@ -1014,7 +1015,12 @@ fn render_blocks(
             }
           } else {
             rsx! {
-              CodeBlockCard { key: "{idx}", lang: lang.clone(), code: code.clone() }
+              CodeBlockCard {
+                key: "{idx}",
+                lang: lang.clone(),
+                code: code.clone(),
+                on_quote_code: ctx.on_quote_code,
+              }
             }
           }
         }
@@ -1115,7 +1121,11 @@ fn render_blocks(
 }
 
 #[component]
-fn CodeBlockCard(lang: Option<String>, code: String) -> Element {
+fn CodeBlockCard(
+  lang: Option<String>,
+  code: String,
+  #[props(default)] on_quote_code: Option<EventHandler<(Option<String>, String)>>,
+) -> Element {
   let locale = try_use_context::<crate::state::AppState>()
     .map(|s| (s.locale)())
     .unwrap_or(crate::i18n::Locale::ZhCn);
@@ -1123,6 +1133,8 @@ fn CodeBlockCard(lang: Option<String>, code: String) -> Element {
   let mut copy_error = use_signal(|| false);
   let line_count = code.lines().count();
   let code_for_copy = code.clone();
+  let lang_for_quote = lang.clone();
+  let code_for_quote = code.clone();
 
   rsx! {
     div {
@@ -1141,6 +1153,17 @@ fn CodeBlockCard(lang: Option<String>, code: String) -> Element {
               "{line_count} lines"
             } else {
               "{line_count} 行"
+            }
+          }
+          if let Some(quote_handler) = on_quote_code {
+            button {
+              r#type: "button",
+              title: locale.pick("引用此代码块回复", "Quote this code block"),
+              class: "rounded border border-border/80 bg-background/70 px-1.5 py-0.5 text-[10px] font-sans text-foreground hover:bg-accent transition-colors whitespace-nowrap",
+              onclick: move |_| {
+                quote_handler.call((lang_for_quote.clone(), code_for_quote.clone()));
+              },
+              "{locale.pick(\"引用\", \"Quote\")}"
             }
           }
           button {
@@ -2059,12 +2082,14 @@ pub fn MarkdownView(
   #[props(default)] session_id: Option<String>,
   #[props(default)] base_path: Option<String>,
   #[props(default)] on_navigate_relative: Option<EventHandler<String>>,
+  #[props(default)] on_quote_code: Option<EventHandler<(Option<String>, String)>>,
 ) -> Element {
   let blocks = parse_markdown(&content);
   let ctx = MarkdownRenderCtx {
     session_id,
     base_path,
     on_navigate_relative,
+    on_quote_code,
   };
   let mut heading_counts = HashMap::new();
   rsx! {

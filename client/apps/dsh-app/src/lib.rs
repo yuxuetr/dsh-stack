@@ -2570,4 +2570,71 @@ flowchart LR
       "leaked CJK in en-US split workbench"
     );
   }
+
+  #[test]
+  fn ssr_renders_quote_reply_buttons_and_removable_capsules_in_both_locales() {
+    use crate::i18n::Locale;
+    use crate::views::chat::{
+      QuoteSourceKind, QuotedSnippet, QuotedSnippetsDock, UserMessageBubble,
+    };
+
+    fn render_quotes(loc: Locale) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |target: Locale| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          let quotes = vec![
+            QuotedSnippet {
+              id: "q1".to_string(),
+              kind: QuoteSourceKind::AssistantMessage,
+              lang: None,
+              content: "Use pure Rust sanitization.".to_string(),
+            },
+            QuotedSnippet {
+              id: "q2".to_string(),
+              kind: QuoteSourceKind::CodeBlock,
+              lang: Some("rust".to_string()),
+              content: "let x = 42;".to_string(),
+            },
+          ];
+          rsx! {
+            UserMessageBubble {
+              text: "Can we refactor this?".to_string(),
+              attachments: vec![],
+              on_quote: Some(EventHandler::new(|()| {})),
+            }
+            MarkdownView {
+              content: "```rust\nfn main() {}\n```".to_string(),
+              on_quote_code: Some(EventHandler::new(|(_, _): (Option<String>, String)| {})),
+            }
+            QuotedSnippetsDock {
+              quotes,
+              on_remove: move |_: String| {},
+              on_clear: move |()| {},
+            }
+          }
+        },
+        loc,
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_quotes(Locale::ZhCn);
+    assert!(zh.contains("引用回复"));
+    assert!(zh.contains("引用回复上下文 (2)"));
+    assert!(zh.contains("清空引用"));
+    assert!(zh.contains("引用代码 · rust"));
+
+    let en = render_quotes(Locale::EnUs);
+    assert!(en.contains("Quote"));
+    assert!(en.contains("Quoted context (2)"));
+    assert!(en.contains("Clear Quotes"));
+    assert!(en.contains("Code · rust"));
+    assert!(
+      !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US quote reply UI"
+    );
+  }
 }

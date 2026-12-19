@@ -482,3 +482,214 @@ pub fn AttachmentDock(
     }
   }
 }
+
+/// Origin of a one-click quoted reply snippet staged above the chat composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteSourceKind {
+  UserMessage,
+  AssistantMessage,
+  CodeBlock,
+}
+
+impl QuoteSourceKind {
+  pub const fn badge_label(self, locale: Locale) -> &'static str {
+    match (self, locale) {
+      (Self::UserMessage, Locale::ZhCn) => "引用消息",
+      (Self::UserMessage, Locale::EnUs) => "User",
+      (Self::AssistantMessage, Locale::ZhCn) => "引用回答",
+      (Self::AssistantMessage, Locale::EnUs) => "Assistant",
+      (Self::CodeBlock, Locale::ZhCn) => "引用代码",
+      (Self::CodeBlock, Locale::EnUs) => "Code",
+    }
+  }
+}
+
+/// One removable quoted context pill attached to the next prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotedSnippet {
+  pub id: String,
+  pub kind: QuoteSourceKind,
+  pub lang: Option<String>,
+  pub content: String,
+}
+
+/// Truncate UTF-8 text cleanly at a character boundary for quote pills and structured prompts.
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+  let mut iter = input.chars();
+  let mut out = String::new();
+  for _ in 0..max_chars {
+    match iter.next() {
+      Some(ch) => out.push(ch),
+      None => return out,
+    }
+  }
+  if iter.next().is_some() {
+    out.push('…');
+  }
+  out
+}
+
+/// Compact single-line summary shown inside a removable composer quote pill.
+pub fn quote_preview_excerpt(snippet: &QuotedSnippet) -> String {
+  let collapsed = snippet
+    .content
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
+  truncate_chars(&collapsed, 72)
+}
+
+/// Prepend structured Markdown quote blocks ahead of the user's reply prompt.
+pub fn format_quoted_prompt(quotes: &[QuotedSnippet], user_text: &str, locale: Locale) -> String {
+  if quotes.is_empty() {
+    return user_text.to_string();
+  }
+  let mut blocks = Vec::with_capacity(quotes.len() + 1);
+  for q in quotes {
+    let trimmed = q.content.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    match q.kind {
+      QuoteSourceKind::CodeBlock => {
+        let lang = q.lang.as_deref().unwrap_or("").trim();
+        let body = truncate_chars(trimmed, 3000);
+        let header = match (locale, lang.is_empty()) {
+          (Locale::ZhCn, false) => format!("> 引用代码块（{lang}）："),
+          (Locale::ZhCn, true) => "> 引用代码块：".to_string(),
+          (Locale::EnUs, false) => format!("> Quoted code ({lang}):"),
+          (Locale::EnUs, true) => "> Quoted code:".to_string(),
+        };
+        blocks.push(format!("{header}\n```{lang}\n{body}\n```"));
+      }
+      QuoteSourceKind::UserMessage | QuoteSourceKind::AssistantMessage => {
+        let header = match (q.kind, locale) {
+          (QuoteSourceKind::UserMessage, Locale::ZhCn) => "> 引用用户消息：",
+          (QuoteSourceKind::UserMessage, Locale::EnUs) => "> Quoted user message:",
+          (QuoteSourceKind::AssistantMessage, Locale::ZhCn) => "> 引用助手回复：",
+          (QuoteSourceKind::AssistantMessage, Locale::EnUs) => "> Quoted assistant reply:",
+          (QuoteSourceKind::CodeBlock, _) => "> Quoted:",
+        };
+        let body = truncate_chars(trimmed, 1600);
+        let quoted_lines: String = body
+          .lines()
+          .map(|line| format!("> {line}"))
+          .collect::<Vec<_>>()
+          .join("\n");
+        blocks.push(format!("{header}\n{quoted_lines}"));
+      }
+    }
+  }
+  let trimmed_user = user_text.trim();
+  if !trimmed_user.is_empty() {
+    blocks.push(trimmed_user.to_string());
+  }
+  blocks.join("\n\n")
+}
+
+/// Removable quote-reply context capsules rendered directly above the composer textarea.
+#[component]
+pub fn QuotedSnippetsDock(
+  quotes: Vec<QuotedSnippet>,
+  on_remove: EventHandler<String>,
+  on_clear: EventHandler<()>,
+) -> Element {
+  let locale = try_use_context::<AppState>()
+    .map(|s| (s.locale)())
+    .unwrap_or(Locale::ZhCn);
+  if quotes.is_empty() {
+    return rsx! {};
+  }
+  let count = quotes.len();
+  rsx! {
+    div { class: "rounded-md border border-primary/25 bg-primary/5 p-2 space-y-1.5",
+      div { class: "flex items-center justify-between gap-2 text-[11px] text-muted-foreground",
+        span { class: "font-medium text-foreground",
+          if locale == Locale::EnUs {
+            "Quoted context ({count})"
+          } else {
+            "引用回复上下文 ({count})"
+          }
+        }
+        if count >= 2 {
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| on_clear.call(()),
+            {locale.pick("清空引用", "Clear Quotes")}
+          }
+        }
+      }
+      div { class: "flex flex-wrap gap-1.5",
+        for q in quotes {
+          {
+            let qid = q.id.clone();
+            let excerpt = quote_preview_excerpt(&q);
+            let badge = match (&q.kind, q.lang.as_deref()) {
+              (QuoteSourceKind::CodeBlock, Some(l)) if !l.trim().is_empty() => {
+                format!("{} · {}", q.kind.badge_label(locale), l.trim())
+              }
+              _ => q.kind.badge_label(locale).to_string(),
+            };
+            rsx! {
+              div {
+                key: "{q.id}",
+                class: "inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs",
+                Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs, class: "shrink-0",
+                  "{badge}"
+                }
+                span { class: "truncate max-w-[320px] text-foreground/90 dsh-mono text-[11px]", title: "{excerpt}",
+                  "{excerpt}"
+                }
+                button {
+                  r#type: "button",
+                  class: "shrink-0 rounded px-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground",
+                  "aria-label": locale.pick("移除引用", "Remove quote"),
+                  onclick: move |_| on_remove.call(qid.clone()),
+                  "✕"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn formats_structured_quote_prompts_for_messages_and_code_blocks() {
+    let quotes = vec![
+      QuotedSnippet {
+        id: "q1".to_string(),
+        kind: QuoteSourceKind::AssistantMessage,
+        lang: None,
+        content: "Line one\nLine two".to_string(),
+      },
+      QuotedSnippet {
+        id: "q2".to_string(),
+        kind: QuoteSourceKind::CodeBlock,
+        lang: Some("rust".to_string()),
+        content: "fn add(a: i32, b: i32) -> i32 { a + b }".to_string(),
+      },
+    ];
+
+    let zh = format_quoted_prompt(&quotes, "请帮我优化这段实现", Locale::ZhCn);
+    assert!(zh.contains("> 引用助手回复：\n> Line one\n> Line two"));
+    assert!(zh.contains("> 引用代码块（rust）：\n```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```"));
+    assert!(zh.ends_with("请帮我优化这段实现"));
+
+    let en = format_quoted_prompt(&quotes, "Please optimize this", Locale::EnUs);
+    assert!(en.contains("> Quoted assistant reply:\n> Line one\n> Line two"));
+    assert!(en.contains("> Quoted code (rust):\n```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```"));
+    assert!(en.ends_with("Please optimize this"));
+    assert!(!en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    assert_eq!(format_quoted_prompt(&[], "plain", Locale::EnUs), "plain");
+  }
+}

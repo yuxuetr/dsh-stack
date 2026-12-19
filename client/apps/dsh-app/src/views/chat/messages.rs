@@ -22,6 +22,7 @@ use crate::state::{AppState, BannerKind};
 use crate::transcript::{
   StreamingDraft, ToolCallView, TranscriptEntry, format_arguments_pretty,
 };
+use crate::views::chat::composer::QuoteSourceKind;
 use crate::views::subagents::WorkflowRunCard;
 
 #[component]
@@ -34,6 +35,7 @@ pub(super) fn TranscriptEntryRow(
   #[props(default)] on_scrolled_into_view: Option<EventHandler<()>>,
   #[props(default = false)] can_rewind: bool,
   #[props(default)] on_rewind: Option<EventHandler<(String, String)>>,
+  #[props(default)] on_quote: Option<EventHandler<(QuoteSourceKind, Option<String>, String)>>,
   on_open_file: EventHandler<String>,
   on_open_diff: EventHandler<(u64, usize, String)>,
   on_open_subagent: EventHandler<(String, String)>,
@@ -83,12 +85,19 @@ pub(super) fn TranscriptEntryRow(
       } else {
         None
       };
+      let quote_user_cb = on_quote.map(|handler| {
+        let raw_q = text.clone();
+        EventHandler::new(move |()| {
+          handler.call((QuoteSourceKind::UserMessage, None, raw_q.clone()));
+        })
+      });
       rsx! {
         UserMessageBubble {
           text,
           attachments,
           can_rewind: rewind_cb.is_some(),
           on_rewind: rewind_cb,
+          on_quote: quote_user_cb,
         }
       }
     }
@@ -145,7 +154,14 @@ pub(super) fn TranscriptEntryRow(
 
             if !text.trim().is_empty() {
               div { class: "rounded-lg border border-border bg-card px-4 py-3 text-sm text-foreground",
-                MarkdownView { content: text.clone() }
+                MarkdownView {
+                  content: text.clone(),
+                  on_quote_code: on_quote.map(|handler| {
+                    EventHandler::new(move |(lang, code): (Option<String>, String)| {
+                      handler.call((QuoteSourceKind::CodeBlock, lang, code));
+                    })
+                  }),
+                }
               }
             }
 
@@ -154,7 +170,7 @@ pub(super) fn TranscriptEntryRow(
             }
           }
 
-          if usage.is_some() || message_id.is_some() {
+          if usage.is_some() || message_id.is_some() || !text.trim().is_empty() {
             MessageFooter { class: "flex flex-wrap items-center justify-between gap-2 text-[11px]",
               div { class: "flex items-center gap-2 dsh-mono",
                 if let Some(u) = usage {
@@ -169,26 +185,44 @@ pub(super) fn TranscriptEntryRow(
               {
                 let has_text_for_copy = !text.trim().is_empty();
                 let raw_md_copy = text.clone();
+                let raw_md_quote = text.clone();
                 rsx! {
                   if has_text_for_copy {
-                    button {
-                      r#type: "button",
-                      title: locale.pick("复制原始 Markdown", "Copy raw Markdown"),
-                      class: "rounded px-1.5 py-0.5 whitespace-nowrap shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground",
-                      onclick: move |_| {
-                        let payload = raw_md_copy.clone();
-                        spawn(async move {
-                          if clipboard::copy_text(payload).await.is_ok() {
-                            copied_md.set(true);
-                          }
-                        });
-                      },
-                      if copied_md() {
-                        if locale == Locale::EnUs { "✓ Copied MD" } else { "✓ 已复制 MD" }
-                      } else if locale == Locale::EnUs {
-                        "Copy Markdown"
-                      } else {
-                        "复制 Markdown"
+                    div { class: "flex items-center gap-1.5",
+                      if let Some(quote_handler) = on_quote {
+                        button {
+                          r#type: "button",
+                          title: locale.pick("引用此助手回复", "Quote this assistant reply"),
+                          class: "rounded px-1.5 py-0.5 whitespace-nowrap shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground",
+                          onclick: move |_| {
+                            quote_handler.call((
+                              QuoteSourceKind::AssistantMessage,
+                              None,
+                              raw_md_quote.clone(),
+                            ));
+                          },
+                          {locale.pick("引用回复", "Quote")}
+                        }
+                      }
+                      button {
+                        r#type: "button",
+                        title: locale.pick("复制原始 Markdown", "Copy raw Markdown"),
+                        class: "rounded px-1.5 py-0.5 whitespace-nowrap shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground",
+                        onclick: move |_| {
+                          let payload = raw_md_copy.clone();
+                          spawn(async move {
+                            if clipboard::copy_text(payload).await.is_ok() {
+                              copied_md.set(true);
+                            }
+                          });
+                        },
+                        if copied_md() {
+                          if locale == Locale::EnUs { "✓ Copied MD" } else { "✓ 已复制 MD" }
+                        } else if locale == Locale::EnUs {
+                          "Copy Markdown"
+                        } else {
+                          "复制 Markdown"
+                        }
                       }
                     }
                   }
@@ -488,6 +522,7 @@ pub fn UserMessageBubble(
   attachments: Vec<String>,
   #[props(default = false)] can_rewind: bool,
   #[props(default)] on_rewind: Option<EventHandler<()>>,
+  #[props(default)] on_quote: Option<EventHandler<()>>,
 ) -> Element {
   let locale = try_use_context::<AppState>()
     .map(|s| (s.locale)())
@@ -550,6 +585,17 @@ pub fn UserMessageBubble(
           }
         }
         MessageFooter { class: "justify-end gap-2",
+          if !raw_for_copy.trim().is_empty()
+            && let Some(quote_handler) = on_quote
+          {
+            button {
+              r#type: "button",
+              class: "rounded px-1.5 py-0.5 whitespace-nowrap shrink-0 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground",
+              title: locale.pick("引用此消息回复", "Quote this message"),
+              onclick: move |_| quote_handler.call(()),
+              {locale.pick("引用回复", "Quote")}
+            }
+          }
           if !raw_for_copy.trim().is_empty() {
             button {
               r#type: "button",
