@@ -32,15 +32,18 @@ flowchart LR
     Core["DSH Cordis Host Core\n(Agent Loop, Sandbox, Sessions v4, MCP, Skills)"]
     Workstation["Cloud Workstation\n(Rust/TS/Python Toolchains, Host LSP, Headless Chromium)"]
     Relay["notification-relay\n(Feishu / Telegram / Bark / HMAC + RFC 8291 Web Push)"]
+    Bridge["session-handoff & desktop-bridge\n(60s QR Pairing + Outbound WSS /rc Relay)"]
   end
 
   Desktop -->|Bearer + WSS| Proxy
+  Desktop -.->|Outbound WSS /api/bridge/agent| Proxy
   PWA -->|Same-Origin Cookie + WSS| Proxy
-  Mobile -->|Bearer + WSS| Proxy
+  Mobile -->|Bearer + WSS + /api/bridge/mux| Proxy
   TUI -->|Bearer + WSS| Proxy
   Proxy --> Auth --> Gateway --> Core
   Core --- Workstation
   Core --> Relay
+  Gateway --- Bridge
 ```
 
 ---
@@ -49,10 +52,10 @@ flowchart LR
 
 | Target | Entry / Artifact | Key Capabilities |
 | :--- | :--- | :--- |
-| **Headless Server** | `server/Dockerfile` + `docker-compose.yml` | Clientless DSH Cordis Host (strips 60+ browser UI plugins), Linux `bubblewrap` + `Landlock` sandbox, Rust/TS/Python toolchains + Host LSP (`DSH_ENABLE_LSP=1`), persistent Zsh + Starship (`INSTALL_ZSH_STARSHIP=1`, `sync-shell-config.sh`), opt-in Playwright Chromium (`DSH_ENABLE_BROWSER=1`), opt-in Forge PR/MR Host (`DSH_ENABLE_FORGE=1`, `gh` + `glab` + enterprise CA bundle), read-only `/api/git/*`, opt-in Feishu/Lark & QQ two-way IM Host (`DSH_ENABLE_IM=1`, `imConnector/*`), opt-in pure-Host experimental suite (`DSH_ENABLE_EXPERIMENTAL=1`) & SSH remote execution hosts (`DSH_ENABLE_EXEC_HOST=1`), online SQLite backup & rollback |
-| **macOS Desktop** | `DSH Desktop.app` & `.dmg` | Native fullsize unified titlebar, bilingual AppKit menu bar & tray icon, minimize-to-tray, Dock badge/bounce, optional macOS Keychain (`dev.dshstack.desktop`), resizable 3-pane workbench, `⌘K` command palette, Local-First project files/editing/Git/PR (`gh`/`glab`), globally persistent local PTY (`zsh`/Starship) + collapsible bottom Quick Terminal (`⌃\``), CoreText Nerd Font & iTerm2/Terminal.app sync, optional loopback Local Agent (`127.0.0.1`) |
-| **Web (WASM) PWA** | Same-origin hosted by `dsh-server` | `HttpOnly; SameSite=Strict; Secure` device-bound session cookies, installable standalone PWA (`manifest.webmanifest` + `sw.js`), zero-`eval` `web-sys` `PushManager` Web Push notifications |
-| **iOS** | Simulator (`run-ios-sim.sh`) & Physical (`run-ios-device.sh`) | Custom `DshSceneDelegate` bridge for modern iOS SDKs, safe-area `< 768px` bottom tab bar, foreground-resume fast reconnect, `xcrun devicectl` physical-device deployment |
+| **Headless Server** | `server/Dockerfile` + `docker-compose.yml` | Clientless DSH Cordis Host (strips 60+ browser UI plugins), Linux `bubblewrap` + `Landlock` sandbox, Rust/TS/Python toolchains + Host LSP (`DSH_ENABLE_LSP=1`), persistent Zsh + Starship (`INSTALL_ZSH_STARSHIP=1`, `sync-shell-config.sh`), opt-in Playwright Chromium (`DSH_ENABLE_BROWSER=1`), opt-in Forge PR/MR Host (`DSH_ENABLE_FORGE=1`, `gh` + `glab` + enterprise CA bundle), read-only `/api/git/*`, opt-in Feishu/Lark & QQ two-way IM Host (`DSH_ENABLE_IM=1`, `imConnector/*`), opt-in pure-Host experimental suite (`DSH_ENABLE_EXPERIMENTAL=1`) & SSH remote execution hosts (`DSH_ENABLE_EXEC_HOST=1`), built-in `session-handoff` (60s single-use mobile pairing & zero-scan takeover) & `desktop-bridge` (`DSH_ENABLE_BRIDGE=1` outbound WSS Mac remote control relay), online SQLite backup & rollback |
+| **macOS Desktop** | `DSH Desktop.app` & `.dmg` | Native fullsize unified titlebar, bilingual AppKit menu bar & tray icon, minimize-to-tray, Dock badge/bounce, optional macOS Keychain (`dev.dshstack.desktop`), resizable 3-pane workbench, `⌘K` command palette, Local-First project files/editing/Git/PR (`gh`/`glab`), globally persistent local PTY (`zsh`/Starship) + collapsible bottom Quick Terminal (`⌃\``), CoreText Nerd Font & iTerm2/Terminal.app sync, optional loopback Local Agent (`127.0.0.1`), `/handoff` mobile takeover & `/rc` outbound remote-control bridge (optional `caffeinate -i`) |
+| **Web (WASM) PWA** | Same-origin hosted by `dsh-server` | `HttpOnly; SameSite=Strict; Secure` device-bound session cookies, installable standalone PWA (`manifest.webmanifest` + `sw.js`), zero-`eval` `web-sys` `PushManager` Web Push notifications, bridged desktop node discovery & control |
+| **iOS** | Simulator (`run-ios-sim.sh`) & Physical (`run-ios-device.sh`) | Custom `DshSceneDelegate` bridge (including `dsh://` deep links & IME-safe inputs), mobile-slimmed 5-tab navigation (`Chat | Files | Tasks | Nodes | Settings`) hiding Docker PTY in favor of unified Tasks & Agent delegation, zero-scan `/handoff` banner + 60s QR/link pairing, one-tap Mac desktop remote control, foreground-resume fast reconnect, `xcrun devicectl` deployment |
 | **Android** | Arm64 Release APK (`build-android.sh`) | Pure CLI toolchain (`cmdline-tools` + NDK 27 + Temurin JDK 17, no Android Studio required), unified bundle ID `dev.dshstack.desktop`, `adb install -r` support |
 | **Terminal CLI / TUI** | `dsh-tui` | Shares `~/.config/dsh-client/hosts.json` + Keychain; headless commands (`health`, `sessions`, `search`, `ask`, `export`) and full-screen interactive `ratatui` TUI with live approval popups |
 
@@ -67,6 +70,10 @@ flowchart LR
   - Unified **Messages & Bots** center combining outbound Webhook / Web Push notifications with live `imConnector/*` two-way Feishu/Lark & QQ bot management (pure-Rust SVG QR provisioning, credentials onboarding, user/chat allowlists, Agent Preset/Model/cwd bindings, and one-click readiness diagnostics).
   - Integrated Workspace Code Hub (**Files | Git | PR / MR**) with **Local-First & Remote Server** switching: browse/search/rich-preview & lightweight inline edit (`⌘S` with optimistic version lock, atomic write & disk change detection) for local Mac projects (`⌘O`), pure-Rust topological `<svg>` multi-branch commit graphs, Unified/Split diffs, local Git Stage/Unstage/branch switch/Fetch/Pull (`--ff-only`) & AI commit-message drafting, local `gh` / `glab` PR/MR review (inheriting local VPN/CA certs), plus opt-in server-side Forge PR/MR review for GitHub, GHES, GitLab.com, and self-managed HTTPS GitLab.
   - Interactive ANSI/VT100 24-bit TrueColor virtual terminal (`terminal/attach`) + globally persistent Desktop local PTY (`openpty` inheriting local `zsh` & Starship, surviving navigation/tab switches) + collapsible bottom Quick Local Terminal drawer (`⌃\``), `OSC 7` dynamic `cd` directory tracking, `DEC ?2004` bracketed paste, debounced `onresize` auto-Fit, 60fps frame coalescing & O(1) memoized scrollback rows, 9 built-in color palettes + CoreText Nerd Font resolution + one-click macOS iTerm2 / Terminal.app sync & `.itermcolors` import, one-click handoff to iTerm2 / Terminal.app, optional loopback-only Local Agent node (`127.0.0.1:23081`, `local-agent.sh`), background jobs (`job/follow`), Schedules (`schedule/*`), and Extensions hub.
+  - **Desktop ↔ Mobile Capability Separation, `/handoff`, & Remote Mac Control (`/rc`)**:
+    - Form-factor capability gating (`platform.rs`): Desktop keeps the full IDE workbench (interactive PTY, local editing, drag-and-drop split panes, raw settings), while Mobile trims down to a focused 5-tab navigation (`Chat | Files | Tasks | Nodes | Settings`), read-only single-column Unified Diff & portrait document viewing, unified Schedules + Background Jobs monitoring, and collapsed advanced settings.
+    - Zero-typing pairing & session handoff (`session-handoff` + `/handoff`): Desktop publishes a short-TTL handoff and a 60-second single-use pairing code (no permanent token in QR/URL; redeems into a revocable per-device SHA-256 token via `dsh://pair?...` deep link or Nodes paste card), while already-connected phones get an instant zero-scan takeover banner.
+    - Outbound WSS Remote Desktop Control (`desktop-bridge` + `/rc`): Mac `Local Agent` stays strictly loopback-bound (`127.0.0.1:23081`) and opens an authenticated outbound WSS tunnel (`desktop-bridge-agent.mjs`, default 4h TTL, optional `caffeinate -i`, auto-disconnect on app quit) to your `dsh-server` without exposing any public Mac IP or occupying the iOS VPN slot; phones discover online Mac nodes automatically and transparently proxy all 100+ HTTP RPCs & `/api/remote.mux` streams into your local Mac workspace.
 - **Hardened Self-Hosting & Security**:
   - Container binds strictly to loopback (`127.0.0.1:23080->3080`) behind a Host/Origin trust fence (`DSH_TRUSTED_HOSTS`).
   - Per-device revocable tokens stored as SHA-256 digests only (`auth-tokens.json`), immediate single-device revocation (both Bearer and Web Cookie, zero restart), and redacted JSONL auth audit logs (`auth-audit.jsonl`).
@@ -108,8 +115,10 @@ dsh-stack/
 │   │   └── plugins/
 │   │       ├── api-server-runtime/ # Same-origin PWA hosting, /api/git/*, /api/workspace.clone, /api/ops/status
 │   │       ├── static-token-auth/  # Multi-device SHA-256 auth + HttpOnly Cookie + audit log
-│   │       └── notification-relay/ # Multi-channel Webhooks + pure-Node RFC 8291 Web Push
-│   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh, sync-shell-config.sh, local-agent.sh
+│   │       ├── notification-relay/ # Multi-channel Webhooks + pure-Node RFC 8291 Web Push
+│   │       ├── session-handoff/    # Short-TTL /handoff signaling & 60s single-use pairing codes
+│   │       └── desktop-bridge/     # Zero-dep RFC 6455 outbound WSS reverse relay (/api/bridge/*)
+│   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh, sync-shell-config.sh, local-agent.sh, desktop-bridge-agent.mjs
 │   └── tests/                      # Node built-in test suite (node --test)
 └── client/                         # Rust Workspace (Edition 2024, MSRV 1.88)
     ├── crates/dsh-client-rs/       # Native + WASM Typert HTTP & WS Mux protocol library

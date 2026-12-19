@@ -32,15 +32,18 @@ flowchart LR
     Core["DSH Cordis Host 核心\n(Agent Loop / 沙箱 / Session v4 / MCP / Skills)"]
     Workstation["云端工作站\n(Rust/TS/Python 工具链 / Host LSP / 无头 Chromium)"]
     Relay["notification-relay\n(飞书 / Telegram / Bark / HMAC + RFC 8291 Web Push)"]
+    Bridge["session-handoff & desktop-bridge\n(60s 一次性扫码配对 + 出站 WSS /rc 远程桥接)"]
   end
 
   Desktop -->|Bearer + WSS| Proxy
+  Desktop -.->|出站 WSS /api/bridge/agent| Proxy
   PWA -->|同源 Cookie + WSS| Proxy
-  Mobile -->|Bearer + WSS| Proxy
+  Mobile -->|Bearer + WSS + /api/bridge/mux| Proxy
   TUI -->|Bearer + WSS| Proxy
   Proxy --> Auth --> Gateway --> Core
   Core --- Workstation
   Core --> Relay
+  Gateway --- Bridge
 ```
 
 ---
@@ -49,10 +52,10 @@ flowchart LR
 
 | 目标端 | 产物 / 入口 | 核心能力 |
 | :--- | :--- | :--- |
-| **无前端服务端** | `server/Dockerfile` + `docker-compose.yml` | 剥离 60+ 浏览器 UI 插件的纯 Host 运行时、Linux `bubblewrap` + `Landlock` 沙箱、Rust/TS/Python 工具链 + Host LSP（`DSH_ENABLE_LSP=1`）、持久化 Zsh + Starship（`INSTALL_ZSH_STARSHIP=1`、`sync-shell-config.sh`）、按需 Playwright 无头浏览器（`DSH_ENABLE_BROWSER=1`）、按需 Forge PR/MR 纯 Host 栈（`DSH_ENABLE_FORGE=1`，内置 `gh` + `glab` + 企业自签 CA 合并）、只读 `/api/git/*`、按需飞书/Lark 与 QQ 双向 IM 机器人 Host（`DSH_ENABLE_IM=1`，`imConnector/*`）、按需纯 Host 实验能力套件（`DSH_ENABLE_EXPERIMENTAL=1`）与 SSH 远程执行主机（`DSH_ENABLE_EXEC_HOST=1`）、在线 SQLite 备份与版本回滚 |
-| **macOS 桌面端** | `DSH Desktop.app` 与 `.dmg` | 透明一体化标题栏、双语 AppKit 原生菜单栏与系统托盘、关窗驻留托盘、Dock 角标与弹跳提醒、可选 macOS Keychain（`dev.dshstack.desktop`）、可拖拽三栏工作台、`⌘K` 全局命令面板、Local-First 本地项目浏览/轻量编辑/Git/本机 `gh`&`glab` PR 审查、全局保活本机 PTY（`zsh`/Starship）与底部快捷终端抽屉（`⌃\``）、CoreText Nerd Font 与 iTerm2/Terminal 配色字体同步、可选 `127.0.0.1` 本机 Agent 节点 |
-| **Web (WASM) PWA** | 由 `dsh-server` 同源托管 | 设备绑定 `HttpOnly; SameSite=Strict; Secure` 会话 Cookie、可安装全屏 PWA（`manifest.webmanifest` + `sw.js`）、零 `eval` `web-sys` `PushManager` 标准后台 Web Push |
-| **iOS** | Simulator（`run-ios-sim.sh`）与真机（`run-ios-device.sh`） | 适配新版 iOS SDK 的 `DshSceneDelegate` 桥接、`< 768px` 安全区底部导航栏、切回前台快连、`xcrun devicectl` 真机签名安装 |
+| **无前端服务端** | `server/Dockerfile` + `docker-compose.yml` | 剥离 60+ 浏览器 UI 插件的纯 Host 运行时、Linux `bubblewrap` + `Landlock` 沙箱、Rust/TS/Python 工具链 + Host LSP（`DSH_ENABLE_LSP=1`）、持久化 Zsh + Starship（`INSTALL_ZSH_STARSHIP=1`、`sync-shell-config.sh`）、按需 Playwright 无头浏览器（`DSH_ENABLE_BROWSER=1`）、按需 Forge PR/MR 纯 Host 栈（`DSH_ENABLE_FORGE=1`，内置 `gh` + `glab` + 企业自签 CA 合并）、只读 `/api/git/*`、按需飞书/Lark 与 QQ 双向 IM 机器人 Host（`DSH_ENABLE_IM=1`，`imConnector/*`）、按需纯 Host 实验能力套件（`DSH_ENABLE_EXPERIMENTAL=1`）与 SSH 远程执行主机（`DSH_ENABLE_EXEC_HOST=1`）、内置 `session-handoff`（60s 单次扫码配对与零扫码会话接力）与 `desktop-bridge`（`DSH_ENABLE_BRIDGE=1` 出站 WSS Mac 远程操控中继）、在线 SQLite 备份与版本回滚 |
+| **macOS 桌面端** | `DSH Desktop.app` 与 `.dmg` | 透明一体化标题栏、双语 AppKit 原生菜单栏与系统托盘、关窗驻留托盘、Dock 角标与弹跳提醒、可选 macOS Keychain（`dev.dshstack.desktop`）、可拖拽三栏工作台、`⌘K` 全局命令面板、Local-First 本地项目浏览/轻量编辑/Git/本机 `gh`&`glab` PR 审查、全局保活本机 PTY（`zsh`/Starship）与底部快捷终端抽屉（`⌃\``）、CoreText Nerd Font 与 iTerm2/Terminal 配色字体同步、可选 `127.0.0.1` 本机 Agent 节点、`/handoff` 推送会话到手机与 `/rc` 出站远程操控桥接（支持 `caffeinate -i` 防休眠） |
+| **Web (WASM) PWA** | 由 `dsh-server` 同源托管 | 设备绑定 `HttpOnly; SameSite=Strict; Secure` 会话 Cookie、可安装全屏 PWA（`manifest.webmanifest` + `sw.js`）、零 `eval` `web-sys` `PushManager` 标准后台 Web Push、在线桌面桥接节点一键接管 |
+| **iOS** | Simulator（`run-ios-sim.sh`）与真机（`run-ios-device.sh`） | 适配新版 iOS SDK 的 `DshSceneDelegate` 桥接（支持 `dsh://` 深链与防拼音 IME 干扰表单）、移动端瘦身 5 Tab 导航（`会话 \| 文件 \| 任务 \| 节点 \| 设置`，隐藏 Docker 交互终端并整合定时/后台任务）、零扫码 `/handoff` 顶栏接管与 60s 一次性配对码、一键远程接管 Mac 桌面会话、切回前台快连、`xcrun devicectl` 真机签名安装 |
 | **Android** | Arm64 Release APK（`build-android.sh`） | 纯命令行工具链（`cmdline-tools` + NDK 27 + Temurin JDK 17，免装 Android Studio）、统一包名 `dev.dshstack.desktop`、支持 `--install` 直接 `adb` 装机 |
 | **终端 CLI / TUI** | `dsh-tui` | 复用 `~/.config/dsh-client/hosts.json` 与 Keychain；支持无头子命令（`health`、`sessions`、`search`、`ask`、`export`）及全屏交互式 `ratatui` TUI（含工具审批弹窗） |
 
@@ -67,6 +70,10 @@ flowchart LR
   - 统一「消息与机器人」工作台：整合单向 Webhook / Web Push 推送通知与实时 `imConnector/*` 双向飞书/Lark 与 QQ 官方机器人管理（纯 Rust SVG 二维码扫码创建、凭证接入、用户/群聊白名单、默认 Agent Preset/Model/工作目录绑定与一键权限/发布就绪体检）。
   - 工作区三标签代码中心（**文件 | Git | PR / MR**）与 **Local-First 本机项目 / 远端工作区** 自由切换：`⌘O` 直接打开本地项目，支持轻量内联编辑（`⌘S` 乐观锁原子保存 + 2 秒磁盘变更刷新提示）、纯 Rust 拓扑泳道 `<svg>` 多分支提交图、Unified / Split 双栏 Diff、本地 Git 暂存/取消暂存/切分支/Fetch/Pull（`--ff-only`）与「AI 生成 Commit」，本地直调 `gh` / `glab` 审查 PR/MR（自动继承本机 VPN 与企业证书），并保留远端上游 Forge PR/MR 审查中心。
   - 交互式 ANSI/VT100 24 位真彩色虚拟终端（`terminal/attach`）+ 全局保活 Desktop 本机 PTY（切页/切标签不断连，完整继承本地 `zsh` / Starship）+ 底部可折叠快捷本机终端抽屉（`⌃\``）、`OSC 7` 动态 `cd` 目录同步、`DEC ?2004` 安全多行 Bracketed Paste、`onresize` 防抖自动 Fit、60fps 合帧与 O(1) 历史行记忆化渲染、9 套终端配色 + CoreText Nerd Font 自动解析 + macOS 一键同步 iTerm2 / Terminal 配色字体与 `.itermcolors` 导入、一键外跳 iTerm2 / Terminal、可选仅监听 `127.0.0.1` 的本机 Agent 节点（`local-agent.sh`）、后台任务流（`job/follow`）、自动化定时任务（`schedule/*`）与扩展中心。
+  - **桌面端与移动端能力分层、会话接力（`/handoff`）与远程操控 Mac（`/rc`）**：
+    - 客户端形态能力分层（`platform.rs`）：桌面端保留完整 IDE 级工作台（交互式终端、本地编辑、自由拖拽双分栏、底层配置）；移动端瘦身为高频 5 Tab 导航（`会话 | 文件 | 任务 | 节点 | 设置`），隐藏不适合手机手敲的 Docker PTY 并整合「定时任务 + 后台任务监控」，文件/Git/PR 聚焦只读竖屏阅读与单栏 Unified Diff，底层参数折叠至「高级设置（建议桌面端操作）」。
+    - 零手输配对与一键会话接力（`session-handoff` + `/handoff`）：桌面端输入 `/handoff` 或点击顶栏「转到手机」发布短 TTL 接力并签发 60 秒单次消费配对码（二维码/深链 `dsh://pair?...` 绝不含永久 Token，扫码或粘贴后原子换取可独立吊销的设备 SHA-256 Token）；已连同一云端节点的手机端无需扫码即可直接看到顶部「桌面端发来会话 [一键接管]」横幅。
+    - 出站 WSS 远程操控 Mac 桌面端（`desktop-bridge` + `/rc`）：Mac 本机 Agent 严格保持仅监听 `127.0.0.1:23081`，仅在显式开启 `/rc on` 或界面开关时由守护进程（`desktop-bridge-agent.mjs`，默认 4 小时自动断开、可选 `caffeinate -i` 防休眠不关锁屏、退出桌面端自动断开）向公网 `dsh-server` 建立认证出站 WSS 隧道——无需 Mac 公网 IP、不占用 iOS VPN 槽位（零代理冲突）；手机端自动发现在线 Mac 节点，一键切入即可透明复用 100+ RPC 与 `/api/remote.mux` 实时操控 Mac 本地项目会话。
 - **生产级自托管安全与运维**：
   - 容器仅映射宿主机回环 `127.0.0.1:23080->3080`，配合 Host/Origin 信任栅栏（`DSH_TRUSTED_HOSTS`），不暴露明文公网端口。
   - 多设备独立可吊销令牌（`auth-tokens.json` 仅存 SHA-256 摘要，绝不落盘明文），吊销单设备即刻同时失效其 Bearer 与 Web Cookie（免重启），附带脱敏 JSONL 认证审计日志（`auth-audit.jsonl`）。
@@ -108,8 +115,10 @@ dsh-stack/
 │   │   └── plugins/
 │   │       ├── api-server-runtime/ # 同源 PWA 托管、/api/git/*、/api/workspace.clone、/api/ops/status
 │   │       ├── static-token-auth/  # 多设备 SHA-256 鉴权 + HttpOnly Cookie + 审计日志
-│   │       └── notification-relay/ # 多通道 Webhook + 纯 Node RFC 8291 Web Push
-│   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh, sync-shell-config.sh, local-agent.sh
+│   │       ├── notification-relay/ # 多通道 Webhook + 纯 Node RFC 8291 Web Push
+│   │       ├── session-handoff/    # 短 TTL 会话接力信令与 60s 一次性扫码配对码
+│   │       └── desktop-bridge/     # 零外部依赖 RFC 6455 出站 WSS 反向桥接中继（/api/bridge/*）
+│   ├── scripts/                    # deploy-cu.sh, backup-cu.sh, manage-tokens.sh, configure-im.sh, sync-shell-config.sh, local-agent.sh, desktop-bridge-agent.mjs
 │   └── tests/                      # 服务端单元测试（node --test）
 └── client/                         # Rust Workspace（Edition 2024，MSRV 1.88）
     ├── crates/dsh-client-rs/       # Native + WASM 通用 Typert HTTP & WS Mux 协议库

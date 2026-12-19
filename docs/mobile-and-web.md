@@ -105,7 +105,7 @@ bash dsh-stack/client/scripts/run-ios-device.sh \
 
 真机打包细节说明：
 - **Wildcard 自动匹配与 Entitlements 展开**：脚本自动过滤已过期描述文件，优先匹配精确 Bundle ID、其次匹配前缀/全通配符（`<TeamID>.*`）且覆盖当前物理设备 UDID 的描述文件，并按 `DeveloperCertificates` SHA-1 指纹与 Keychain 开发证书精准配对；签名时自动把 `application-identifier` 与 `keychain-access-groups` 中的 `<TeamID>.*` 展开为 `<TeamID>.<BundleID>`，避免真机 `installd` 报 `InvalidEntitlements`。
-- **iOS 全出血图标与 `Info.plist` 规范化**：自动将 SVG 图标去透明边距渲染为不透明 1024×1024 PNG，经 `xcrun actool` 编译为 `Assets.car` 并合并 `CFBundleIcons`，同时补齐 `CFBundleDisplayName`、`UILaunchScreen`、`CFBundleSupportedPlatforms`（`iPhoneOS`）与 iOS 27 `DshSceneDelegate` 声明。
+- **iOS 全出血图标与 `Info.plist` 规范化**：自动将 SVG 图标去透明边距渲染为不透明 1024×1024 PNG，经 `xcrun actool` 编译为 `Assets.car` 并合并 `CFBundleIcons`，同时补齐 `CFBundleDisplayName`、`UILaunchScreen`、`CFBundleSupportedPlatforms`（`iPhoneOS`）、`CFBundleURLTypes`（注册 `dsh://` 配对深链，由 `ios_scene.rs` `scene:openURLContexts:` 与冷启动 `URLContexts` 接管）及 iOS 27 `DshSceneDelegate` 声明。
 
 > 免证书日常替代方案：在 iPhone Safari 打开你的 DSH Server HTTPS 站点（如 `https://dsh.example.com`）→ 分享 → 「添加到主屏幕」，即可作为全屏独立 PWA 使用，同样享有 `< 768px` 底部安全区导航栏、44px 触控弹窗与 iOS 16.4+ 标准 Web Push 推送通知。
 
@@ -196,7 +196,14 @@ dsh-tui
 - **高频对话控制**：LLM 自动会话标题实时同步、按消息回退重发（Rewind）、右侧工作台独立支线问答（Sidechat，空支线关闭自动归档）、Git Worktree 分支与隔离状态徽章。
 - **渲染与长会话性能**：纯 Rust 零 `eval` / 零 `innerHTML` 的 GFM Markdown、语法高亮、LaTeX → MathML 数学公式、Mermaid 结构化图表与源码切换、一键复制原始 Markdown、图片全屏灯箱放大及超长会话分段窗口渲染（默认 80 条按需展开 + 大纲跳转自动扩窗）。
 - **只读运维与工作站能力面板**：「服务器」页连接后自动展示 `GET /api/ops/status` 磁盘使用率、最近备份 SHA-256 状态、脱敏设备 Token 列表、近期认证审计摘要与云端工作站能力徽章（Rust/TS/Python LSP、Chromium、IM、工具链；所有凭证写操作严格保持 SSH-only）。
-- **移动端小屏深度适配（`< 768px`）**：提供 5 项固定底部安全区 Tab 导航栏（≥52px 触控高度、待审批数字角标、服务器连接状态点）、44px 触控友好的审批/提问底部操作按钮组、表格/代码块/Mermaid/Diff 横向滚动隔离、紧凑输入区与 `touch-action: manipulation` 零双击延迟；浏览器/PWA 端内置零 `eval` `PushManager` Web Push 订阅与 Service Worker 通知点击唤醒。
+- **移动端小屏能力分层与体验瘦身（`platform.rs`，`< 768px` / Mobile）**：
+  - 底部固定安全区 5 Tab 导航调整为 **会话 | 文件 | 任务 | 节点 | 设置**（≥52px 触控高度、待审批数字角标、连接状态点）；
+  - 移动端默认隐藏不适合手机手敲的交互式 Docker PTY（Desktop 与宽屏 Web 全功能终端不受影响），在「任务」页统一整合自动化定时任务（Schedules）与只读后台任务监控（Jobs 日志流 / 一键强杀），日常命令执行直接交给 Agent 代劳；
+  - 移动端「文件 / Git / PR」聚焦只读竖屏文档/Markdown/PDF 阅读与单栏 Unified Diff 审阅（关闭本机写编辑、拖拽与双分栏对照）；「设置」主屏直出「外观主题 / 界面语言 / 发送快捷键 / 消息与机器人」，将供应商底层参数与原始 JSON 命名空间折叠至「高级设置（建议桌面端操作）」；
+  - 表单 URL 与单行命令输入内置 `autocapitalize="none"` / `autocorrect="off"` / `spellcheck="false"`，避免 iOS 中文拼音 IME 吞字或抢光标；浏览器/PWA 端内置零 `eval` `PushManager` Web Push 订阅与 Service Worker 通知点击唤醒。
+- **桌面端 ↔ 移动端无缝接力（`/handoff`）与远程操控 Mac（`/rc`）**：
+  - **一键转到手机（`/handoff` / `/mobile`）**：桌面端对话输入框执行 `/handoff` 或点击顶栏「转到手机」按钮，即发布短 TTL 接力并展示 60 秒单次消费配对二维码（纯 Rust SVG）与 `dsh://pair?server=...&code=...&handoff=...` 复制链接（不含永久 Token）；已连同一云端节点的手机端无需扫码即可直接弹出顶部「桌面端发来会话 [一键接管]」横幅，新手机扫码或到「节点」页粘贴链接即可零手输配对并直达会话。
+  - **远程操控 Mac 本机项目（`/rc [on|off|status]`）**：在桌面端「服务器 → 本机 Agent」卡片打开远程控制开关或在对话中输入 `/rc on`（可选勾选防空闲休眠 `caffeinate -i`，默认 4 小时自动断开，退出桌面端自动清理），Mac 主动建立加密出站 WSS 隧道至公网 `dsh-server`；手机端「节点」页与侧边栏自动发现在线桌面节点（`🖥 <Mac 名称> · 在线`），一键切入即可实时对话、审批本机工具调用与浏览 Mac 代码/Diff，随时点顶栏「云端」胶囊切回云端工作站；若在桌面端连着本机 Agent 执行 `/handoff`，手机接管时还会自动切入该 Mac 桥接节点并打开对应本机项目会话。
 - **终端增强（主题 / Nerd Font / 全局保活本机 PTY / 底部快捷抽屉 / 外部原生终端）**：「终端与任务」页内置 9 套终端配色预设、CoreText Nerd Font 字体家族自动解析与字号/行高调节（持久化至 `hosts.json`），`VtScreen` 支持双宽 CJK/Emoji 与组合字符对齐、ITU 冒号 TrueColor、`CSI 6n`/`OSC 10/11` 自动应答、`OSC 7` 动态 `cd` 目录追踪、`DEC ?2004` 安全多行 Bracketed Paste、`onresize` 防抖自动 Fit，以及 60fps 合帧与 O(1) 记忆化回滚行渲染；macOS Desktop 本机 PTY 由全局 `AppState` 保活（切换页面或标签不断连），支持随时按 `⌃\``（或点击顶栏 `>_`）在底部展开/折叠「快捷本机终端抽屉」，并支持一键导入 iTerm2 / Terminal.app 配色字体及外跳直连。
 - **Local-First 本地项目闭环与可选本机 Agent 节点**：桌面端「文件」页默认优先进入「本机项目 (Local)」（支持 `⌘O` 原生文件夹选择器与多项目切换，不强制连接远端服务器）：
   - **本地文件浏览与轻量编辑**：复用统一富预览引擎，支持 ≤1 MiB 文本文件内联编辑、`⌘S` 乐观锁原子保存与 2 秒磁盘外部变更刷新提示；

@@ -173,7 +173,7 @@ ssh "${DSH_REMOTE_HOST}" "docker ps --filter name=dsh-server"
 
 ## 9. 可选纯 Host 侧 IM 机器人遥控（飞书 / Lark、QQ 与 Telegram）
 
-`dsh-stack/server/profile/im-connector.patch.yml` 提供 **默认关闭（opt-in）** 的纯 Host 侧 IM 叠加层，严格排除浏览器面板 `im-connector-ui`（`@deepseek-ai/dsh-client-ui-im-connector`），且将 IM 请求隔离在独立 `isolate: { http: im }` 域中，不影响主服务端默认 HTTP/Agent 运行时。
+`dsh-stack/server/profile/im-connector.patch.yml` 提供 **默认关闭（opt-in）** 的纯 Host 侧 IM 叠加层（仅挂载纯 Host 入口 `@deepseek-ai/dsh-client-ui-im-connector`，绝不加载浏览器 `./client` 前端模块），且将 IM 请求隔离在独立 `isolate: { http: im }` 域中，不影响主服务端默认 HTTP/Agent 运行时。
 
 ### 9.1 启用与回滚开关
 
@@ -275,7 +275,7 @@ bash dsh-stack/scripts/verify-upstream-compat.sh --fast
 
 ---
 
-## 9. 启用 Forge PR / MR 审查中心与企业私有 HTTPS GitLab
+## 13. 启用 Forge PR / MR 审查中心与企业私有 HTTPS GitLab
 
 服务端默认关闭 Forge 栈以保持精简；按需在 `/data/dsh-server/.env` 开启即可统一支持 **GitHub.com**、**GitHub Enterprise Server**、**GitLab.com** 与 **企业自部署 HTTPS GitLab**（含自定义端口 `host:port` 与多级嵌套子组 `group/subgroup/repo`）：
 
@@ -301,7 +301,7 @@ docker exec -it dsh-server glab auth login --hostname gitlab.internal.example
 
 ---
 
-## 10. 远端交互终端 Zsh + Starship 持久化与配置同步
+## 14. 远端交互终端 Zsh + Starship 持久化与配置同步
 
 镜像默认通过 `ARG INSTALL_ZSH_STARSHIP=1` 预装 `zsh`、`zsh-autosuggestions`、`zsh-syntax-highlighting` 与静态 `starship` 二进制，`docker-compose.yml` 与 `entrypoint.sh` 自动持久化 `ZDOTDIR=/var/lib/dsh/shell`、`STARSHIP_CONFIG=/var/lib/dsh/shell/starship.toml`、`COLORTERM=truecolor` 并将默认交互 Shell 切为 `zsh`（不覆盖已有用户配置，同时保留 `bash` 可选）。
 
@@ -324,7 +324,7 @@ DSH_REMOTE_HOST=<your-ssh-host> bash dsh-stack/server/scripts/sync-shell-config.
 
 ---
 
-## 11. 本机回环 Agent 节点（仅 `127.0.0.1`，可选）
+## 15. 本机回环 Agent 节点（仅 `127.0.0.1`，可选）
 
 若希望 AI Agent 在本机直接读写、编译与测试 macOS 本地项目（同时保留云端 24×7 服务器处理后台长任务与手机端访问），可使用 `dsh-stack/server/scripts/local-agent.sh` 启动一个严格仅绑定 `127.0.0.1` 的本机 `dsh-api-server` 实例（数据与 0600 独立 Token 隔离保存在 `~/.local/share/dsh-local-agent/`）：
 
@@ -344,7 +344,7 @@ bash dsh-stack/server/scripts/local-agent.sh stop
 
 ---
 
-## 12. 启用双向 IM 机器人、实验能力套件与 SSH 远程执行主机
+## 16. 启用双向 IM 机器人、实验能力套件与 SSH 远程执行主机
 
 以下三类纯 Host 能力叠加层默认均为关闭态，可在 `/data/dsh-server/.env` 中按需独立开启（均不加载任何浏览器 `./client` 前端模块）：
 
@@ -367,3 +367,36 @@ DSH_ENABLE_EXEC_HOST=1
 ```
 
 > 启用后重启容器即可生效；客户端会自动探测服务端是否开启对应能力，未开启时 UI 入口自动隐藏，不产生报错。
+
+---
+
+## 17. 会话接力（`session-handoff`）与 Mac 远程控制桥接（`desktop-bridge`）
+
+`api-server.patch.yml` 默认挂载两项零第三方依赖纯 Host 协同插件（与 `dsh-stack/server/profile` 只读挂载热重载，免重建基础 Docker 镜像）：
+
+1. **会话接力与 60s 单次扫码配对（`session-handoff`）**：
+   - 在 `static-token-auth` 鉴权栅栏下提供 `POST /api/handoff/publish`、`GET /api/handoff/active`、`DELETE /api/handoff/:id` 与 `POST /api/handoff/pair-code`；
+   - 匿名端点 `POST /api/handoff/redeem` 施加 IP 滑动窗口限流（10 次/分钟）、SHA-256 恒定时间比对与严格单次消费，成功后签发独立可吊销设备 Token（`pair-*`）并以 `0600` 原子写入 `auth-tokens.json`（仅存 SHA-256 摘要，`static-token-auth` 自动热重载，支持随时通过 `manage-tokens.sh revoke` 吊销）；
+   - 发布接力时自动发出 `dsh-handoff/published` 通知事件，可经 `notification-relay` 同步推送至 Bark / 飞书 / Telegram / Web Push。
+2. **出站 WSS 桌面远程控制桥接（`desktop-bridge`）**：
+   - 受 `DSH_ENABLE_BRIDGE` 环境变量控制（`docker-compose.yml` 默认 `1`；设 `DSH_ENABLE_BRIDGE=0` 可彻底关闭所有 `/api/bridge/*` 路由）；
+   - Mac 端 `Local Agent` 始终严格绑定 `127.0.0.1:23081`，仅在显式开启远程控制时运行出站守护脚本 `desktop-bridge-agent.mjs` 主动连入 `wss://<your-domain>/api/bridge/agent`（无需 Mac 公网 IP、不占 iOS VPN 槽位，零代理冲突）：
+
+```bash
+# 查看桥接与本机 Agent 状态（JSON 输出，永不泄露 Token）
+bash dsh-stack/server/scripts/local-agent.sh bridge-status
+
+# 开启 Mac 远程控制桥接（Token 严格通过环境变量传递，绝不出现在命令行 argv；
+# 默认 4 小时自动过期断开，可选 --caffeinate 仅防空闲休眠不影响锁屏）
+DSH_BRIDGE_TOKEN="<relay-bearer-token>" \
+  bash dsh-stack/server/scripts/local-agent.sh bridge-start \
+    --relay-url https://dsh.example.com \
+    --node-name "My Mac" \
+    --ttl-seconds 14400 \
+    --caffeinate
+
+# 手动断开桥接（停止 Local Agent 或退出 DSH Desktop 也会自动断开）
+bash dsh-stack/server/scripts/local-agent.sh bridge-stop
+```
+
+> 安全约束：桥接代理转发至本机 Agent 时强制剥离客户端 `Authorization` / `Cookie` / `Host` 头并拦截 `..` 路径穿越；本机守护进程仅允许访问 `127.0.0.1` / `localhost` / `[::1]`，拒绝一切非回环目标地址。

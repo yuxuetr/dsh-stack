@@ -599,3 +599,26 @@ Typert 网关对 `payload.args` 做**严格键集合校验**（多键或缺失�
 | `execHostOption/listDirectories` | unary | `{ "handle": string, "path"?: string }` | `{ path, root, home, crumbs: ExecHostOptionDirectory[], directories: ExecHostOptionDirectory[], truncated }` |
 | `execHostOption/setSelection` | unary | `{ "sessionId": SessionId, "handle": string, "cwd": string }` | `{ host, cwd }` |
 | `execHostOption/clearSelection` | unary | `{ "sessionId": SessionId }` | `void`（切回服务端本机执行） |
+
+### 7.15 会话接力与 60s 单次配对路由（`session-handoff`，默认挂载于 `api-server.patch.yml`）
+
+> 所有 `/api/handoff/*` 读写端点均受 `static-token-auth` 鉴权保护（`auth: 'required'`），仅 `/api/handoff/redeem` 显式设为 `auth: 'none'` 并施加 IP 滑动窗口限流（10 次/分钟）、恒定时间 SHA-256 摘要比对与严格单次消费；二维码与深链（`dsh://pair?server=<url>&code=<code>&handoff=<id>`）绝不携带永久 Token。
+
+| Endpoint | 模式 | 请求 Body / 路径参数 | 返回值 |
+| :--- | :--- | :--- | :--- |
+| `POST /api/handoff/publish` | HTTP JSON（需鉴权） | `{ "sessionId", "title"?, "nodeId"?, "nodeName"?, "sourceDevice"?, "workspacePath"?, "ttlSeconds"? (60..3600, 默认 600), "notify"?: boolean }` | `{ ok: true, handoff: { id, sessionId, title, nodeId, nodeName, sourceDevice, workspacePath, createdAt, expiresAt } }`；可选发出 `dsh-handoff/published` 通知中继 |
+| `GET /api/handoff/active` | HTTP JSON（需鉴权） | — | `{ ok: true, handoffs: HandoffRecord[] }`（按创建时间倒序，自动清理过期记录） |
+| `DELETE /api/handoff/:id` | HTTP JSON（需鉴权） | 路径参数 `:id`（`ho_<hex>`） | `{ ok: true, deleted: boolean }` |
+| `POST /api/handoff/pair-code` | HTTP JSON（需鉴权） | `{ "label"?, "handoffId"?, "ttlSeconds"? (15..300, 默认 60) }` | `{ ok: true, code, label, handoffId, ttlSeconds, expiresAt }`（服务端仅存 `code` 的 SHA-256 摘要） |
+| `POST /api/handoff/redeem` | HTTP JSON（匿名 + 限流） | `{ "code", "deviceLabel"? }` | `{ ok: true, tokenId, label, bearerToken, handoff }`（立即销毁配对码，生成 `dsh_pair_*` 可独立吊销设备 Token 并以 `0600` 原子写入 `auth-tokens.json` SHA-256 摘要；重复消费返回 `401`） |
+
+### 7.16 出站 WSS 桌面远程控制桥接（`desktop-bridge`，`DSH_ENABLE_BRIDGE=1` 默认启用）
+
+> 零第三方依赖纯 Node RFC 6455 实现；Mac 本机 Agent 仍严格绑定 `127.0.0.1:23081`，由 `desktop-bridge-agent.mjs` 主动出站连入云端 `/api/bridge/agent`；转发 HTTP 时剥离客户端 `Authorization` / `Cookie` / `Host` 头并阻止 `..` 路径穿越；`dsh-client-rs` 通过 `ConnectionConfig::for_bridge_node` 透明复写 HTTP 前缀与 WS Mux 端点，零改动复用全部 100+ Typert RPC 与 `/api/remote.mux` 流。
+
+| Endpoint | 模式 | 鉴权与参数 | 行为与返回值 |
+| :--- | :--- | :--- | :--- |
+| `UPGRADE /api/bridge/agent` | WebSocket（需鉴权） | Query `nodeId`, `name`?, `platform`?, `workspace`?, `expiresAt`? | 桌面出站守护进程隧道；支持 `hello`/`welcome`、心跳 Ping/Pong、同 `nodeId` 单活无缝替换、断线自动摘除并清理挂起请求与下游 WS |
+| `GET /api/bridge/nodes` | HTTP JSON（需鉴权） | — | `{ ok: true, nodes: [{ nodeId, name, platform, workspace, connectedAt, lastSeenAt, expiresAt, activeStreams }] }`（脱敏只读） |
+| `ANY /api/bridge/proxy/:nodeId/*` | HTTP 透明代理（需鉴权） | 路径前缀 `/api/bridge/proxy/<nodeId>/<innerPath>` | 将 JSON RPC、Multipart 二进制、`POST /api/file-upload`、`/api/git/*`、`/api/changes.*` 与 `/healthz` 封装为隧道帧转发至桌面回环 Agent；节点离线返回 `503` |
+| `UPGRADE /api/bridge/mux` | WebSocket（需鉴权） | Query `node=<nodeId>` | 为手机 / Web 客户端建立透明 `/api/remote.mux` 双向帧中继（兼容原生 Bearer 与同源 Cookie）；节点离线时返回 `503` 或关闭连接（`1012`） |
