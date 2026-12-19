@@ -10,7 +10,9 @@ use dioxus_shadcn::{
   MessageContent, MessageFooter, MessageHeader, Spinner, SpinnerSize,
 };
 use dsh_client_rs::{
-  CommandResult, GoalProjection, GoalRef, MessageFeedbackItem, PlanModeProjection, PresentedFile,
+  CommandResult, CotTranslationRequest, CotTranslationSnapshot, GoalProjection, GoalRef,
+  MessageFeedbackItem, PlanModeProjection, PresentedFile, SessionAutoResumeDecision,
+  SessionAutoResumePreviousRun, SessionAutoResumeStatus, SessionAutoResumeView,
   WorkspaceChangesSummary, WorkspaceFileDiff,
 };
 
@@ -133,22 +135,9 @@ pub(super) fn TranscriptEntryRow(
             if let Some(reason) = reasoning
               && !reason.trim().is_empty()
             {
-              Collapsible { default_open: false, class: "rounded-md border border-border bg-muted/35 px-3 py-2",
-                CollapsibleTrigger { class: "w-full text-xs text-muted-foreground",
-                  span {
-                    if locale == Locale::EnUs {
-                      "Reasoning ({reason.chars().count()} chars)"
-                    } else {
-                      "思考过程 ({reason.chars().count()} 字)"
-                    }
-                  }
-                  span { class: "text-[11px] whitespace-nowrap shrink-0",
-                    if locale == Locale::EnUs { "Expand / Collapse" } else { "展开 / 收起" }
-                  }
-                }
-                CollapsibleContent { class: "pt-2 text-xs text-muted-foreground dsh-pre leading-relaxed",
-                  "{reason}"
-                }
+              ReasoningCollapsible {
+                session_id: session_id.clone(),
+                reasoning: reason,
               }
             }
 
@@ -1232,5 +1221,597 @@ pub fn GoalStatusBar(
         }
       }
     }
+  }
+}
+
+/// Split `text` into bounded chunks whose UTF-16 code unit count does not exceed `max_utf16_chars`
+/// (matching upstream `dsh-experimental-translator`'s UTF-16 `maxTextChars` limit).
+pub fn split_text_for_translation(text: &str, max_utf16_chars: usize) -> Vec<String> {
+  let limit = max_utf16_chars.max(2);
+  if text.is_empty() {
+    return Vec::new();
+  }
+  if text.encode_utf16().count() <= limit {
+    return vec![text.to_string()];
+  }
+  let mut out = Vec::new();
+  let mut current = String::new();
+  let mut current_u16 = 0usize;
+
+  for piece in text.split_inclusive('\n') {
+    let piece_u16 = piece.encode_utf16().count();
+    if piece_u16 <= limit {
+      if current_u16 > 0 && current_u16 + piece_u16 > limit {
+        out.push(std::mem::take(&mut current));
+        current_u16 = 0;
+      }
+      current.push_str(piece);
+      current_u16 += piece_u16;
+    } else {
+      if !current.is_empty() {
+        out.push(std::mem::take(&mut current));
+        current_u16 = 0;
+      }
+      for ch in piece.chars() {
+        let ch_u16 = ch.len_utf16();
+        if current_u16 > 0 && current_u16 + ch_u16 > limit {
+          out.push(std::mem::take(&mut current));
+          current_u16 = 0;
+        }
+        current.push(ch);
+        current_u16 += ch_u16;
+      }
+    }
+  }
+  if !current.is_empty() {
+    out.push(current);
+  }
+  out
+}
+
+/// Collapsible assistant reasoning block with optional one-click Host translation
+/// (`cotTranslation/{limits,translate}`). The translation button is automatically
+/// hidden when the server does not enable `cotTranslation`.
+#[component]
+pub fn ReasoningCollapsible(
+  session_id: String,
+  reasoning: String,
+  #[props(default = false)] default_open: bool,
+  #[props(default)] cot_limits_override: Option<CotTranslationSnapshot>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let cot_limits = cot_limits_override
+    .or_else(|| state.and_then(|s| s.snapshot.read().cot_translation.clone()));
+
+  let mut translated = use_signal(|| None::<String>);
+  let mut show_translated = use_signal(|| false);
+  let mut translating = use_signal(|| false);
+  let mut translate_error = use_signal(|| None::<String>);
+
+  let char_count = reasoning.chars().count();
+  let displayed_text = if show_translated() {
+    translated().unwrap_or_else(|| reasoning.clone())
+  } else {
+    reasoning.clone()
+  };
+
+  rsx! {
+    Collapsible { default_open, class: "rounded-md border border-border bg-muted/35 px-3 py-2",
+      CollapsibleTrigger { class: "w-full text-xs text-muted-foreground",
+        span {
+          if locale == Locale::EnUs {
+            "Reasoning ({char_count} chars)"
+          } else {
+            "思考过程 ({char_count} 字)"
+          }
+        }
+        span { class: "text-[11px] whitespace-nowrap shrink-0",
+          if locale == Locale::EnUs { "Expand / Collapse" } else { "展开 / 收起" }
+        }
+      }
+      CollapsibleContent { class: "pt-2 space-y-2",
+        if let Some(limits) = cot_limits {
+          {
+            let provider = limits.preferences.provider.clone();
+            let pref_lang = limits.preferences.target_language.clone();
+            let max_chars = limits.max_text_chars;
+            let sid = session_id.clone();
+            let src_text = reasoning.clone();
+            let has_translation = translated().is_some();
+            let showing_tr = show_translated();
+            rsx! {
+              div { class: "flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-1.5 text-[11px]",
+                div { class: "flex items-center gap-1.5 text-muted-foreground",
+                  if showing_tr {
+                    Badge {
+                      variant: BadgeVariant::Info,
+                      style: BadgeStyle::Soft,
+                      size: BadgeSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      if locale == Locale::EnUs { "Translated" } else { "已翻译" }
+                    }
+                  }
+                  span { class: "dsh-mono text-[10px]", "{provider}" }
+                }
+                div { class: "flex items-center gap-1.5",
+                  if has_translation {
+                    Button {
+                      variant: ButtonVariant::Ghost,
+                      size: ButtonSize::Xs,
+                      class: "h-6 px-2 text-[11px] whitespace-nowrap shrink-0",
+                      onclick: move |_| show_translated.set(!show_translated()),
+                      if showing_tr {
+                        if locale == Locale::EnUs { "Show Original" } else { "查看原文" }
+                      } else if locale == Locale::EnUs {
+                        "Show Translation"
+                      } else {
+                        "查看译文"
+                      }
+                    }
+                  } else {
+                    Button {
+                      variant: ButtonVariant::Outline,
+                      size: ButtonSize::Xs,
+                      class: "h-6 px-2 text-[11px] whitespace-nowrap shrink-0",
+                      loading: translating(),
+                      onclick: move |_| {
+                        let Some(app_state) = state else {
+                          return;
+                        };
+                        let Some(client) = app_state.client.peek().clone() else {
+                          return;
+                        };
+                        let loc = *app_state.locale.peek();
+                        let target_lang = if pref_lang == "auto" || pref_lang.trim().is_empty() {
+                          if loc == Locale::EnUs {
+                            "en".to_string()
+                          } else {
+                            "zh-CN".to_string()
+                          }
+                        } else {
+                          pref_lang.clone()
+                        };
+                        let chunks = split_text_for_translation(&src_text, max_chars);
+                        let provider_req = provider.clone();
+                        let sid_req = sid.clone();
+                        translating.set(true);
+                        translate_error.set(None);
+                        spawn(async move {
+                          let mut assembled = Vec::with_capacity(chunks.len());
+                          for chunk in chunks {
+                            let req = CotTranslationRequest {
+                              text: chunk,
+                              target_language: target_lang.clone(),
+                              source_language: None,
+                              provider: Some(provider_req.clone()),
+                              session_id: if sid_req.is_empty() {
+                                None
+                              } else {
+                                Some(sid_req.clone())
+                              },
+                            };
+                            match client.translate_cot(req).await {
+                              Ok(part) => assembled.push(part),
+                              Err(err) => {
+                                translate_error.set(Some(if loc == Locale::EnUs {
+                                  format!("Translation failed: {err}")
+                                } else {
+                                  format!("翻译失败：{err}")
+                                }));
+                                translating.set(false);
+                                return;
+                              }
+                            }
+                          }
+                          translated.set(Some(assembled.join("")));
+                          show_translated.set(true);
+                          translating.set(false);
+                        });
+                      },
+                      if translating() {
+                        if locale == Locale::EnUs { "Translating..." } else { "翻译中…" }
+                      } else if locale == Locale::EnUs {
+                        "Translate Reasoning"
+                      } else {
+                        "翻译思考过程"
+                      }
+                    }
+                  }
+                }
+              }
+              if let Some(err) = translate_error() {
+                div { class: "text-[11px] text-destructive", "{err}" }
+              }
+            }
+          }
+        }
+        div { class: "text-xs text-muted-foreground dsh-pre leading-relaxed", "{displayed_text}" }
+      }
+    }
+  }
+}
+
+/// Top recovery confirmation banner rendered when `sessionAutoResume/watch` reports
+/// interrupted sessions awaiting decision or unclosed recovery reports.
+#[component]
+pub fn SessionAutoResumeBanner(
+  view: SessionAutoResumeView,
+  on_select_session: EventHandler<String>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let busy = use_signal(|| false);
+  let mut expanded = use_signal(|| true);
+
+  if view.is_empty() {
+    return rsx! {};
+  }
+
+  let awaiting_ids: Vec<String> = view
+    .items
+    .iter()
+    .filter(|i| i.status == SessionAutoResumeStatus::AwaitingDecision)
+    .map(|i| i.session_id.clone())
+    .collect();
+  let settled_ids: Vec<String> = view
+    .items
+    .iter()
+    .filter(|i| {
+      matches!(
+        i.status,
+        SessionAutoResumeStatus::Resumed | SessionAutoResumeStatus::Failed
+      )
+    })
+    .map(|i| i.session_id.clone())
+    .collect();
+  let earlier_run_ids: Vec<String> = view
+    .earlier_runs
+    .iter()
+    .map(|r| r.run_id.clone())
+    .collect();
+
+  let awaiting_count = awaiting_ids.len();
+  let active_count = view
+    .items
+    .iter()
+    .filter(|i| {
+      matches!(
+        i.status,
+        SessionAutoResumeStatus::Queued | SessionAutoResumeStatus::Resuming
+      )
+    })
+    .count();
+  let failed_count = view
+    .items
+    .iter()
+    .filter(|i| i.status == SessionAutoResumeStatus::Failed)
+    .count();
+  let selection_limit = (view.selection_limit as usize).max(1);
+  let hidden_count = view.items.len().saturating_sub(selection_limit);
+
+  let send_decision = move |decision: SessionAutoResumeDecision| {
+    let Some(app_state) = state else {
+      return;
+    };
+    let Some(client) = app_state.client.peek().clone() else {
+      return;
+    };
+    let loc = *app_state.locale.peek();
+    let mut busy_sig = busy;
+    busy_sig.set(true);
+    spawn(async move {
+      if let Err(err) = client.decide_session_auto_resume(decision).await {
+        app_state.notify(
+          BannerKind::Error,
+          if loc == Locale::EnUs {
+            format!("Auto-resume action failed: {err}")
+          } else {
+            format!("会话恢复操作失败：{err}")
+          },
+        );
+      }
+      busy_sig.set(false);
+    });
+  };
+
+  let resume_all_ids = awaiting_ids.clone();
+  let dismiss_all_ids = awaiting_ids.clone();
+  let close_settled_ids = settled_ids.clone();
+  let close_earlier_ids = earlier_run_ids.clone();
+
+  rsx! {
+    div { class: "border-b border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs shrink-0 space-y-2",
+      div { class: "flex flex-wrap items-center justify-between gap-2",
+        div { class: "flex flex-wrap items-center gap-2 min-w-0",
+          Badge {
+            variant: if failed_count > 0 || view.previous_run == SessionAutoResumePreviousRun::Unsettled {
+              BadgeVariant::Warning
+            } else {
+              BadgeVariant::Info
+            },
+            style: BadgeStyle::Soft,
+            size: BadgeSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            if locale == Locale::EnUs { "Session Recovery" } else { "会话崩溃恢复" }
+          }
+          if view.previous_run == SessionAutoResumePreviousRun::Unsettled {
+            Badge {
+              variant: BadgeVariant::Destructive,
+              style: BadgeStyle::Soft,
+              size: BadgeSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              if locale == Locale::EnUs {
+                "Previous run exited early"
+              } else {
+                "上次服务未稳定退出"
+              }
+            }
+          }
+          span { class: "font-medium text-foreground",
+            if awaiting_count > 0 {
+              if locale == Locale::EnUs {
+                "{awaiting_count} interrupted session(s) awaiting confirmation"
+              } else {
+                "检测到 {awaiting_count} 个中断会话待确认是否恢复"
+              }
+            } else if active_count > 0 {
+              if locale == Locale::EnUs {
+                "Resuming {active_count} interrupted session(s)..."
+              } else {
+                "正在恢复 {active_count} 个中断会话…"
+              }
+            } else if locale == Locale::EnUs {
+              "Startup session recovery report ({view.items.len()} current, {view.earlier_runs.len()} earlier)"
+            } else {
+              "重启会话恢复报告（本轮 {view.items.len()} 项，更早 {view.earlier_runs.len()} 次）"
+            }
+          }
+        }
+        div { class: "flex flex-wrap items-center gap-1.5 shrink-0",
+          if !resume_all_ids.is_empty() {
+            Button {
+              variant: ButtonVariant::Primary,
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              loading: busy(),
+              onclick: move |_| {
+                send_decision(SessionAutoResumeDecision {
+                  resume: resume_all_ids.clone(),
+                  dismiss: Vec::new(),
+                  acknowledge: None,
+                });
+              },
+              if locale == Locale::EnUs { "Resume All" } else { "全部恢复" }
+            }
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              disabled: busy(),
+              onclick: move |_| {
+                send_decision(SessionAutoResumeDecision {
+                  resume: Vec::new(),
+                  dismiss: dismiss_all_ids.clone(),
+                  acknowledge: None,
+                });
+              },
+              if locale == Locale::EnUs { "Dismiss All" } else { "全部忽略" }
+            }
+          }
+          if !close_settled_ids.is_empty() || !close_earlier_ids.is_empty() {
+            Button {
+              variant: ButtonVariant::Ghost,
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              disabled: busy(),
+              onclick: move |_| {
+                send_decision(SessionAutoResumeDecision {
+                  resume: Vec::new(),
+                  dismiss: close_settled_ids.clone(),
+                  acknowledge: if close_earlier_ids.is_empty() {
+                    None
+                  } else {
+                    Some(close_earlier_ids.clone())
+                  },
+                });
+              },
+              if locale == Locale::EnUs { "Close Report" } else { "关闭报告" }
+            }
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| expanded.set(!expanded()),
+            if expanded() {
+              if locale == Locale::EnUs { "Collapse" } else { "收起" }
+            } else if locale == Locale::EnUs {
+              "Details"
+            } else {
+              "详情"
+            }
+          }
+        }
+      }
+
+      if expanded() {
+        div { class: "space-y-1.5",
+          for item in view.items.iter().take(selection_limit) {
+            {
+              let sid_open = item.session_id.clone();
+              let sid_resume = item.session_id.clone();
+              let sid_dismiss = item.session_id.clone();
+              let title = item
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&item.session_id)
+                .to_string();
+              let (status_variant, status_label) = match item.status {
+                SessionAutoResumeStatus::AwaitingDecision => (
+                  BadgeVariant::Warning,
+                  locale.pick("待确认", "Awaiting"),
+                ),
+                SessionAutoResumeStatus::Queued => {
+                  (BadgeVariant::Secondary, locale.pick("排队中", "Queued"))
+                }
+                SessionAutoResumeStatus::Resuming => {
+                  (BadgeVariant::Info, locale.pick("恢复中", "Resuming"))
+                }
+                SessionAutoResumeStatus::Resumed => {
+                  (BadgeVariant::Success, locale.pick("已恢复", "Resumed"))
+                }
+                SessionAutoResumeStatus::Failed => {
+                  (BadgeVariant::Destructive, locale.pick("失败", "Failed"))
+                }
+              };
+              let can_decide = item.status == SessionAutoResumeStatus::AwaitingDecision;
+              let can_clear = matches!(
+                item.status,
+                SessionAutoResumeStatus::Resumed | SessionAutoResumeStatus::Failed
+              );
+              rsx! {
+                div {
+                  key: "auto-resume-{item.session_id}",
+                  class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-card/85 px-2.5 py-1.5",
+                  div { class: "flex min-w-0 flex-1 items-center gap-2",
+                    Badge {
+                      variant: status_variant,
+                      style: BadgeStyle::Soft,
+                      size: BadgeSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      "{status_label}"
+                    }
+                    button {
+                      r#type: "button",
+                      class: "truncate text-left font-medium text-foreground hover:text-primary hover:underline",
+                      onclick: move |_| on_select_session.call(sid_open.clone()),
+                      "{title}"
+                    }
+                    if let Some(err) = &item.error {
+                      span { class: "truncate text-[11px] text-destructive", "{err}" }
+                    }
+                  }
+                  div { class: "flex items-center gap-1 shrink-0",
+                    if can_decide {
+                      Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Xs,
+                        class: "h-6 px-2 text-[11px] whitespace-nowrap",
+                        disabled: busy(),
+                        onclick: move |_| {
+                          send_decision(SessionAutoResumeDecision {
+                            resume: vec![sid_resume.clone()],
+                            dismiss: Vec::new(),
+                            acknowledge: None,
+                          });
+                        },
+                        if locale == Locale::EnUs { "Resume" } else { "恢复" }
+                      }
+                      Button {
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Xs,
+                        class: "h-6 px-2 text-[11px] whitespace-nowrap",
+                        disabled: busy(),
+                        onclick: move |_| {
+                          send_decision(SessionAutoResumeDecision {
+                            resume: Vec::new(),
+                            dismiss: vec![sid_dismiss.clone()],
+                            acknowledge: None,
+                          });
+                        },
+                        if locale == Locale::EnUs { "Dismiss" } else { "忽略" }
+                      }
+                    } else if can_clear {
+                      Button {
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Xs,
+                        class: "h-6 px-2 text-[11px] whitespace-nowrap",
+                        disabled: busy(),
+                        onclick: move |_| {
+                          send_decision(SessionAutoResumeDecision {
+                            resume: Vec::new(),
+                            dismiss: vec![sid_dismiss.clone()],
+                            acknowledge: None,
+                          });
+                        },
+                        if locale == Locale::EnUs { "Clear" } else { "清除" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if hidden_count > 0 {
+            div { class: "text-[11px] text-muted-foreground",
+              if locale == Locale::EnUs {
+                "+{hidden_count} more session(s); use Resume All / Dismiss All to handle all at once."
+              } else {
+                "另有 {hidden_count} 个会话未逐条展开，可点击「全部恢复」或「全部忽略」批量处理。"
+              }
+            }
+          }
+          for run in &view.earlier_runs {
+            {
+              let run_id_ack = run.run_id.clone();
+              let item_count = run.items.len();
+              rsx! {
+                div {
+                  key: "earlier-run-{run.run_id}",
+                  class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px]",
+                  span { class: "text-muted-foreground",
+                    if locale == Locale::EnUs {
+                      "Earlier restart report ({run.run_id}): {item_count} settled session(s)"
+                    } else {
+                      "更早启动恢复报告（{run.run_id}）：{item_count} 个已结算会话"
+                    }
+                  }
+                  Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Xs,
+                    class: "h-6 px-2 text-[11px] whitespace-nowrap shrink-0",
+                    disabled: busy(),
+                    onclick: move |_| {
+                      send_decision(SessionAutoResumeDecision {
+                        resume: Vec::new(),
+                        dismiss: Vec::new(),
+                        acknowledge: Some(vec![run_id_ack.clone()]),
+                      });
+                    },
+                    if locale == Locale::EnUs { "Acknowledge" } else { "确认关闭" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod translation_chunk_tests {
+  use super::split_text_for_translation;
+
+  #[test]
+  fn splits_reasoning_respecting_utf16_limits_and_newlines() {
+    assert!(split_text_for_translation("", 100).is_empty());
+    assert_eq!(
+      split_text_for_translation("hello\nworld", 100),
+      vec!["hello\nworld"]
+    );
+    // Supplementary-plane emoji takes 2 UTF-16 code units.
+    let emoji = "😀😀😀";
+    let chunks = split_text_for_translation(emoji, 4);
+    assert_eq!(chunks, vec!["😀😀", "😀"]);
+    assert!(chunks.iter().all(|c| c.encode_utf16().count() <= 4));
+
+    let lines = "alpha\nbeta\ngamma\n";
+    let line_chunks = split_text_for_translation(lines, 11);
+    assert_eq!(line_chunks, vec!["alpha\nbeta\n", "gamma\n"]);
+    assert_eq!(line_chunks.join(""), lines);
   }
 }

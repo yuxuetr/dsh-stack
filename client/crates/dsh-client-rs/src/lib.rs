@@ -2186,4 +2186,41 @@ impl DshClient {
       .call("imConnector/check", json!({ "id": id.into() }))
       .await
   }
+
+  // -------------------------------------------------------------------------
+  // Session Auto-Resume & Reasoning Translation (`sessionAutoResume/*`, `cotTranslation/*`)
+  // -------------------------------------------------------------------------
+
+  /// Stream interrupted-session recovery candidates and unclosed earlier run reports (`sessionAutoResume/watch`).
+  pub async fn watch_session_auto_resume(&self) -> Result<LogicalStream<SessionAutoResumeView>> {
+    let (stream, _uplink) = self
+      .mux
+      .open_stream("sessionAutoResume/watch", json!({}))
+      .await?;
+    Ok(stream)
+  }
+
+  /// Apply one user recovery decision (`sessionAutoResume/decide`).
+  pub async fn decide_session_auto_resume(
+    &self,
+    decision: SessionAutoResumeDecision,
+  ) -> Result<()> {
+    self
+      .http
+      .call_void("sessionAutoResume/decide", json!({ "decision": decision }))
+      .await
+  }
+
+  /// Read Host reasoning-translation limits and active preferences (`cotTranslation/limits`).
+  pub async fn cot_translation_limits(&self) -> Result<CotTranslationSnapshot> {
+    self.http.call("cotTranslation/limits", json!({})).await
+  }
+
+  /// Translate one displayed reasoning fragment via the selected Host provider (`cotTranslation/translate`).
+  pub async fn translate_cot(&self, request: CotTranslationRequest) -> Result<String> {
+    self
+      .http
+      .call("cotTranslation/translate", json!({ "request": request }))
+      .await
+  }
 }

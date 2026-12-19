@@ -4202,6 +4202,140 @@ impl ImConnectorErrorCode {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Session Auto-Resume (`sessionAutoResume/{watch,decide}`)
+// ---------------------------------------------------------------------------
+
+/// Whether the previous Host process ran past its settle interval before stopping.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionAutoResumePreviousRun {
+  #[default]
+  Settled,
+  Unsettled,
+}
+
+/// Progress of one interrupted session startup candidate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionAutoResumeStatus {
+  #[default]
+  AwaitingDecision,
+  Queued,
+  Resuming,
+  Resumed,
+  Failed,
+}
+
+/// One interrupted session candidate in the current Host run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAutoResumeItem {
+  pub session_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  #[serde(default)]
+  pub status: SessionAutoResumeStatus,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error_code: Option<String>,
+}
+
+/// One settled candidate kept in an earlier Host run's stored report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAutoResumeReportItem {
+  pub session_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  pub status: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error_code: Option<String>,
+}
+
+/// Unclosed recovery report of an earlier Host run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAutoResumeEarlierRun {
+  pub run_id: String,
+  #[serde(default)]
+  pub started_at: u64,
+  #[serde(default)]
+  pub items: Vec<SessionAutoResumeReportItem>,
+}
+
+/// Whole-view snapshot frame yielded by `sessionAutoResume/watch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAutoResumeView {
+  #[serde(default)]
+  pub previous_run: SessionAutoResumePreviousRun,
+  #[serde(default)]
+  pub selection_limit: u32,
+  #[serde(default)]
+  pub items: Vec<SessionAutoResumeItem>,
+  #[serde(default)]
+  pub earlier_runs: Vec<SessionAutoResumeEarlierRun>,
+}
+
+impl SessionAutoResumeView {
+  /// Returns `true` when there are neither active candidates nor unclosed earlier run reports.
+  pub fn is_empty(&self) -> bool {
+    self.items.is_empty() && self.earlier_runs.is_empty()
+  }
+}
+
+/// User decision payload accepted by `sessionAutoResume/decide`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAutoResumeDecision {
+  #[serde(default)]
+  pub resume: Vec<String>,
+  #[serde(default)]
+  pub dismiss: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub acknowledge: Option<Vec<String>>,
+}
+
+// ---------------------------------------------------------------------------
+// Reasoning / Chain-of-Thought Translation (`cotTranslation/{limits,translate}`)
+// ---------------------------------------------------------------------------
+
+/// Accepted Host translation preferences (`auto` follows the UI locale).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CotTranslationPreferences {
+  pub provider: String,
+  pub target_language: String,
+}
+
+/// Authoritative Host translation metadata returned by `cotTranslation/limits`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CotTranslationSnapshot {
+  pub max_text_chars: usize,
+  pub preferences: CotTranslationPreferences,
+  #[serde(default)]
+  pub available_providers: Vec<String>,
+}
+
+/// Request payload accepted by `cotTranslation/translate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CotTranslationRequest {
+  pub text: String,
+  pub target_language: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_language: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub provider: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub session_id: Option<String>,
+}
+
 #[cfg(test)]
 mod im_connector_types_tests {
   use super::*;
@@ -4289,5 +4423,63 @@ mod im_connector_types_tests {
         reason: Some("expired".to_string())
       })
     );
+  }
+
+  #[test]
+  fn deserializes_auto_resume_view_and_cot_translation_snapshot() {
+    let view: SessionAutoResumeView = serde_json::from_value(json!({
+      "previousRun": "unsettled",
+      "selectionLimit": 10,
+      "items": [
+        {
+          "sessionId": "sess-001",
+          "title": "Build release",
+          "status": "awaiting-decision"
+        },
+        {
+          "sessionId": "sess-002",
+          "status": "failed",
+          "error": "writer held",
+          "errorCode": "session/writer-held"
+        }
+      ],
+      "earlierRuns": [
+        {
+          "runId": "run-1",
+          "startedAt": 1734500000000u64,
+          "items": [
+            { "sessionId": "sess-000", "title": "Old run", "status": "resumed" }
+          ]
+        }
+      ]
+    }))
+    .expect("parse auto-resume view");
+    assert_eq!(view.previous_run, SessionAutoResumePreviousRun::Unsettled);
+    assert_eq!(view.selection_limit, 10);
+    assert!(!view.is_empty());
+    assert_eq!(view.items.len(), 2);
+    assert_eq!(view.items[0].status, SessionAutoResumeStatus::AwaitingDecision);
+    assert_eq!(view.items[1].status, SessionAutoResumeStatus::Failed);
+    assert_eq!(view.earlier_runs.len(), 1);
+
+    let decision = SessionAutoResumeDecision {
+      resume: vec!["sess-001".to_string()],
+      dismiss: vec!["sess-002".to_string()],
+      acknowledge: Some(vec!["run-1".to_string()]),
+    };
+    let decision_json = serde_json::to_value(&decision).expect("serialize decision");
+    assert_eq!(decision_json["resume"], json!(["sess-001"]));
+    assert_eq!(decision_json["acknowledge"], json!(["run-1"]));
+
+    let cot: CotTranslationSnapshot = serde_json::from_value(json!({
+      "maxTextChars": 4000,
+      "preferences": { "provider": "bing", "targetLanguage": "auto" },
+      "availableProviders": ["google", "bing", "deepseek-official"]
+    }))
+    .expect("parse cot translation limits");
+    assert_eq!(cot.max_text_chars, 4000);
+    assert_eq!(cot.preferences.provider, "bing");
+    assert_eq!(cot.preferences.target_language, "auto");
+    assert_eq!(cot.available_providers.len(), 3);
   }
 }

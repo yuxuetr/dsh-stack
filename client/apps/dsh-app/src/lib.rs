@@ -2736,4 +2736,105 @@ flowchart LR
       "leaked CJK in en-US IM bots panel"
     );
   }
+
+  #[test]
+  fn ssr_renders_auto_resume_banner_and_cot_translation_with_zero_en_cjk_leak() {
+    use crate::i18n::Locale;
+    use crate::views::chat::{ReasoningCollapsible, SessionAutoResumeBanner};
+
+    let auto_resume = dsh_client_rs::SessionAutoResumeView {
+      previous_run: dsh_client_rs::SessionAutoResumePreviousRun::Unsettled,
+      selection_limit: 5,
+      items: vec![
+        dsh_client_rs::SessionAutoResumeItem {
+          session_id: "sess-a".to_string(),
+          title: Some("Deploy service".to_string()),
+          status: dsh_client_rs::SessionAutoResumeStatus::AwaitingDecision,
+          error: None,
+          error_code: None,
+        },
+        dsh_client_rs::SessionAutoResumeItem {
+          session_id: "sess-b".to_string(),
+          title: Some("Lint workspace".to_string()),
+          status: dsh_client_rs::SessionAutoResumeStatus::Failed,
+          error: Some("session/writer-held".to_string()),
+          error_code: Some("session/writer-held".to_string()),
+        },
+      ],
+      earlier_runs: vec![dsh_client_rs::SessionAutoResumeEarlierRun {
+        run_id: "run-01".to_string(),
+        started_at: 1_734_500_000_000,
+        items: vec![dsh_client_rs::SessionAutoResumeReportItem {
+          session_id: "sess-old".to_string(),
+          title: Some("Older session".to_string()),
+          status: "resumed".to_string(),
+          error: None,
+          error_code: None,
+        }],
+      }],
+    };
+    let cot_limits = dsh_client_rs::CotTranslationSnapshot {
+      max_text_chars: 4000,
+      preferences: dsh_client_rs::CotTranslationPreferences {
+        provider: "bing".to_string(),
+        target_language: "auto".to_string(),
+      },
+      available_providers: vec!["bing".to_string(), "google".to_string()],
+    };
+
+    fn render_exp(
+      loc: Locale,
+      view: dsh_client_rs::SessionAutoResumeView,
+      limits: Option<dsh_client_rs::CotTranslationSnapshot>,
+    ) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(target, v, l): (
+          Locale,
+          dsh_client_rs::SessionAutoResumeView,
+          Option<dsh_client_rs::CotTranslationSnapshot>,
+        )| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            SessionAutoResumeBanner {
+              view: v,
+              on_select_session: move |_: String| {},
+            }
+            ReasoningCollapsible {
+              session_id: "sess-a".to_string(),
+              reasoning: "Step 1: analyze plan.".to_string(),
+              default_open: true,
+              cot_limits_override: l,
+            }
+          }
+        },
+        (loc, view, limits),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_exp(Locale::ZhCn, auto_resume.clone(), Some(cot_limits.clone()));
+    assert!(zh.contains("会话崩溃恢复"));
+    assert!(zh.contains("上次服务未稳定退出"));
+    assert!(zh.contains("全部恢复"));
+    assert!(zh.contains("全部忽略"));
+    assert!(zh.contains("翻译思考过程"));
+
+    let en = render_exp(Locale::EnUs, auto_resume.clone(), Some(cot_limits));
+    assert!(en.contains("Session Recovery"));
+    assert!(en.contains("Previous run exited early"));
+    assert!(en.contains("Resume All"));
+    assert!(en.contains("Dismiss All"));
+    assert!(en.contains("Translate Reasoning"));
+    assert!(
+      !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US auto-resume / CoT translation UI"
+    );
+
+    // When CoT translation is disabled on the server, the translate button must stay hidden.
+    let en_no_cot = render_exp(Locale::EnUs, auto_resume, None);
+    assert!(!en_no_cot.contains("Translate Reasoning"));
+  }
 }

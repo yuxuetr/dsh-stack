@@ -11,7 +11,8 @@ pub use composer::{
   format_quoted_prompt, quote_preview_excerpt,
 };
 pub use messages::{
-  DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner, UserMessageBubble,
+  DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner, ReasoningCollapsible,
+  SessionAutoResumeBanner, UserMessageBubble, split_text_for_translation,
 };
 pub use sidebar::SessionOutlineStatsPanel;
 
@@ -1671,6 +1672,19 @@ pub fn ChatView() -> Element {
                 }
               }
             }
+          }
+        }
+
+        // Session Auto-Resume recovery confirmation banner (`sessionAutoResume/watch`, hidden when empty/disabled)
+        if let Some(auto_resume_view) = snap.auto_resume.clone()
+          && !auto_resume_view.is_empty()
+        {
+          SessionAutoResumeBanner {
+            view: auto_resume_view,
+            on_select_session: move |sid: String| {
+              let mut s = state.snapshot;
+              s.write().active_session_id = Some(sid);
+            },
           }
         }
 

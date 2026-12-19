@@ -8,9 +8,10 @@ use dioxus::prelude::*;
 use dioxus_shadcn::Theme;
 use dsh_client_rs::{
   AgentPresetRow, ApprovalRequestPayload, AskUserQuestionRequestPayload, BundleInfo,
-  ConnectionState, DshClient, HealthStatus, McpManagedServerView, ModelCatalog, PermissionCatalog,
-  PluginInventorySnapshot, RemoteEventDownlinkFrame, ScheduleCatalogEntry, SessionCreateRequest,
-  SessionListRequest, SessionSummary, WorkspaceFollowFrame, WorkspaceView,
+  ConnectionState, CotTranslationSnapshot, DshClient, HealthStatus, McpManagedServerView,
+  ModelCatalog, PermissionCatalog, PluginInventorySnapshot, RemoteEventDownlinkFrame,
+  ScheduleCatalogEntry, SessionAutoResumeView, SessionCreateRequest, SessionListRequest,
+  SessionSummary, WorkspaceFollowFrame, WorkspaceView,
 };
 use uuid::Uuid;
 
@@ -135,6 +136,8 @@ pub struct ServerSnapshot {
   pub settings_revision_tick: u64,
   pub pending_approvals: Vec<PendingApproval>,
   pub pending_questions: Vec<PendingQuestions>,
+  pub auto_resume: Option<SessionAutoResumeView>,
+  pub cot_translation: Option<CotTranslationSnapshot>,
 }
 
 impl ServerSnapshot {
@@ -1304,10 +1307,12 @@ pub async fn connect_host(mut state: AppState, host_id: String) {
     return;
   }
 
-  // Step 4: Spawn live multiplexed streams (`$events`, `workspace/follow`, `mcpManager/watch`).
+  // Step 4: Spawn live multiplexed streams (`$events`, `workspace/follow`, `mcpManager/watch`,
+  // and optional `sessionAutoResume/watch` when the server enables experimental auto-resume).
   spawn_events_supervisor(state, client.clone(), my_seq);
   spawn_workspaces_supervisor(state, client.clone(), my_seq);
-  spawn_mcp_supervisor(state, client, my_seq);
+  spawn_mcp_supervisor(state, client.clone(), my_seq);
+  spawn_auto_resume_supervisor(state, client, my_seq);
 
   state.connecting.set(false);
   state.notify(
@@ -1443,6 +1448,13 @@ pub async fn refresh_snapshot(mut state: AppState, expected_seq: u64) {
     && *state.connection_seq.peek() == expected_seq
   {
     state.snapshot.write().schedules = schedules;
+  }
+
+  // Probe optional CoT reasoning translation Host Remote silently (stays None when disabled).
+  if let Ok(cot_limits) = client.cot_translation_limits().await
+    && *state.connection_seq.peek() == expected_seq
+  {
+    state.snapshot.write().cot_translation = Some(cot_limits);
   }
 }
 
@@ -1615,6 +1627,47 @@ fn spawn_mcp_supervisor(mut state: AppState, client: DshClient, my_seq: u64) {
             Err(_) => break,
           }
         }
+      }
+      if !wait_for_reconnect(&mut rx, state, my_seq).await {
+        break;
+      }
+    }
+  });
+}
+
+fn spawn_auto_resume_supervisor(mut state: AppState, client: DshClient, my_seq: u64) {
+  spawn(async move {
+    let mut rx = client.subscribe_connection_state();
+    let mut seen_supported = false;
+    loop {
+      if *state.connection_seq.peek() != my_seq {
+        break;
+      }
+      match client.watch_session_auto_resume().await {
+        Ok(mut stream) => {
+          while let Some(item) = stream.next_item().await {
+            if *state.connection_seq.peek() != my_seq {
+              return;
+            }
+            match item {
+              Ok(view) => {
+                seen_supported = true;
+                state.snapshot.write().auto_resume = Some(view);
+              }
+              Err(err) => {
+                if !seen_supported && !err.is_carrier_lost() {
+                  // Server does not mount `session-auto-resume`; exit silently without spinning.
+                  return;
+                }
+                break;
+              }
+            }
+          }
+        }
+        Err(err) if !seen_supported && !err.is_carrier_lost() => {
+          return;
+        }
+        Err(_) => {}
       }
       if !wait_for_reconnect(&mut rx, state, my_seq).await {
         break;

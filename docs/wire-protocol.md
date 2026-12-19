@@ -581,3 +581,12 @@ Typert 网关对 `payload.args` 做**严格键集合校验**（多键或缺失�
 | `imConnector/setSecret` | unary | `{ "id": ImBotId, "secret": string }` | `void` |
 | `imConnector/removeBot` | unary | `{ "id": ImBotId }` | `void` |
 | `imConnector/check` | unary | `{ "id": ImBotId }` | `{ kind: "ready" } \| { kind: "incomplete", issues: ImBotIssueView[] } \| { kind: "unknown", error }` |
+
+### 7.13 `sessionAutoResume` 与 `cotTranslation`（`DSH_ENABLE_EXPERIMENTAL=1` 可选挂载）
+
+| Endpoint | 模式 | `payload.args` | 返回值 / 流帧 |
+| :--- | :--- | :--- | :--- |
+| `sessionAutoResume/watch` | stream | `{}` | `{ previousRun: "settled"\|"unsettled", selectionLimit, items: SessionAutoResumeItem[], earlierRuns: SessionAutoResumeEarlierRun[] }` |
+| `sessionAutoResume/decide` | unary | `{ "decision": { "resume": SessionId[], "dismiss": SessionId[], "acknowledge"?: RunId[] } }` | `void` |
+| `cotTranslation/limits` | unary | `{}` | `{ maxTextChars: number, preferences: { provider, targetLanguage }, availableProviders: string[] }` |
+| `cotTranslation/translate` | unary | `{ "request": { "text", "targetLanguage", "sourceLanguage"?, "provider"?, "sessionId"? } }` | `string`（译文；服务端保留原始会话文本不变） |
