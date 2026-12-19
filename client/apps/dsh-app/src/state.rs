@@ -403,6 +403,8 @@ pub struct AppState {
   pub local_terminal_tick: Signal<u64>,
   pub local_terminal_running_count: Signal<usize>,
   pub local_terminal_error: Signal<Option<String>>,
+  pub quick_terminal_open: Signal<bool>,
+  pub quick_terminal_height_px: Signal<u16>,
 }
 
 impl AppState {
@@ -461,6 +463,8 @@ impl AppState {
       local_terminal_tick: use_signal(|| 0u64),
       local_terminal_running_count: use_signal(|| 0usize),
       local_terminal_error: use_signal(|| None),
+      quick_terminal_open: use_signal(|| false),
+      quick_terminal_height_px: use_signal(|| 280u16),
     }
   }
 
@@ -551,7 +555,54 @@ impl AppState {
     }
     self.preferred_runtime_tab.set("local".to_string());
     self.pending_local_terminal_cwd.set(Some(trimmed.to_string()));
+    self.quick_terminal_open.set(false);
     self.nav.set(NavSection::Runtime);
+  }
+
+  /// Toggle the collapsible bottom Quick Local Terminal drawer (`Ctrl+\``), auto-spawning
+  /// a shell in the active local project directory when no local session is running yet.
+  pub fn toggle_quick_terminal(mut self) {
+    if !is_local_pty_supported() {
+      return;
+    }
+    if *self.nav.peek() == NavSection::Runtime {
+      self.preferred_runtime_tab.set("local".to_string());
+      return;
+    }
+    let next = !*self.quick_terminal_open.peek();
+    self.quick_terminal_open.set(next);
+    if next
+      && !cfg!(test)
+      && self
+        .local_terminals
+        .peek()
+        .iter()
+        .all(|s| s.exited.is_some())
+    {
+      let cwd = self
+        .active_local_project
+        .peek()
+        .clone()
+        .unwrap_or_else(crate::local_pty::default_local_cwd);
+      let _ = self.spawn_local_terminal(None, Some(cwd), true);
+    }
+  }
+
+  /// Open the bottom Quick Local Terminal drawer at `cwd` (reusing a running session for
+  /// that directory when available) without leaving the current page.
+  pub fn open_quick_terminal_at(mut self, cwd: String) {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+      return;
+    }
+    if !is_local_pty_supported() || *self.nav.peek() == NavSection::Runtime {
+      self.open_local_terminal_at(trimmed.to_string());
+      return;
+    }
+    if !cfg!(test) {
+      let _ = self.spawn_local_terminal(None, Some(trimmed.to_string()), true);
+    }
+    self.quick_terminal_open.set(true);
   }
 
   fn sync_local_terminal_running_count(mut self) {

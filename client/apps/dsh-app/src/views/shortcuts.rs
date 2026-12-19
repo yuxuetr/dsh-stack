@@ -52,6 +52,10 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         description: "折叠 / 展开左侧边栏",
       },
       ShortcutEntry {
+        keys: &["⌃", "`"],
+        description: "打开 / 隐藏底部快捷本机终端抽屉",
+      },
+      ShortcutEntry {
         keys: &["⌘", ","],
         description: "打开服务端与模型设置",
       },
@@ -170,6 +174,10 @@ pub const SHORTCUT_GROUPS_EN: &[ShortcutGroup] = &[
       ShortcutEntry {
         keys: &["⌘", "B"],
         description: "Toggle left navigation sidebar",
+      },
+      ShortcutEntry {
+        keys: &["⌃", "`"],
+        description: "Toggle collapsible bottom Quick Local Terminal drawer",
       },
       ShortcutEntry {
         keys: &["⌘", ","],

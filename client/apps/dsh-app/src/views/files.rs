@@ -410,7 +410,8 @@ pub fn FilesView() -> Element {
                     variant: ButtonVariant::Secondary,
                     size: ButtonSize::Xs,
                     class: "whitespace-nowrap shrink-0",
-                    onclick: move |_| state.open_local_terminal_at(dir_for_term.clone()),
+                    title: locale.pick("在底部快捷终端打开此目录 (⌃`)", "Open this directory in bottom Quick Terminal (⌃`)"),
+                    onclick: move |_| state.open_quick_terminal_at(dir_for_term.clone()),
                     {locale.pick(">_ 本机终端", ">_ Terminal")}
                   }
                   Button {

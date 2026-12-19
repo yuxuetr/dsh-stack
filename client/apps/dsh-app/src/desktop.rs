@@ -29,6 +29,7 @@ pub enum DesktopMenuAction {
   NavHosts,
   CycleTheme,
   ToggleLocale,
+  ToggleQuickTerminal,
 }
 
 pub const MENU_TRAY_SHOW_WINDOW: &str = "dsh.tray.show-window";
@@ -48,6 +49,7 @@ pub const MENU_NAV_SETTINGS: &str = "dsh.nav.settings";
 pub const MENU_NAV_HOSTS: &str = "dsh.nav.hosts";
 pub const MENU_CYCLE_THEME: &str = "dsh.view.cycle-theme";
 pub const MENU_TOGGLE_LOCALE: &str = "dsh.view.toggle-locale";
+pub const MENU_TOGGLE_QUICK_TERMINAL: &str = "dsh.view.toggle-quick-terminal";
 
 /// Map a `muda::MenuId` string to a typed `DesktopMenuAction`.
 pub fn parse_menu_action(id: &str) -> Option<DesktopMenuAction> {
@@ -69,6 +71,7 @@ pub fn parse_menu_action(id: &str) -> Option<DesktopMenuAction> {
     MENU_NAV_HOSTS => Some(DesktopMenuAction::NavHosts),
     MENU_CYCLE_THEME => Some(DesktopMenuAction::CycleTheme),
     MENU_TOGGLE_LOCALE => Some(DesktopMenuAction::ToggleLocale),
+    MENU_TOGGLE_QUICK_TERMINAL => Some(DesktopMenuAction::ToggleQuickTerminal),
     _ => None,
   }
 }
@@ -644,6 +647,16 @@ mod native {
       true,
       Some(Accelerator::new(Some(primary), Code::Digit7)),
     );
+    let toggle_quick_terminal = MenuItem::with_id(
+      MENU_TOGGLE_QUICK_TERMINAL,
+      if en {
+        "Toggle Quick Local Terminal"
+      } else {
+        "打开 / 隐藏底部快捷终端"
+      },
+      true,
+      Some(Accelerator::new(Some(Modifiers::CONTROL), Code::Backquote)),
+    );
     let cycle_theme = MenuItem::with_id(
       MENU_CYCLE_THEME,
       if en { "Cycle Light / Dark Theme" } else { "切换浅色 / 深色主题" },
@@ -735,6 +748,7 @@ mod native {
       &nav_settings_view,
       &nav_hosts,
       &PredefinedMenuItem::separator(),
+      &toggle_quick_terminal,
       &cycle_theme,
       &toggle_locale,
       &show_shortcuts,
@@ -1367,6 +1381,10 @@ mod tests {
     assert_eq!(
       parse_menu_action(MENU_CYCLE_THEME),
       Some(DesktopMenuAction::CycleTheme)
+    );
+    assert_eq!(
+      parse_menu_action(MENU_TOGGLE_QUICK_TERMINAL),
+      Some(DesktopMenuAction::ToggleQuickTerminal)
     );
     assert_eq!(parse_menu_action("unknown.id"), None);
   }

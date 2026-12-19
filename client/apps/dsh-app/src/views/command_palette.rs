@@ -13,6 +13,7 @@ use dsh_client_rs::SessionSearchItem;
 use crate::desktop::{DesktopMenuAction, can_pick_local_folder};
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::{is_local_fs_supported, local_project_name};
+use crate::local_pty::is_local_pty_supported;
 use crate::state::{AppState, NavSection, connect_host};
 use crate::transcript::session_display_title;
 
@@ -79,6 +80,12 @@ pub fn CommandPalette(
       DesktopMenuAction::OpenLocalFolder,
     ),
     (
+      "action:toggle-quick-terminal",
+      locale.pick("打开 / 隐藏底部快捷终端", "Toggle Quick Local Terminal"),
+      "⌃`",
+      DesktopMenuAction::ToggleQuickTerminal,
+    ),
+    (
       "action:shortcuts",
       locale.t(CopyKey::ActionShortcuts),
       "⌘/",
@@ -114,6 +121,7 @@ pub fn CommandPalette(
     let available = match action {
       DesktopMenuAction::RefreshSnapshot | DesktopMenuAction::Reconnect => connected,
       DesktopMenuAction::OpenLocalFolder => is_local_fs_supported() || can_pick_local_folder(),
+      DesktopMenuAction::ToggleQuickTerminal => is_local_pty_supported(),
       _ => true,
     };
     available && command_matches(label, &q)
@@ -221,6 +229,7 @@ pub fn CommandPalette(
     let action = match selected.as_str() {
       "action:new-session" => Some(DesktopMenuAction::NewSession),
       "action:open-local-folder" => Some(DesktopMenuAction::OpenLocalFolder),
+      "action:toggle-quick-terminal" => Some(DesktopMenuAction::ToggleQuickTerminal),
       "action:shortcuts" => Some(DesktopMenuAction::ShowShortcuts),
       "action:cycle-theme" => Some(DesktopMenuAction::CycleTheme),
       "action:toggle-locale" => Some(DesktopMenuAction::ToggleLocale),

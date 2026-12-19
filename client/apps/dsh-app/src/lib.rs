@@ -942,7 +942,9 @@ flowchart LR
     };
     use crate::views::extensions::ExtensionsView;
     use crate::views::hosts::{HostsView, OpsStatusCardBody};
-    use crate::views::runtime::{LocalTerminalPanel, RuntimeView, TerminalAppearancePanel};
+    use crate::views::runtime::{
+      LocalTerminalPanel, QuickLocalTerminalDrawer, RuntimeView, TerminalAppearancePanel,
+    };
     use crate::views::schedule::ScheduleView;
     use crate::views::shortcuts::ShortcutsDialog;
     use crate::views::subagents::{AgentTeamPanel, WorkflowRunCard};
@@ -1079,6 +1081,7 @@ flowchart LR
         RuntimeView {}
         TerminalAppearancePanel {}
         LocalTerminalPanel {}
+        QuickLocalTerminalDrawer {}
         ScheduleView {}
         ExtensionsView {}
         SettingsView {}
@@ -1958,7 +1961,9 @@ flowchart LR
   #[test]
   fn ssr_renders_terminal_themes_local_pty_and_external_terminal_controls() {
     use crate::i18n::Locale;
-    use crate::views::runtime::{LocalTerminalPanel, RuntimeView, TerminalAppearancePanel};
+    use crate::views::runtime::{
+      LocalTerminalPanel, QuickLocalTerminalDrawer, RuntimeView, TerminalAppearancePanel,
+    };
 
     fn render_runtime_surface(loc: Locale) -> String {
       let mut dom = VirtualDom::new_with_props(
@@ -1970,6 +1975,7 @@ flowchart LR
             RuntimeView {}
             TerminalAppearancePanel {}
             LocalTerminalPanel {}
+        QuickLocalTerminalDrawer {}
           }
         },
         loc,

@@ -18,6 +18,7 @@ use crate::desktop::{
 };
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::{is_local_fs_supported, local_project_name};
+use crate::local_pty::is_local_pty_supported;
 use crate::state::{
   AppState, BannerAction, BannerKind, NavSection, connect_host, connection_state_label_for,
   create_quick_session, refresh_snapshot,
@@ -28,7 +29,7 @@ use crate::views::extensions::ExtensionsView;
 use crate::views::files::{FilesView, pick_and_open_local_project};
 use crate::views::hosts::HostsView;
 use crate::views::modals::InteractionModals;
-use crate::views::runtime::RuntimeView;
+use crate::views::runtime::{QuickLocalTerminalDrawer, RuntimeView};
 use crate::views::schedule::ScheduleView;
 use crate::views::settings::SettingsView;
 use crate::views::shortcuts::ShortcutsDialog;
@@ -309,6 +310,10 @@ pub fn App() -> Element {
       let next = (*state.locale.peek()).toggle();
       state.set_locale(next);
     }
+    DesktopMenuAction::ToggleQuickTerminal => {
+      show_main_window();
+      state.toggle_quick_terminal();
+    }
   };
 
   use_desktop_menu_listener(dispatch_action);
@@ -550,6 +555,9 @@ pub fn App() -> Element {
             }
             Key::Character(ref ch) if ch.eq_ignore_ascii_case("t") && evt.modifiers().shift() => {
               Some(DesktopMenuAction::CycleTheme)
+            }
+            Key::Character(ref ch) if ch == "`" && evt.modifiers().ctrl() => {
+              Some(DesktopMenuAction::ToggleQuickTerminal)
             }
             Key::Character(ref ch) if ch == "," => Some(DesktopMenuAction::NavSettings),
             Key::Character(ref ch) if ch == "1" => Some(DesktopMenuAction::NavChat),
@@ -908,6 +916,25 @@ pub fn App() -> Element {
             div {
               class: "flex shrink-0 items-center gap-1.5 sm:gap-2",
               onmousedown: move |evt: MouseEvent| evt.stop_propagation(),
+              if is_local_pty_supported() && current_nav != NavSection::Runtime {
+                {
+                  let qopen = (state.quick_terminal_open)();
+                  rsx! {
+                    Button {
+                      variant: if qopen { ButtonVariant::Secondary } else { ButtonVariant::Outline },
+                      size: ButtonSize::Xs,
+                      class: "hidden sm:inline-flex items-center gap-1.5 px-2 text-muted-foreground whitespace-nowrap",
+                      title: locale.pick("打开 / 隐藏底部快捷终端 (⌃`)", "Toggle Quick Local Terminal (⌃`)"),
+                      onclick: move |_| state.toggle_quick_terminal(),
+                      span { class: "dsh-mono text-[11px]", ">_" }
+                      if running_local_terminals > 0 {
+                        span { class: "text-[11px] font-medium text-foreground", "{running_local_terminals}" }
+                      }
+                      Kbd { size: KbdSize::Sm, "⌃`" }
+                    }
+                  }
+                }
+              }
               Button {
                 variant: ButtonVariant::Outline,
                 size: ButtonSize::Xs,
@@ -998,6 +1025,13 @@ pub fn App() -> Element {
               NavSection::Extensions => rsx! { ExtensionsView {} },
               NavSection::Settings => rsx! { SettingsView {} },
             }
+          }
+
+          if is_local_pty_supported()
+            && (state.quick_terminal_open)()
+            && current_nav != NavSection::Runtime
+          {
+            QuickLocalTerminalDrawer {}
           }
 
           // Mobile (< 768px) fixed safe-area bottom navigation bar with >= 48px touch targets.

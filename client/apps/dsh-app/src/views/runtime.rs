@@ -2876,6 +2876,418 @@ pub fn LocalTerminalPanel() -> Element {
   }
 }
 
+/// Preset pixel heights for the collapsible bottom Quick Local Terminal drawer.
+pub const QUICK_TERMINAL_HEIGHTS: [u16; 3] = [220, 280, 420];
+
+/// Cycle to the next preset height for the collapsible bottom Quick Local Terminal drawer.
+pub fn next_quick_terminal_height(current: u16) -> u16 {
+  match QUICK_TERMINAL_HEIGHTS.iter().position(|&h| h == current) {
+    Some(idx) => QUICK_TERMINAL_HEIGHTS[(idx + 1) % QUICK_TERMINAL_HEIGHTS.len()],
+    None => QUICK_TERMINAL_HEIGHTS[1],
+  }
+}
+
+/// IDE-style collapsible bottom Quick Local Terminal drawer (`Ctrl+\``) sharing the exact
+/// same root-scoped [`AppState::local_terminals`] sessions as [`LocalTerminalPanel`].
+#[component]
+pub fn QuickLocalTerminalDrawer() -> Element {
+  let state = use_context::<AppState>();
+  let locale = (state.locale)();
+  let appearance = state.terminal_appearance.read().clone();
+  let shared_palette = use_memo(move || {
+    SharedPalette(Arc::new(state.terminal_appearance.read().effective_palette()))
+  });
+
+  let sessions = state.local_terminals;
+  let mut active_id = state.active_local_terminal_id;
+  let output_tick = state.local_terminal_tick;
+  let mut drawer_height = state.quick_terminal_height_px;
+  let mut term_viewport = use_signal(|| None::<Rc<MountedData>>);
+  let mut term_bottom_sentinel = use_signal(|| None::<Rc<MountedData>>);
+  let mut term_pinned_bottom = use_signal(|| true);
+  let mut fit_gen = use_signal(|| 0u64);
+
+  let fit_drawer_to_viewport = move || {
+    if let Some(el) = term_viewport.peek().clone() {
+      spawn(async move {
+        if let Ok(rect) = el.get_client_rect().await {
+          let app = state.terminal_appearance.peek().clone();
+          let (cols, rows) =
+            compute_fit_terminal_dims_for(rect.size.width, rect.size.height, &app);
+          state.resize_local_terminal(cols, rows);
+        }
+      });
+    }
+  };
+
+  let mut schedule_drawer_fit = move || {
+    let next = fit_gen.peek().wrapping_add(1);
+    fit_gen.set(next);
+    spawn(async move {
+      dsh_client_rs::transport::sleep(Duration::from_millis(60)).await;
+      if *fit_gen.peek() != next {
+        return;
+      }
+      fit_drawer_to_viewport();
+    });
+  };
+
+  let fit_deps = (
+    active_id.read().clone(),
+    drawer_height(),
+    appearance.font_size_px,
+    appearance.line_height_pct,
+  );
+  use_effect(use_reactive(&fit_deps, move |(cur_id, _, _, _)| {
+    if cur_id.is_some() {
+      schedule_drawer_fit();
+    }
+  }));
+
+  let paste_drawer_clipboard = move || {
+    spawn(async move {
+      match clipboard::read_text().await {
+        Ok(raw) => {
+          let bracketed = state.active_local_terminal_bracketed_paste();
+          let payload = format_terminal_paste(&raw, bracketed);
+          if !payload.is_empty() {
+            state.send_local_terminal_bytes(&payload);
+          }
+        }
+        Err(err) => {
+          let loc = *state.locale.peek();
+          state.notify(
+            BannerKind::Error,
+            format!("{}{err}", loc.pick("粘贴失败：", "Paste failed: ")),
+          );
+        }
+      }
+    });
+  };
+
+  // Keep pinned bottom scroll synced with live PTY output.
+  use_effect(move || {
+    let _tick = output_tick();
+    if !*term_pinned_bottom.peek() {
+      return;
+    }
+    if let Some(sentinel) = term_bottom_sentinel.peek().clone() {
+      spawn(async move {
+        let _ = sentinel
+          .scroll_to_with_options(ScrollToOptions {
+            behavior: ScrollBehavior::Instant,
+            vertical: ScrollLogicalPosition::End,
+            horizontal: ScrollLogicalPosition::Nearest,
+          })
+          .await;
+      });
+    }
+  });
+
+  let _render_tick = output_tick();
+  let selected_id = active_id.read().clone();
+  let height_px = drawer_height();
+  let canvas_css = appearance.canvas_style_css();
+  let ext_btn_label = external_terminal_button_label(appearance.external_terminal, locale);
+
+  let (active_meta, active_is_empty, active_cols, active_rows, active_lines) = {
+    let list = sessions.read();
+    let target = selected_id
+      .as_deref()
+      .and_then(|id| list.iter().find(|s| s.id == id))
+      .or_else(|| list.first());
+    if let Some(sess) = target {
+      let running = sess.exited.is_none();
+      let screen_snap = sess.screen.try_borrow().ok().map(|scr| {
+        (
+          scr.is_empty(),
+          scr.cols(),
+          scr.rows(),
+          scr.rendered_lines_keyed(running),
+        )
+      });
+      let (is_empty, cols, rows, lines) =
+        screen_snap.unwrap_or((true, sess.cols, sess.rows, Vec::new()));
+      (
+        Some((sess.id.clone(), sess.title.clone(), sess.cwd.clone(), sess.exited)),
+        is_empty,
+        cols,
+        rows,
+        lines,
+      )
+    } else {
+      (None, true, DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, Vec::new())
+    }
+  };
+  let active_running = active_meta.as_ref().is_some_and(|m| m.3.is_none());
+  let session_tabs: Vec<(String, String, String, bool)> = sessions
+    .read()
+    .iter()
+    .map(|s| {
+      (
+        s.id.clone(),
+        s.title.clone(),
+        s.cwd.clone(),
+        s.exited.is_none(),
+      )
+    })
+    .collect();
+  let pal_shared = shared_palette();
+
+  rsx! {
+    section {
+      "aria-label": locale.pick("底部快捷本机终端", "Bottom Quick Local Terminal"),
+      class: "flex shrink-0 flex-col border-t border-border bg-card shadow-sm",
+      // Compact drawer header bar
+      div { class: "flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5",
+        div { class: "flex min-w-0 flex-1 items-center gap-1 overflow-x-auto",
+          span { class: "shrink-0 dsh-mono text-[11px] font-semibold text-muted-foreground pr-1",
+            ">_"
+          }
+          for (id, title, cwd, running) in session_tabs.iter() {
+            {
+              let tid_sel = id.clone();
+              let tid_close = id.clone();
+              let is_sel = active_meta.as_ref().is_some_and(|m| m.0 == *id);
+              let short_dir = local_project_name(cwd);
+              let tab_cls = if is_sel {
+                "inline-flex shrink-0 items-center gap-1.5 rounded border border-primary/40 bg-background px-2 py-0.5 text-[11px] font-medium text-foreground"
+              } else {
+                "inline-flex shrink-0 items-center gap-1.5 rounded border border-transparent px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-background/60 hover:text-foreground"
+              };
+              let dot_cls = if *running {
+                "h-1.5 w-1.5 rounded-full bg-emerald-500"
+              } else {
+                "h-1.5 w-1.5 rounded-full bg-muted-foreground/50"
+              };
+              rsx! {
+                div { key: "qtab-{id}", class: "{tab_cls}",
+                  button {
+                    r#type: "button",
+                    class: "inline-flex items-center gap-1.5 max-w-44 truncate",
+                    title: "{cwd}",
+                    onclick: move |_| active_id.set(Some(tid_sel.clone())),
+                    span { class: "{dot_cls}" }
+                    span { class: "truncate", "{title} · {short_dir}" }
+                  }
+                  button {
+                    r#type: "button",
+                    class: "rounded px-0.5 text-[10px] text-muted-foreground hover:bg-destructive/15 hover:text-destructive",
+                    title: locale.pick("关闭此终端", "Close terminal"),
+                    onclick: move |_| state.close_local_terminal(&tid_close),
+                    "×"
+                  }
+                }
+              }
+            }
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "h-6 px-1.5 text-xs shrink-0 whitespace-nowrap",
+            title: locale.pick("新建本机终端（当前项目目录）", "New local terminal in active project directory"),
+            onclick: move |_| {
+              let cwd = state
+                .active_local_project
+                .peek()
+                .clone()
+                .unwrap_or_else(default_local_cwd);
+              let _ = state.spawn_local_terminal(None, Some(cwd), false);
+              term_pinned_bottom.set(true);
+            },
+            "+"
+          }
+        }
+
+        div { class: "flex shrink-0 items-center gap-1",
+          if let Some((cur_id, _title, cur_cwd, _exited)) = active_meta.clone() {
+            {
+              let clear_id = cur_id.clone();
+              let ext_cwd = cur_cwd.clone();
+              rsx! {
+                span {
+                  class: "hidden xl:inline truncate dsh-mono text-[10px] text-muted-foreground max-w-48 pr-1",
+                  title: "{cur_cwd}",
+                  "{cur_cwd} · {active_cols}×{active_rows}"
+                }
+                Button {
+                  variant: ButtonVariant::Ghost,
+                  size: ButtonSize::Xs,
+                  class: "h-6 px-1.5 text-[11px] whitespace-nowrap",
+                  disabled: !active_running,
+                  onclick: move |_| paste_drawer_clipboard(),
+                  {locale.pick("粘贴", "Paste")}
+                }
+                Button {
+                  variant: ButtonVariant::Ghost,
+                  size: ButtonSize::Xs,
+                  class: "h-6 px-1.5 text-[11px] whitespace-nowrap",
+                  disabled: !active_running,
+                  onclick: move |_| state.send_local_terminal_bytes("\x03"),
+                  "Ctrl+C"
+                }
+                Button {
+                  variant: ButtonVariant::Ghost,
+                  size: ButtonSize::Xs,
+                  class: "h-6 px-1.5 text-[11px] whitespace-nowrap",
+                  onclick: move |_| state.clear_local_terminal(&clear_id),
+                  {locale.pick("清屏", "Clear")}
+                }
+                if can_open_external_terminal() {
+                  Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Xs,
+                    class: "hidden md:inline-flex h-6 px-1.5 text-[11px] whitespace-nowrap",
+                    onclick: move |_| {
+                      let pref = state.terminal_appearance.peek().external_terminal;
+                      if let Ok(cmd) = build_local_terminal_command(&ext_cwd) {
+                        launch_external_terminal_async(state, pref, cmd);
+                      }
+                    },
+                    "{ext_btn_label}"
+                  }
+                }
+              }
+            }
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "h-6 px-1.5 text-[11px] whitespace-nowrap",
+            title: locale.pick("切换抽屉高度", "Cycle drawer height"),
+            onclick: move |_| {
+              let next = next_quick_terminal_height(*drawer_height.peek());
+              drawer_height.set(next);
+            },
+            "{height_px}px"
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "h-6 px-1.5 text-[11px] whitespace-nowrap",
+            title: locale.pick("在完整终端页打开", "Expand to full Terminal view"),
+            onclick: move |_| {
+              let mut open_sig = state.quick_terminal_open;
+              open_sig.set(false);
+              let mut tab_sig = state.preferred_runtime_tab;
+              tab_sig.set("local".to_string());
+              let mut nav_sig = state.nav;
+              nav_sig.set(NavSection::Runtime);
+            },
+            {locale.pick("全屏页", "Expand")}
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "h-6 px-1.5 text-[11px] whitespace-nowrap",
+            title: locale.pick("隐藏抽屉（终端保持后台运行，⌃` 重新打开）", "Hide drawer (keeps PTY running, press ⌃` to reopen)"),
+            onclick: move |_| {
+              let mut open_sig = state.quick_terminal_open;
+              open_sig.set(false);
+            },
+            "✕"
+          }
+        }
+      }
+
+      // Live interactive PTY canvas
+      div {
+        tabindex: "0",
+        role: "textbox",
+        "aria-label": locale.pick("底部快捷本机 PTY 终端", "Bottom quick local PTY terminal"),
+        class: "overflow-auto px-3 py-2 outline-none focus:ring-1 focus:ring-primary/50 focus:ring-inset select-text",
+        style: "height:{height_px}px;{canvas_css}",
+        onmounted: move |evt: MountedEvent| {
+          term_viewport.set(Some(evt.data()));
+          if active_running {
+            schedule_drawer_fit();
+          }
+        },
+        onresize: move |_: ResizeEvent| {
+          if active_running {
+            schedule_drawer_fit();
+          }
+        },
+        onscroll: move |_| {
+          if let Some(el) = term_viewport.peek().clone() {
+            spawn(async move {
+              if let (Ok(offset), Ok(rect), Ok(size)) = (
+                el.get_scroll_offset().await,
+                el.get_client_rect().await,
+                el.get_scroll_size().await,
+              ) {
+                let near = crate::views::chat::is_near_bottom(
+                  offset.y,
+                  rect.size.height,
+                  size.height,
+                  40.0,
+                );
+                if *term_pinned_bottom.peek() != near {
+                  term_pinned_bottom.set(near);
+                }
+              }
+            });
+          }
+        },
+        onpaste: move |evt: ClipboardEvent| {
+          if !active_running {
+            return;
+          }
+          evt.prevent_default();
+          paste_drawer_clipboard();
+        },
+        onkeydown: move |evt: KeyboardEvent| {
+          if !active_running {
+            return;
+          }
+          let is_paste = matches!(&evt.key(), Key::Character(c) if c.eq_ignore_ascii_case("v"))
+            && (evt.modifiers().meta()
+              || (evt.modifiers().ctrl() && evt.modifiers().shift()));
+          if is_paste {
+            evt.prevent_default();
+            paste_drawer_clipboard();
+            return;
+          }
+          if let Some(seq) = encode_terminal_key(&evt.key(), evt.modifiers()) {
+            evt.prevent_default();
+            state.send_local_terminal_bytes(&seq);
+          }
+        },
+        if active_is_empty {
+          div { class: "opacity-65 text-xs",
+            if active_running {
+              {locale.pick(
+                "(本机快捷终端正在启动 Shell 与 Starship...)",
+                "(Starting local quick terminal shell and Starship...)",
+              )}
+            } else {
+              {locale.pick(
+                "(点击左上角 + 在当前项目目录新建本机终端，按 ⌃` 可随时折叠/展开)",
+                "(Click + above to start a local shell in the active project, or press ⌃` to toggle)",
+              )}
+            }
+          }
+        } else {
+          for row in active_lines.iter() {
+            TerminalRowView {
+              key: "qdraw-{row.key}",
+              line: row.line.clone(),
+              palette: pal_shared.clone(),
+            }
+          }
+        }
+        div {
+          class: "h-px w-full",
+          "aria-hidden": "true",
+          onmounted: move |evt: MountedEvent| {
+            term_bottom_sentinel.set(Some(evt.data()));
+          },
+        }
+      }
+    }
+  }
+}
+
 #[component]
 fn JobsPanel(session_id: String) -> Element {
   let state = use_context::<AppState>();
@@ -3275,5 +3687,10 @@ mod tests {
       format_terminal_paste("safe\x1b[201~evil\x1b[200~", true),
       "\x1b[200~safeevil\x1b[201~"
     );
+
+    assert_eq!(next_quick_terminal_height(220), 280);
+    assert_eq!(next_quick_terminal_height(280), 420);
+    assert_eq!(next_quick_terminal_height(420), 220);
+    assert_eq!(next_quick_terminal_height(999), 280);
   }
 }
