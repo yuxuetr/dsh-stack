@@ -36,7 +36,7 @@ use crate::local_fs::{
 use crate::markdown::{
   HighlightedCodeView, MarkdownView, extract_markdown_toc, parse_markdown,
 };
-use crate::state::{AppState, BannerKind, NavSection};
+use crate::state::{AppState, BannerKind, InternalDraggedFile, NavSection};
 use crate::syntax::{
   MAX_HTML_PREVIEW_BYTES, MAX_PDF_PREVIEW_BYTES, MAX_SPREADSHEET_PREVIEW_BYTES, ParsedSpreadsheet,
   SyntaxLang, delimited_table_kind, encode_pdf_data_uri_for, html_iframe_sandbox_attr,
@@ -1002,6 +1002,8 @@ pub fn FilePreviewPane(
   let path_save_btn = path.clone();
   let local_root_save_key = local_root.clone();
   let path_save_key = path.clone();
+  let drag_header_path = path.clone();
+  let drag_header_root = local_root.clone();
 
   let save_local_edit = move |root: String, rel: String| {
     let mut saving_sig = saving;
@@ -1068,7 +1070,29 @@ pub fn FilePreviewPane(
   rsx! {
     div { class: "flex h-full min-h-0 flex-col overflow-hidden",
       div { class: "flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-2 text-xs shrink-0",
-        div { class: "min-w-0 flex-1",
+        div {
+          class: "min-w-0 flex-1 cursor-grab active:cursor-grabbing",
+          draggable: "true",
+          title: locale.pick(
+            "按住此处拖入对话区即可插入 @引用或图片附件",
+            "Drag header into chat to insert @mention or attach image",
+          ),
+          ondragstart: move |_| {
+            if let Some(st) = state {
+              let mut df = st.dragged_file;
+              df.set(Some(InternalDraggedFile {
+                path: drag_header_path.clone(),
+                local_root: drag_header_root.clone(),
+                is_dir: false,
+              }));
+            }
+          },
+          ondragend: move |_| {
+            if let Some(st) = state {
+              let mut df = st.dragged_file;
+              df.set(None);
+            }
+          },
           div { class: "truncate font-semibold text-foreground dsh-mono", "{path}" }
           if let Some(abs) = abs_path {
             div { class: "truncate text-[11px] text-muted-foreground dsh-mono", "{abs}" }

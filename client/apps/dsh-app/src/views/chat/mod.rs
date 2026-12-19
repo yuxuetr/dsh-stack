@@ -42,7 +42,7 @@ use dsh_client_rs::{
   SessionAddress, SessionCreateRequest, SessionFollowFrame, SessionFollowRequest,
   SessionForkRequest, SessionListRequest, SessionPageRequest, SessionPromptRequest,
   SessionReferenceMentionCandidate, SessionSearchValue, SessionSelectModelRequest, SessionSummary,
-  SidechatForkRequest, SkillEntry,
+  SidechatForkRequest, SkillEntry, WorkspaceByteRange, WorkspaceByteReadOptions,
 };
 use uuid::Uuid;
 
@@ -54,11 +54,14 @@ use crate::composer::{
 use crate::download;
 use crate::hosts::ComposerSendMode;
 use crate::i18n::{CopyKey, Locale};
-use crate::state::{AppState, BannerKind, NavSection};
+use crate::local_fs::read_local_file_bytes;
+use crate::state::{AppState, BannerKind, NavSection, append_mention_to_draft};
 use crate::transcript::{
   StreamingDraft, TranscriptEntry, TranscriptState, WorktreeBadgeInfo,
   apply_assistant_stream_frame, session_display_title,
 };
+use crate::views::file_preview::{MAX_IMAGE_PREVIEW_BYTES, image_mime_for_path};
+use crate::views::files::format_file_at_mention;
 use crate::views::subagents::{
   AgentTeamPanel, SubagentNavTarget, SubagentTreeBar, SubagentViewerDialog,
 };
@@ -968,16 +971,129 @@ pub fn ChatView() -> Element {
         ondrop: move |evt: DragEvent| {
           evt.prevent_default();
           drag_depth.set(0);
+          let mut df_sig = state.dragged_file;
+          let internal_drag = df_sig.write().take();
           let Some(sid) = state.snapshot.peek().active_session_id.clone() else {
             state.notify(
               BannerKind::Info,
               locale.pick(
-                "请先选择或新建一个会话后再拖入附件",
+                "请先选择或新建一个会话后再拖入文件",
                 "Please select or create a session before dropping files",
               ),
             );
             return;
           };
+          if let Some(dragged) = internal_drag {
+            let loc = *state.locale.peek();
+            let mention_target = if let Some(root) = dragged.local_root.as_deref() {
+              format!(
+                "{}/{}",
+                root.trim_end_matches('/'),
+                dragged.path.trim_start_matches('/')
+              )
+            } else {
+              dragged.path.clone()
+            };
+            let mention = format_file_at_mention(&mention_target);
+            if !dragged.is_dir
+              && let Some(mime) = image_mime_for_path(&dragged.path)
+            {
+              let drag_path = dragged.path.clone();
+              let drag_root = dragged.local_root.clone();
+              let fallback_mention = mention.clone();
+              let file_name = drag_path
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("image.png")
+                .to_string();
+              spawn(async move {
+                let bytes_opt: Option<Vec<u8>> = if let Some(root) = drag_root {
+                  #[cfg(not(target_arch = "wasm32"))]
+                  {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = std::thread::Builder::new()
+                      .name("dsh-drag-local-img".to_string())
+                      .spawn(move || {
+                        let _ = tx.send(read_local_file_bytes(
+                          &root,
+                          &drag_path,
+                          MAX_IMAGE_PREVIEW_BYTES,
+                        ));
+                      });
+                    rx.await
+                      .ok()
+                      .and_then(Result::ok)
+                      .filter(|b| b.eof && b.data.len() <= MAX_IMAGE_PREVIEW_BYTES)
+                      .map(|b| b.data)
+                  }
+                  #[cfg(target_arch = "wasm32")]
+                  {
+                    read_local_file_bytes(&root, &drag_path, MAX_IMAGE_PREVIEW_BYTES)
+                      .ok()
+                      .filter(|b| b.eof && b.data.len() <= MAX_IMAGE_PREVIEW_BYTES)
+                      .map(|b| b.data)
+                  }
+                } else if let Some(client) = state.client.peek().clone() {
+                  client
+                    .read_workspace_file_bytes(
+                      sid.clone(),
+                      drag_path,
+                      WorkspaceByteReadOptions {
+                        range: Some(WorkspaceByteRange {
+                          offset: Some(0),
+                          length: Some((MAX_IMAGE_PREVIEW_BYTES + 1) as u64),
+                        }),
+                        base_file: None,
+                      },
+                    )
+                    .await
+                    .ok()
+                    .filter(|b| b.eof && b.data.len() <= MAX_IMAGE_PREVIEW_BYTES)
+                    .map(|b| b.data)
+                } else {
+                  None
+                };
+
+                if let Some(bytes) = bytes_opt {
+                  stage_and_upload(sid, file_name.clone(), Some(mime.to_string()), bytes);
+                  state.notify(
+                    BannerKind::Info,
+                    if loc == Locale::EnUs {
+                      format!("Staged image attachment from workspace: {file_name}")
+                    } else {
+                      format!("已暂存拖入图片附件：{file_name}")
+                    },
+                  );
+                } else if !fallback_mention.is_empty() {
+                  let existing = state.peek_draft_for_session(Some(&sid));
+                  let next = append_mention_to_draft(&existing, &fallback_mention);
+                  state.set_draft_for_session(Some(&sid), next);
+                  state.notify(
+                    BannerKind::Info,
+                    if loc == Locale::EnUs {
+                      format!("Inserted file reference {fallback_mention}")
+                    } else {
+                      format!("已插入文件引用 {fallback_mention}")
+                    },
+                  );
+                }
+              });
+            } else if !mention.is_empty() {
+              let existing = state.peek_draft_for_session(Some(&sid));
+              let next = append_mention_to_draft(&existing, &mention);
+              state.set_draft_for_session(Some(&sid), next);
+              state.notify(
+                BannerKind::Info,
+                if loc == Locale::EnUs {
+                  format!("Inserted file reference {mention}")
+                } else {
+                  format!("已插入文件引用 {mention}")
+                },
+              );
+            }
+            return;
+          }
           let files = evt.files();
           if files.is_empty() {
             return;
@@ -1002,15 +1118,41 @@ pub fn ChatView() -> Element {
         },
 
         if drag_depth() > 0 && active_session_id.is_some() {
-          div { class: "pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-background/90 backdrop-blur-xs shadow-lg",
-            div { class: "text-base font-semibold text-primary",
-              if locale == Locale::EnUs { "Drop files to upload attachments" } else { "松开鼠标即可上传附件" }
-            }
-            div { class: "text-xs text-muted-foreground",
-              if locale == Locale::EnUs {
-                "Supports multiple files and image thumbnail previews (up to 20 MB per file, max 12 files)"
-              } else {
-                "支持多文件拖放与图片缩略图预览（单文件上限 20 MB，最多 12 个）"
+          {
+            let active_internal_drag = state.dragged_file.read().clone();
+            rsx! {
+              div { class: "pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-background/90 backdrop-blur-xs shadow-lg",
+                if let Some(df) = active_internal_drag {
+                  if !df.is_dir && image_mime_for_path(&df.path).is_some() {
+                    div { class: "text-base font-semibold text-primary",
+                      if locale == Locale::EnUs {
+                        "Drop to stage image attachment"
+                      } else {
+                        "松开鼠标即可暂存图片附件"
+                      }
+                    }
+                  } else {
+                    div { class: "text-base font-semibold text-primary",
+                      if locale == Locale::EnUs {
+                        "Drop to insert @mention into composer"
+                      } else {
+                        "松开鼠标即可插入 @路径引用"
+                      }
+                    }
+                  }
+                  div { class: "dsh-mono text-xs text-muted-foreground", "{df.path}" }
+                } else {
+                  div { class: "text-base font-semibold text-primary",
+                    if locale == Locale::EnUs { "Drop files to upload attachments" } else { "松开鼠标即可上传附件" }
+                  }
+                  div { class: "text-xs text-muted-foreground",
+                    if locale == Locale::EnUs {
+                      "Supports multiple files and image thumbnail previews (up to 20 MB per file, max 12 files)"
+                    } else {
+                      "支持多文件拖放与图片缩略图预览（单文件上限 20 MB，最多 12 个）"
+                    }
+                  }
+                }
               }
             }
           }

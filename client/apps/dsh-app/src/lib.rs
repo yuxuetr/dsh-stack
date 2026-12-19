@@ -2475,4 +2475,51 @@ flowchart LR
     assert!(en_pdf.contains("~2 pages"));
     assert!(!en_pdf.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
   }
+
+  #[test]
+  fn internal_file_drag_helpers_and_draggable_headers_work_without_eval() {
+    use crate::i18n::Locale;
+    use crate::state::append_mention_to_draft;
+    use crate::views::file_preview::{FilePreviewPane, FilePreviewPayload};
+
+    assert_eq!(append_mention_to_draft("", "@src/main.rs"), "@src/main.rs ");
+    assert_eq!(
+      append_mention_to_draft("check", "@src/main.rs"),
+      "check @src/main.rs "
+    );
+    assert_eq!(
+      append_mention_to_draft("check ", "@\"docs/my spec.md\""),
+      "check @\"docs/my spec.md\" "
+    );
+
+    let mut dom = VirtualDom::new_with_props(
+      |target: Locale| {
+        let mut state = AppState::init();
+        state.locale.set(target);
+        provide_context(state);
+        rsx! {
+          FilePreviewPane {
+            session_id: "sess-1".to_string(),
+            path: "src/lib.rs".to_string(),
+            initial_payload: Some(FilePreviewPayload::Text(
+              dsh_client_rs::WorkspaceFileText {
+                absolute_path: "/workspaces/src/lib.rs".to_string(),
+                version: "v1".to_string(),
+                offset: 1,
+                lines: 1,
+                eof: true,
+                bytes: Some(12),
+                text: "fn main() {}".to_string(),
+              },
+            )),
+          }
+        }
+      },
+      Locale::EnUs,
+    );
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("draggable=\"true\""));
+    assert!(!html.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+  }
 }

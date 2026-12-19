@@ -18,7 +18,7 @@ use crate::local_fs::{
   search_local_files,
 };
 use crate::local_pty::default_local_cwd;
-use crate::state::{AppState, BannerKind, NavSection};
+use crate::state::{AppState, BannerKind, InternalDraggedFile, NavSection};
 use crate::transcript::session_display_title;
 use crate::views::file_preview::FilePreviewPane;
 use crate::views::git::GitExplorerPanel;
@@ -995,13 +995,36 @@ pub fn WorkspaceFilesPanel(
                 for m in matches.iter() {
                   {
                     let m_path = m.path.clone();
+                    let drag_path = m.path.clone();
+                    let drag_root = local_root.clone();
                     let is_dir = m.entry_type == "directory";
                     let sid = session_id.clone();
                     rsx! {
                       button {
                         key: "{m.path}",
                         r#type: "button",
-                        class: "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-accent transition-colors",
+                        draggable: "true",
+                        title: locale.pick(
+                          "拖入对话区即可插入 @引用或图片附件",
+                          "Drag into chat to insert @mention or attach image",
+                        ),
+                        class: "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-accent transition-colors",
+                        ondragstart: move |_| {
+                          if let Some(st) = state {
+                            let mut df = st.dragged_file;
+                            df.set(Some(InternalDraggedFile {
+                              path: drag_path.clone(),
+                              local_root: drag_root.clone(),
+                              is_dir,
+                            }));
+                          }
+                        },
+                        ondragend: move |_| {
+                          if let Some(st) = state {
+                            let mut df = st.dragged_file;
+                            df.set(None);
+                          }
+                        },
                         onclick: move |_| {
                           if is_dir {
                             search_results.set(None);
@@ -1051,19 +1074,42 @@ pub fn WorkspaceFilesPanel(
               for entry in visible_entries.iter() {
                 {
                   let rel = join_rel_path(&dir_now, &entry.name);
+                  let drag_path = rel.clone();
+                  let drag_root = local_root.clone();
                   let is_dir = entry.entry_type == "directory";
                   let is_selected = selected_file_path.read().as_deref() == Some(rel.as_str());
                   let sid = session_id.clone();
                   let row_cls = if is_selected {
-                    "flex w-full items-center justify-between gap-2 rounded-md bg-accent px-2.5 py-1.5 text-left text-xs text-accent-foreground"
+                    "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md bg-accent px-2.5 py-1.5 text-left text-xs text-accent-foreground"
                   } else {
-                    "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-accent/60 transition-colors"
+                    "flex w-full cursor-grab active:cursor-grabbing items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-accent/60 transition-colors"
                   };
                   rsx! {
                     button {
                       key: "{rel}",
                       r#type: "button",
+                      draggable: "true",
+                      title: locale.pick(
+                        "拖入对话区即可插入 @引用或图片附件",
+                        "Drag into chat to insert @mention or attach image",
+                      ),
                       class: "{row_cls}",
+                      ondragstart: move |_| {
+                        if let Some(st) = state {
+                          let mut df = st.dragged_file;
+                          df.set(Some(InternalDraggedFile {
+                            path: drag_path.clone(),
+                            local_root: drag_root.clone(),
+                            is_dir,
+                          }));
+                        }
+                      },
+                      ondragend: move |_| {
+                        if let Some(st) = state {
+                          let mut df = st.dragged_file;
+                          df.set(None);
+                        }
+                      },
                       onclick: move |_| {
                         if is_dir {
                           load_dir(sid.clone(), rel.clone());

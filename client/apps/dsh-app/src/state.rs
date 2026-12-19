@@ -374,6 +374,30 @@ pub fn pick_next_active_session_id(
   remaining_ids.first().cloned()
 }
 
+/// In-app drag payload for dragging files from the file tree or preview header into chat
+/// (pure Dioxus state, zero JS `eval`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalDraggedFile {
+  pub path: String,
+  pub local_root: Option<String>,
+  pub is_dir: bool,
+}
+
+/// Append a formatted `@path` mention to an existing composer draft with clean spacing.
+pub fn append_mention_to_draft(existing: &str, mention: &str) -> String {
+  let clean = mention.trim();
+  if clean.is_empty() {
+    return existing.to_string();
+  }
+  if existing.is_empty() {
+    format!("{clean} ")
+  } else if existing.ends_with(char::is_whitespace) {
+    format!("{existing}{clean} ")
+  } else {
+    format!("{existing} {clean} ")
+  }
+}
+
 /// Shared copyable reactive context for the entire Dioxus application.
 #[derive(Clone, Copy)]
 pub struct AppState {
@@ -405,6 +429,7 @@ pub struct AppState {
   pub local_terminal_error: Signal<Option<String>>,
   pub quick_terminal_open: Signal<bool>,
   pub quick_terminal_height_px: Signal<u16>,
+  pub dragged_file: Signal<Option<InternalDraggedFile>>,
 }
 
 impl AppState {
@@ -465,6 +490,7 @@ impl AppState {
       local_terminal_error: use_signal(|| None),
       quick_terminal_open: use_signal(|| false),
       quick_terminal_height_px: use_signal(|| 280u16),
+      dragged_file: use_signal(|| None),
     }
   }
 
