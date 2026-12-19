@@ -82,19 +82,30 @@ bash dsh-stack/client/scripts/run-ios-sim.sh --screenshot /tmp/dsh-ios.png
 
 ### 2.2 iOS 真机签名与安装（`run-ios-device.sh`）
 
-已提供真机检测、签名与 `devicectl` 安装脚手架 `dsh-stack/client/scripts/run-ios-device.sh`：
+已提供真机检测、Wildcard/精确描述文件自动匹配、Entitlements 展开、iOS AppIcon 编译与 `devicectl` 安装脚本 `dsh-stack/client/scripts/run-ios-device.sh`：
 
 ```bash
-# 1. 检测 Xcode / devicectl / Rust aarch64-apple-ios / 已配对物理 iPhone / 签名身份与描述文件
+# 1. 检测 Xcode / devicectl / Rust aarch64-apple-ios / 已配对物理 iPhone / 匹配证书与未过期描述文件
 bash dsh-stack/client/scripts/run-ios-device.sh --check-only
 
-# 2. 仅编译 arm64 真机包（支持无描述文件时预构建）
+# 2. 仅编译并签名 arm64 真机包（不自动安装）
 bash dsh-stack/client/scripts/run-ios-device.sh --build-only
 
-# 3. 拥有个人免费 Apple ID（7 天签名）或付费开发者描述文件后一键签名安装并启动
+# 3. 一键编译、自动匹配未过期描述文件（优先精确 Bundle ID，自动回退包含当前设备 UDID 的 Wildcard）、
+#    按证书 SHA-1 精准签名并安装启动（可按需自定义主屏名称与 Bundle ID）
+bash dsh-stack/client/scripts/run-ios-device.sh
+bash dsh-stack/client/scripts/run-ios-device.sh --display-name "DSH" --bundle-id dev.dshstack.desktop
+
+# 4. 如需手动指定描述文件或仅改名重签安装（跳过重新编译 Rust）
 bash dsh-stack/client/scripts/run-ios-device.sh \
+  --skip-build \
+  --display-name "DSH" \
   --provisioning-profile ~/Downloads/dsh-desktop.mobileprovision
 ```
+
+真机打包细节说明：
+- **Wildcard 自动匹配与 Entitlements 展开**：脚本自动过滤已过期描述文件，优先匹配精确 Bundle ID、其次匹配前缀/全通配符（`<TeamID>.*`）且覆盖当前物理设备 UDID 的描述文件，并按 `DeveloperCertificates` SHA-1 指纹与 Keychain 开发证书精准配对；签名时自动把 `application-identifier` 与 `keychain-access-groups` 中的 `<TeamID>.*` 展开为 `<TeamID>.<BundleID>`，避免真机 `installd` 报 `InvalidEntitlements`。
+- **iOS 全出血图标与 `Info.plist` 规范化**：自动将 SVG 图标去透明边距渲染为不透明 1024×1024 PNG，经 `xcrun actool` 编译为 `Assets.car` 并合并 `CFBundleIcons`，同时补齐 `CFBundleDisplayName`、`UILaunchScreen`、`CFBundleSupportedPlatforms`（`iPhoneOS`）与 iOS 27 `DshSceneDelegate` 声明。
 
 > 免证书日常替代方案：在 iPhone Safari 打开你的 DSH Server HTTPS 站点（如 `https://dsh.example.com`）→ 分享 → 「添加到主屏幕」，即可作为全屏独立 PWA 使用，同样享有 `< 768px` 底部安全区导航栏、44px 触控弹窗与 iOS 16.4+ 标准 Web Push 推送通知。
 
