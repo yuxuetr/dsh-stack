@@ -260,6 +260,11 @@ if [[ "${DSH_ENABLE_IM:-0}" == "1" ]]; then
   echo "[dsh-api-server] IM Connector overlay enabled (imConnector/* pure-Host Remote)"
 fi
 
+if [[ "${DSH_ENABLE_EXPERIMENTAL:-0}" == "1" ]]; then
+  EXTRA_PATCH_ARGS+=(--patch /app/dsh-stack/server/profile/experimental.patch.yml)
+  echo "[dsh-api-server] Experimental Host overlay enabled (auto-resume, session-search, hooks, ralph, auto-review, cot-translation, timeline)"
+fi
+
 if [[ -n "${DSH_EXTRA_PATCHES:-}" ]]; then
   IFS=',' read -r -a RAW_PATCHES <<< "${DSH_EXTRA_PATCHES}"
   for p in "${RAW_PATCHES[@]}"; do

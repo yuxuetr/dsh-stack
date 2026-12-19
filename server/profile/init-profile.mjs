@@ -187,6 +187,66 @@ const OPTIONAL_IM_HOST_PACKAGES = [
   },
 ]
 
+// Opt-in pure-Host experimental capability packages linked when `DSH_ENABLE_EXPERIMENTAL=1`
+// or `experimental.patch.yml` is listed.
+const OPTIONAL_EXPERIMENTAL_HOST_PACKAGES = [
+  {
+    name: '@deepseek-ai/dsh-session-auto-resume',
+    sourceDir: join(appRoot, 'packages/experimental/session-auto-resume'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-session-query-sqlite',
+    sourceDir: join(appRoot, 'packages/session-query/session-query-sqlite'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-tool-session-query',
+    sourceDir: join(appRoot, 'packages/experimental/tool-session-query'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-hooks-claude-code',
+    sourceDir: join(appRoot, 'packages/experimental/hooks-claude-code'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-hooks-codex',
+    sourceDir: join(appRoot, 'packages/experimental/hooks-codex'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-workflow-ptc',
+    sourceDir: join(appRoot, 'packages/workflow/workflow-ptc'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-tool-ralph',
+    sourceDir: join(appRoot, 'packages/experimental/tool-ralph'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-experimental-auto-review',
+    sourceDir: join(appRoot, 'packages/experimental/auto-review'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-experimental-translator',
+    sourceDir: join(appRoot, 'packages/experimental/translator'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-experimental-client-ui-cot-translation',
+    sourceDir: join(appRoot, 'packages/experimental/client-ui-cot-translation'),
+    version: '0.3.0-alpha.1',
+  },
+  {
+    name: '@deepseek-ai/dsh-timeline',
+    sourceDir: join(appRoot, 'packages/experimental/timeline'),
+    version: '0.3.0-alpha.1',
+  },
+]
+
 const profileName = process.argv[2] ?? 'api-server'
 const dshHome = process.env.DSH_HOME
   ? resolve(process.env.DSH_HOME)
@@ -236,6 +296,9 @@ const browserOverlayEnabled =
 const forgeOverlayEnabled =
   process.env.DSH_ENABLE_FORGE === '1' ||
   extraPatchList.some((item) => item.endsWith('forge.patch.yml'))
+const experimentalOverlayEnabled =
+  process.env.DSH_ENABLE_EXPERIMENTAL === '1' ||
+  extraPatchList.some((item) => item.endsWith('experimental.patch.yml'))
 
 const packagesToLink = [
   ...EXTRA_HOST_PACKAGES,
@@ -243,6 +306,7 @@ const packagesToLink = [
   ...(browserOverlayEnabled ? OPTIONAL_BROWSER_HOST_PACKAGES : []),
   ...(forgeOverlayEnabled ? OPTIONAL_FORGE_HOST_PACKAGES : []),
   ...(imOverlayEnabled ? OPTIONAL_IM_HOST_PACKAGES : []),
+  ...(experimentalOverlayEnabled ? OPTIONAL_EXPERIMENTAL_HOST_PACKAGES : []),
 ]
 
 const linkedExtraDeps = {}

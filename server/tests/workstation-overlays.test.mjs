@@ -203,3 +203,67 @@ test('local-agent.sh binds strictly to 127.0.0.1 and reports redacted JSON statu
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('experimental.patch.yml mounts pure-Host experimental capabilities and gates hook configs safely', () => {
+  const yaml = readFileSync(join(profileDir, 'experimental.patch.yml'), 'utf8')
+  const expectedPkgs = [
+    '@deepseek-ai/dsh-session-auto-resume',
+    '@deepseek-ai/dsh-session-query-sqlite',
+    '@deepseek-ai/dsh-tool-session-query',
+    '@deepseek-ai/dsh-hooks-claude-code',
+    '@deepseek-ai/dsh-hooks-codex',
+    '@deepseek-ai/dsh-workflow-ptc',
+    '@deepseek-ai/dsh-tool-ralph',
+    '@deepseek-ai/dsh-experimental-auto-review',
+    '@deepseek-ai/dsh-experimental-translator',
+    '@deepseek-ai/dsh-experimental-client-ui-cot-translation',
+    '@deepseek-ai/dsh-timeline',
+  ]
+  for (const pkg of expectedPkgs) {
+    assert.ok(yaml.includes(pkg), `experimental.patch.yml must mount ${pkg}`)
+  }
+  assert.match(yaml, /disabled:\s*!!js\s+"!process\.env\.DSH_CLAUDE_HOOKS_CONFIG"/)
+  assert.match(yaml, /disabled:\s*!!js\s+"!process\.env\.DSH_CODEX_HOOKS_CONFIG"/)
+  const nonCommentYaml = yaml
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith('#'))
+    .join('\n')
+  assert.equal(nonCommentYaml.includes('/client'), false, 'experimental overlay must mount only Node Host entrypoints')
+})
+
+test('init-profile.mjs conditionally links experimental Host packages when DSH_ENABLE_EXPERIMENTAL=1', () => {
+  const homeOff = mkdtempSync(join(tmpdir(), 'dsh-exp-off-'))
+  const homeOn = mkdtempSync(join(tmpdir(), 'dsh-exp-on-'))
+  try {
+    execFileSync(process.execPath, [initProfilePath, 'api-server'], {
+      env: { ...process.env, DSH_HOME: homeOff, DSH_ENABLE_EXPERIMENTAL: '0', DSH_EXTRA_PATCHES: '' },
+    })
+    const offMods = join(homeOff, 'profiles/api-server/node_modules/@deepseek-ai')
+    assert.equal(existsSync(join(offMods, 'dsh-session-auto-resume')), false)
+    assert.equal(existsSync(join(offMods, 'dsh-experimental-translator')), false)
+    assert.equal(existsSync(join(offMods, 'dsh-timeline')), false)
+
+    execFileSync(process.execPath, [initProfilePath, 'api-server'], {
+      env: { ...process.env, DSH_HOME: homeOn, DSH_ENABLE_EXPERIMENTAL: '1', DSH_EXTRA_PATCHES: '' },
+    })
+    const onMods = join(homeOn, 'profiles/api-server/node_modules/@deepseek-ai')
+    for (const dir of [
+      'dsh-session-auto-resume',
+      'dsh-session-query-sqlite',
+      'dsh-tool-session-query',
+      'dsh-hooks-claude-code',
+      'dsh-hooks-codex',
+      'dsh-workflow-ptc',
+      'dsh-tool-ralph',
+      'dsh-experimental-auto-review',
+      'dsh-experimental-translator',
+      'dsh-experimental-client-ui-cot-translation',
+      'dsh-timeline',
+    ]) {
+      assert.equal(existsSync(join(onMods, dir)), true, `expected ${dir} linked when DSH_ENABLE_EXPERIMENTAL=1`)
+    }
+  } finally {
+    rmSync(homeOff, { recursive: true, force: true })
+    rmSync(homeOn, { recursive: true, force: true })
+  }
+})

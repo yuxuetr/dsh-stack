@@ -22,6 +22,7 @@ export const ALLOWED_HOST_ONLY_CLIENT_UI_PACKAGES = new Set([
   '@deepseek-ai/dsh-client-ui-sidechat',
   '@deepseek-ai/dsh-client-ui-im-connector',
   '@deepseek-ai/dsh-experimental-client-ui-forge',
+  '@deepseek-ai/dsh-experimental-client-ui-cot-translation',
 ])
 
 /** Browser-only packages forbidden in clientless API Server overlays. */
@@ -263,6 +264,10 @@ export function verifyServerReferences(upstreamRoot, stackRoot, pkgIndex) {
     '@deepseek-ai/dsh-forge-gitlab',
     '@deepseek-ai/dsh-experimental-forge-session',
     '@deepseek-ai/dsh-experimental-client-ui-forge',
+    '@deepseek-ai/dsh-session-auto-resume',
+    '@deepseek-ai/dsh-experimental-translator',
+    '@deepseek-ai/dsh-experimental-client-ui-cot-translation',
+    '@deepseek-ai/dsh-timeline',
   ]
   for (const pkgName of requiredControllerPackages) {
     if (!pkgIndex.has(pkgName)) {

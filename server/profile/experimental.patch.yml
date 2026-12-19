@@ -1,0 +1,83 @@
+# Opt-in pure-Host Experimental Capabilities overlay for clientless DSH API Server.
+#
+# Disabled by default; activate by setting in `/data/dsh-server/.env`:
+#   DSH_ENABLE_EXPERIMENTAL=1
+# (or by listing `/app/dsh-stack/server/profile/experimental.patch.yml` in `DSH_EXTRA_PATCHES`).
+#
+# Mounts only Node Host plugins and Host-only Typert Remotes (never loads browser `./client` bundles):
+# - `session-auto-resume`: Host restart/crash recovery (`sessionAutoResume/{watch,decide}`)
+# - `session-search` + `tool-session-query`: in-memory SQLite history search opened on first query
+# - `hooks-claude-code` / `hooks-codex`: external hook bridges (auto-disabled until `DSH_*_HOOKS_CONFIG` is set)
+# - `ralph-bundle` (`workflow-ptc` + `tool-ralph`): multi-round loop delegation
+# - `auto-review`: secondary LLM authorization review for Auto permission preset
+# - `translator` + `cot-translation`: reasoning translation Host Remote (`cotTranslation/{limits,translate}`)
+# - `timeline`: wire-projected hierarchical task tree & progress reports (`projections.timeline`)
+
+- insert:
+    # Startup resumption of Sessions interrupted by a Host restart/crash (`sessionAutoResume/*`).
+    - id: session-auto-resume
+      name: '@deepseek-ai/dsh-session-auto-resume'
+
+    # Isolated workspace history search backed by lazy in-memory SQLite index.
+    - id: optional-session-search
+      name: cordis:group
+      group: true
+      isolate:
+        sessionQuery: true
+      config:
+        - id: optional-session-query-sqlite
+          name: '@deepseek-ai/dsh-session-query-sqlite'
+          config:
+            path: ':memory:'
+            openAt: first-search
+        - id: optional-tool-session-query
+          name: '@deepseek-ai/dsh-tool-session-query'
+
+    # Optional Claude Code command-hook bridge (enabled only when `DSH_CLAUDE_HOOKS_CONFIG` points to a hooks JSON).
+    - id: hooks-claude-code
+      name: '@deepseek-ai/dsh-hooks-claude-code'
+      disabled: !!js "!process.env.DSH_CLAUDE_HOOKS_CONFIG"
+      config:
+        configPath: !!js process.env.DSH_CLAUDE_HOOKS_CONFIG
+
+    # Optional Codex command-hook bridge (enabled only when `DSH_CODEX_HOOKS_CONFIG` points to a hooks JSON).
+    - id: hooks-codex
+      name: '@deepseek-ai/dsh-hooks-codex'
+      disabled: !!js "!process.env.DSH_CODEX_HOOKS_CONFIG"
+      config:
+        configPath: !!js process.env.DSH_CODEX_HOOKS_CONFIG
+
+    # Isolated multi-round loop delegation workflow (`ralph`).
+    - id: optional-ralph
+      name: cordis:group
+      group: true
+      isolate:
+        workflowEngine: true
+      config:
+        - id: optional-ralph-workflow
+          name: '@deepseek-ai/dsh-workflow-ptc'
+          config:
+            provider: spawn
+        - id: tool-ralph
+          name: '@deepseek-ai/dsh-tool-ralph'
+          config:
+            subagentProvider: spawn
+            maxRounds: 64
+
+    # Per-tool LLM authorization review when the Auto permission preset is active.
+    - id: auto-review
+      name: '@deepseek-ai/dsh-experimental-auto-review'
+
+    # Machine translation service + pure-Host `cotTranslation/{limits,translate}` Remote (zero browser `./client` module).
+    - id: translator
+      name: '@deepseek-ai/dsh-experimental-translator'
+
+    - id: cot-translation
+      name: '@deepseek-ai/dsh-experimental-client-ui-cot-translation'
+      config:
+        provider: bing
+        targetLanguage: auto
+
+    # Wire-projected hierarchical task tree & stage reports (`projections.timeline` on `session/follow`).
+    - id: timeline-experimental
+      name: '@deepseek-ai/dsh-timeline'
