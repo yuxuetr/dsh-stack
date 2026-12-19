@@ -36,7 +36,7 @@ pub fn subscribe_foreground_resume() -> watch::Receiver<u64> {
 mod imp {
   use std::ffi::c_void;
   use std::ptr;
-  use std::sync::atomic::{AtomicPtr, Ordering};
+  use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
   use objc2::encode::{Encode, Encoding};
   use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, ClassBuilder, Sel};
@@ -80,21 +80,54 @@ mod imp {
 
   static ACTIVE_SCENE: AtomicPtr<AnyObject> = AtomicPtr::new(ptr::null_mut());
   static ACTIVE_WINDOW: AtomicPtr<AnyObject> = AtomicPtr::new(ptr::null_mut());
-  static DELEGATE_INSTANCE: AtomicPtr<AnyObject> = AtomicPtr::new(ptr::null_mut());
+  static ATTACHING: AtomicBool = AtomicBool::new(false);
+
+  /// Only touch `tao`'s own `TaoUIWindow`; never hijack UIKit system windows such as
+  /// `UITextEffectsWindow` or `UIRemoteKeyboardWindow` (doing so corrupts `scene.delegate.window`
+  /// and triggers infinite recursion inside `UIInputWindowController.loadView` when the software
+  /// keyboard opens).
+  unsafe fn is_tao_window(win: *mut AnyObject) -> bool {
+    if win.is_null() {
+      return false;
+    }
+    let Some(tao_cls) = AnyClass::get(c"TaoUIWindow") else {
+      return false;
+    };
+    unsafe { msg_send![win, isKindOfClass: tao_cls] }
+  }
+
+  fn rect_matches(a: CGRect, b: CGRect) -> bool {
+    (a.origin.x - b.origin.x).abs() < 0.5
+      && (a.origin.y - b.origin.y).abs() < 0.5
+      && (a.size.width - b.size.width).abs() < 0.5
+      && (a.size.height - b.size.height).abs() < 0.5
+  }
 
   unsafe fn attach_window_to_scene(window: *mut AnyObject, scene: *mut AnyObject) {
-    if window.is_null() || scene.is_null() {
+    if scene.is_null() || !unsafe { is_tao_window(window) } {
       return;
     }
+    if ATTACHING
+      .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+      .is_err()
+    {
+      return;
+    }
+
     let current_scene: *mut AnyObject = unsafe { msg_send![window, windowScene] };
-    if current_scene != scene {
+    let scene_changed = current_scene != scene;
+    if scene_changed {
       let () = unsafe { msg_send![window, setWindowScene: scene] };
     }
     let coord: *mut AnyObject = unsafe { msg_send![scene, coordinateSpace] };
     if !coord.is_null() {
       let bounds: CGRect = unsafe { msg_send![coord, bounds] };
       if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
-        let () = unsafe { msg_send![window, setFrame: bounds] };
+        let current_frame: CGRect = unsafe { msg_send![window, frame] };
+        let frame_changed = !rect_matches(current_frame, bounds);
+        if frame_changed || scene_changed {
+          let () = unsafe { msg_send![window, setFrame: bounds] };
+        }
         let root_vc: *mut AnyObject = unsafe { msg_send![window, rootViewController] };
         if !root_vc.is_null() {
           let root_view: *mut AnyObject = unsafe { msg_send![root_vc, view] };
@@ -103,30 +136,41 @@ mod imp {
               origin: CGPoint { x: 0.0, y: 0.0 },
               size: bounds.size,
             };
-            let () = unsafe { msg_send![root_view, setFrame: local] };
-            let () = unsafe { msg_send![root_view, setAutoresizingMask: AUTORESIZE_FULL] };
+            let rv_frame: CGRect = unsafe { msg_send![root_view, frame] };
+            let mut needs_layout = scene_changed || frame_changed || !rect_matches(rv_frame, local);
+            if needs_layout {
+              let () = unsafe { msg_send![root_view, setFrame: local] };
+              let () = unsafe { msg_send![root_view, setAutoresizingMask: AUTORESIZE_FULL] };
+            }
             let subviews: *mut AnyObject = unsafe { msg_send![root_view, subviews] };
             if !subviews.is_null() {
               let count: usize = unsafe { msg_send![subviews, count] };
               for i in 0..count {
                 let sub: *mut AnyObject = unsafe { msg_send![subviews, objectAtIndex: i] };
                 if !sub.is_null() {
-                  let () = unsafe { msg_send![sub, setFrame: local] };
-                  let () = unsafe { msg_send![sub, setAutoresizingMask: AUTORESIZE_FULL] };
+                  let sub_frame: CGRect = unsafe { msg_send![sub, frame] };
+                  if scene_changed || frame_changed || !rect_matches(sub_frame, local) {
+                    let () = unsafe { msg_send![sub, setFrame: local] };
+                    let () = unsafe { msg_send![sub, setAutoresizingMask: AUTORESIZE_FULL] };
+                    needs_layout = true;
+                  }
                 }
               }
             }
-            let () = unsafe { msg_send![root_view, setNeedsLayout] };
-            let () = unsafe { msg_send![root_view, layoutIfNeeded] };
+            if needs_layout {
+              let () = unsafe { msg_send![root_view, setNeedsLayout] };
+              let () = unsafe { msg_send![root_view, layoutIfNeeded] };
+            }
           }
         }
       }
     }
-    let delegate = DELEGATE_INSTANCE.load(Ordering::Acquire);
-    if !delegate.is_null() {
-      ACTIVE_WINDOW.store(window, Ordering::Release);
+    ACTIVE_WINDOW.store(window, Ordering::Release);
+    let is_hidden: bool = unsafe { msg_send![window, isHidden] };
+    if scene_changed || is_hidden {
+      let () = unsafe { msg_send![window, makeKeyAndVisible] };
     }
-    let () = unsafe { msg_send![window, makeKeyAndVisible] };
+    ATTACHING.store(false, Ordering::Release);
   }
 
   unsafe fn try_bind_existing_windows(scene: *mut AnyObject) -> bool {
@@ -134,7 +178,7 @@ mod imp {
       return false;
     }
     let pending = ACTIVE_WINDOW.load(Ordering::Acquire);
-    if !pending.is_null() {
+    if unsafe { is_tao_window(pending) } {
       unsafe { attach_window_to_scene(pending, scene) };
       return true;
     }
@@ -148,18 +192,10 @@ mod imp {
       return false;
     }
     let count: usize = unsafe { msg_send![windows, count] };
-    let tao_cls = AnyClass::get(c"TaoUIWindow");
     let mut attached = false;
     for i in 0..count {
       let win: *mut AnyObject = unsafe { msg_send![windows, objectAtIndex: i] };
-      if win.is_null() {
-        continue;
-      }
-      let is_match = match tao_cls {
-        Some(cls) => unsafe { msg_send![win, isKindOfClass: cls] },
-        None => true,
-      };
-      if is_match {
+      if unsafe { is_tao_window(win) } {
         unsafe { attach_window_to_scene(win, scene) };
         attached = true;
       }
@@ -182,7 +218,6 @@ mod imp {
     if !is_window_scene {
       return;
     }
-    DELEGATE_INSTANCE.store(this, Ordering::Release);
     ACTIVE_SCENE.store(scene, Ordering::Release);
 
     if !unsafe { try_bind_existing_windows(scene) } {
@@ -245,7 +280,9 @@ mod imp {
   }
 
   unsafe extern "C" fn window_setter(_this: *mut AnyObject, _cmd: Sel, win: *mut AnyObject) {
-    ACTIVE_WINDOW.store(win, Ordering::Release);
+    if win.is_null() || unsafe { is_tao_window(win) } {
+      ACTIVE_WINDOW.store(win, Ordering::Release);
+    }
   }
 
   unsafe extern "C" fn on_window_notification(
@@ -257,17 +294,17 @@ mod imp {
       return;
     }
     let win: *mut AnyObject = unsafe { msg_send![notification, object] };
-    if win.is_null() {
-      return;
-    }
-    let is_window: bool = unsafe { msg_send![win, isKindOfClass: class!(UIWindow)] };
-    if !is_window {
+    // Ignore UIKit internal windows (UITextEffectsWindow, UIRemoteKeyboardWindow, etc.).
+    if !unsafe { is_tao_window(win) } {
       return;
     }
     ACTIVE_WINDOW.store(win, Ordering::Release);
     let scene = ACTIVE_SCENE.load(Ordering::Acquire);
     if !scene.is_null() {
-      unsafe { attach_window_to_scene(win, scene) };
+      let current_scene: *mut AnyObject = unsafe { msg_send![win, windowScene] };
+      if current_scene != scene {
+        unsafe { attach_window_to_scene(win, scene) };
+      }
     }
   }
 

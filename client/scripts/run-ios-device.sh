@@ -504,6 +504,11 @@ info["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
 info["LSRequiresIPhoneOS"] = True
 info.setdefault("UIDeviceFamily", [1, 2])
 info.setdefault("UILaunchScreen", {})
+# Drop dangling LaunchScreen storyboard reference when no compiled storyboard exists in the bundle.
+if info.get("UILaunchStoryboardName") == "LaunchScreen" and not os.path.exists(
+    os.path.join(os.path.dirname(plist_path), "LaunchScreen.storyboardc")
+):
+    info.pop("UILaunchStoryboardName", None)
 info.setdefault(
     "UISupportedInterfaceOrientations",
     [
