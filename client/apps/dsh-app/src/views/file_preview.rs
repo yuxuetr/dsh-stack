@@ -6,6 +6,8 @@
 //! bounded read-only PDF preview (up to 10 MiB), syntax-highlighted source with
 //! line pagination, and live `watch_workspace_file` remote change notifications.
 
+use std::time::Duration;
+
 use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
@@ -21,7 +23,10 @@ use crate::clipboard;
 use crate::desktop;
 use crate::download;
 use crate::i18n::{CopyKey, Locale};
-use crate::local_fs::{read_local_file_bytes, read_local_file_text, resolve_local_dir_string};
+use crate::local_fs::{
+  MAX_LOCAL_EDIT_BYTES, read_local_file_bytes, read_local_file_full_text, read_local_file_text,
+  resolve_local_dir_string, stat_local_file_version, write_local_file_text,
+};
 use crate::markdown::{
   HighlightedCodeView, MarkdownView, extract_markdown_toc, parse_markdown,
 };
@@ -257,6 +262,11 @@ pub fn FilePreviewPane(
   let mut text_mode = use_signal(|| TextPreviewMode::Structured);
   let mut show_toc = use_signal(|| true);
   let mut lightbox_open = use_signal(|| false);
+  let mut edit_mode = use_signal(|| false);
+  let mut edit_draft = use_signal(String::new);
+  let mut edit_base_version = use_signal(|| None::<String>);
+  let mut edit_dirty = use_signal(|| false);
+  let saving = use_signal(|| false);
 
   let sid_load = session_id.clone();
   let path_load = path.clone();
@@ -271,6 +281,9 @@ pub fn FilePreviewPane(
       loading.set(true);
       error_msg.set(None);
       remote_notice.set(None);
+      edit_mode.set(false);
+      edit_dirty.set(false);
+      edit_base_version.set(None);
       text_mode.set(TextPreviewMode::Structured);
       spawn(async move {
         let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
@@ -540,18 +553,80 @@ pub fn FilePreviewPane(
     },
   ));
 
-  // Subscribe to `workspaceFiles/changes` (`watch_workspace_file`) for live refresh hints (remote only).
+  // Watch file changes: lightweight local mtime polling in Local mode, `watch_workspace_file` in Remote mode.
   let sid_watch = session_id.clone();
   let path_watch = path.clone();
   let local_root_watch = local_root.clone();
   use_effect(use_reactive(
     (&sid_watch, &path_watch, &local_root_watch),
     move |(sid, p, lroot)| {
-      if lroot.is_some() {
+      let my_wseq = watch_seq.peek().wrapping_add(1);
+      watch_seq.set(my_wseq);
+      if let Some(root) = lroot {
+        if cfg!(test) {
+          return;
+        }
+        spawn(async move {
+          loop {
+            dsh_client_rs::transport::sleep(Duration::from_secs(2)).await;
+            if *watch_seq.peek() != my_wseq {
+              return;
+            }
+            let current_ver = match payload.peek().as_ref() {
+              Some(FilePreviewPayload::Text(t)) => Some(t.version.clone()),
+              Some(FilePreviewPayload::Image { version, .. })
+              | Some(FilePreviewPayload::Pdf { version, .. }) => Some(version.clone()),
+              None => None,
+            };
+            let Some(loaded_ver) = current_ver else {
+              continue;
+            };
+            let disk_res = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let r_c = root.clone();
+                let p_c = p.clone();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-local-stat".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(stat_local_file_version(&r_c, &p_c));
+                  });
+                rx.await.unwrap_or_else(|_| Ok(Some(loaded_ver.clone())))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                stat_local_file_version(&root, &p)
+              }
+            };
+            if *watch_seq.peek() != my_wseq {
+              return;
+            }
+            let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+            match disk_res {
+              Ok(Some(disk_ver)) if disk_ver != loaded_ver => {
+                remote_notice.set(Some(
+                  loc
+                    .pick(
+                      "本地文件已在磁盘发生变更，点击刷新加载最新内容。",
+                      "Local file changed on disk. Click Refresh to load the latest content.",
+                    )
+                    .to_string(),
+                ));
+              }
+              Ok(None) => {
+                remote_notice.set(Some(
+                  loc
+                    .pick("本地文件已被删除或移动。", "Local file was deleted or moved.")
+                    .to_string(),
+                ));
+              }
+              _ => {}
+            }
+          }
+        });
         return;
       }
-      let my_wseq = watch_seq.peek().wrapping_add(1);
-    watch_seq.set(my_wseq);
     spawn(async move {
       let Some(client) = state.and_then(|s| s.client.peek().clone()) else {
         return;
@@ -644,6 +719,77 @@ pub fn FilePreviewPane(
     .map(|root| resolve_local_dir_string(root, &path));
   let local_chat_text = fallback_text_dl.clone();
   let path_chat_local = path.clone();
+  let can_edit_local_text = is_local
+    && matches!(current_payload.as_ref(), Some(FilePreviewPayload::Text(_)))
+    && size_bytes.unwrap_or(0) <= MAX_LOCAL_EDIT_BYTES as u64;
+  let local_root_edit = local_root.clone();
+  let path_edit = path.clone();
+  let local_root_save_btn = local_root.clone();
+  let path_save_btn = path.clone();
+  let local_root_save_key = local_root.clone();
+  let path_save_key = path.clone();
+
+  let save_local_edit = move |root: String, rel: String| {
+    let mut saving_sig = saving;
+    let mut err_sig = error_msg;
+    let mut base_ver_sig = edit_base_version;
+    let mut dirty_sig = edit_dirty;
+    let mut notice_sig = remote_notice;
+    let mut payload_sig = payload;
+    let content = edit_draft.peek().clone();
+    let expected = base_ver_sig.peek().clone();
+    saving_sig.set(true);
+    err_sig.set(None);
+    spawn(async move {
+      let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+      let res = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          let (tx, rx) = tokio::sync::oneshot::channel();
+          let r_c = root.clone();
+          let p_c = rel.clone();
+          let c_c = content.clone();
+          let e_c = expected.clone();
+          let _ = std::thread::Builder::new()
+            .name("dsh-local-save".to_string())
+            .spawn(move || {
+              let _ = tx.send(write_local_file_text(&r_c, &p_c, &c_c, e_c.as_deref()));
+            });
+          rx.await
+            .unwrap_or_else(|_| Err("Local save worker cancelled".to_string()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          write_local_file_text(&root, &rel, &content, expected.as_deref())
+        }
+      };
+
+      match res {
+        Ok(new_ver) => {
+          base_ver_sig.set(Some(new_ver.clone()));
+          dirty_sig.set(false);
+          notice_sig.set(None);
+          if let Some(FilePreviewPayload::Text(prev)) = payload_sig.write().as_mut() {
+            prev.text = content.clone();
+            prev.bytes = Some(content.len() as u64);
+            prev.lines = content.lines().count() as u64;
+            prev.eof = true;
+            prev.version = new_ver;
+          }
+          if let Some(st) = state {
+            st.notify(
+              BannerKind::Success,
+              loc.pick("已保存本地文件", "Saved local file"),
+            );
+          }
+        }
+        Err(err) => {
+          err_sig.set(Some(err));
+        }
+      }
+      saving_sig.set(false);
+    });
+  };
 
   rsx! {
     div { class: "flex h-full min-h-0 flex-col overflow-hidden",
@@ -700,6 +846,81 @@ pub fn FilePreviewPane(
             {locale.pick("复制路径", "Copy Path")}
           }
           if is_local {
+            if can_edit_local_text {
+              if edit_mode() {
+                if edit_dirty() {
+                  Badge { variant: BadgeVariant::Warning, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                    {locale.pick("未保存", "Unsaved")}
+                  }
+                }
+                Button {
+                  variant: ButtonVariant::Primary,
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap shrink-0",
+                  loading: saving(),
+                  disabled: !edit_dirty() || saving(),
+                  onclick: move |_| {
+                    if let Some(root) = local_root_save_btn.clone() {
+                      save_local_edit(root, path_save_btn.clone());
+                    }
+                  },
+                  {locale.pick("保存 (⌘S)", "Save (⌘S)")}
+                }
+                Button {
+                  variant: ButtonVariant::Ghost,
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap shrink-0",
+                  disabled: saving(),
+                  onclick: move |_| {
+                    edit_mode.set(false);
+                    edit_dirty.set(false);
+                  },
+                  {locale.pick("退出编辑", "Done")}
+                }
+              } else {
+                Button {
+                  variant: ButtonVariant::Outline,
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap shrink-0",
+                  onclick: move |_| {
+                    let Some(root) = local_root_edit.clone() else {
+                      return;
+                    };
+                    let rel = path_edit.clone();
+                    error_msg.set(None);
+                    spawn(async move {
+                      let res = {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                          let (tx, rx) = tokio::sync::oneshot::channel();
+                          let _ = std::thread::Builder::new()
+                            .name("dsh-local-open-edit".to_string())
+                            .spawn(move || {
+                              let _ = tx.send(read_local_file_full_text(&root, &rel));
+                            });
+                          rx.await
+                            .unwrap_or_else(|_| Err("Local file load cancelled".to_string()))
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                          read_local_file_full_text(&root, &rel)
+                        }
+                      };
+                      match res {
+                        Ok((full_text, ver)) => {
+                          edit_draft.set(full_text);
+                          edit_base_version.set(Some(ver));
+                          edit_dirty.set(false);
+                          edit_mode.set(true);
+                        }
+                        Err(err) => error_msg.set(Some(err)),
+                      }
+                    });
+                  },
+                  {locale.pick("编辑", "Edit")}
+                }
+              }
+            }
             if let Some(term_dir) = local_term_dir.clone() {
               Button {
                 variant: ButtonVariant::Secondary,
@@ -707,7 +928,7 @@ pub fn FilePreviewPane(
                 class: "whitespace-nowrap shrink-0",
                 onclick: move |_| {
                   if let Some(state) = state {
-                    state.open_local_terminal_at(term_dir.clone());
+                    state.open_quick_terminal_at(term_dir.clone());
                   }
                 },
                 {locale.pick("在此开终端", "Terminal Here")}
@@ -1005,6 +1226,44 @@ pub fn FilePreviewPane(
               }
             }
             FilePreviewPayload::Text(file) => {
+              if edit_mode() && is_local {
+                rsx! {
+                  div { class: "flex h-full min-h-[55vh] flex-col gap-2",
+                    div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
+                      span {
+                        {locale.pick(
+                          "本地轻量编辑器（保存时使用乐观锁校验磁盘版本，按 ⌘S 立即原子写入）",
+                          "Lightweight local editor (optimistic version lock + atomic save; press ⌘S to save)",
+                        )}
+                      }
+                      span { class: "dsh-mono", "{edit_draft.read().len()} B" }
+                    }
+                    textarea {
+                      class: "min-h-[52vh] w-full flex-1 resize-none rounded-md border border-border bg-background p-3 dsh-mono text-xs leading-relaxed text-foreground outline-none focus:ring-2 focus:ring-primary/40",
+                      spellcheck: "false",
+                      value: "{edit_draft}",
+                      oninput: move |evt| {
+                        edit_draft.set(evt.value());
+                        edit_dirty.set(true);
+                      },
+                      onkeydown: move |evt: KeyboardEvent| {
+                        let primary = evt.modifiers().meta() || evt.modifiers().ctrl();
+                        if primary
+                          && matches!(&evt.key(), Key::Character(c) if c.eq_ignore_ascii_case("s"))
+                        {
+                          evt.prevent_default();
+                          if *edit_dirty.peek()
+                            && !*saving.peek()
+                            && let Some(root) = local_root_save_key.clone()
+                          {
+                            save_local_edit(root, path_save_key.clone());
+                          }
+                        }
+                      },
+                    }
+                  }
+                }
+              } else {
               let next_offset = file.offset.saturating_add(file.lines);
               let syntax_lang = SyntaxLang::from_path(&path);
               let csv_meta = delimited_table_kind(&path);
@@ -1334,6 +1593,7 @@ pub fn FilePreviewPane(
                     }
                   }
                 }
+              }
               }
             }
           }

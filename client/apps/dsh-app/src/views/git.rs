@@ -14,7 +14,9 @@ use dsh_client_rs::{
 use crate::clipboard;
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::{
-  local_git_branches, local_git_commit, local_git_diff, local_git_graph, local_git_status,
+  local_git_branches, local_git_checkout_branch, local_git_commit, local_git_diff, local_git_fetch,
+  local_git_graph, local_git_pull_ff_only, local_git_stage_all, local_git_stage_paths,
+  local_git_status, local_git_unstage_all, local_git_unstage_paths,
 };
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::views::git_graph::{CommitGraphCell, UnifiedSplitDiffView, compute_graph_layout};
@@ -118,6 +120,50 @@ pub fn format_file_diff_chat_citation(file: &GitDiffFile, locale: Locale) -> Str
   format!("{intro}```diff\n{patch}```\n")
 }
 
+/// Build a bounded prompt asking the AI Agent to draft a Conventional Commit message
+/// from the current local repository diff.
+pub fn format_commit_message_prompt(
+  branch: Option<&str>,
+  files: &[GitDiffFile],
+  locale: Locale,
+) -> String {
+  let mut patch = String::new();
+  for file in files {
+    let header = format!("--- {} ({}, +{}/-{})\n", file.path, file.status, file.additions, file.deletions);
+    if patch.len() + header.len() > MAX_CHAT_DIFF_CHARS {
+      patch.push_str("... (truncated)\n");
+      break;
+    }
+    patch.push_str(&header);
+    for hunk in &file.hunks {
+      if patch.len() + hunk.header.len() + 2 > MAX_CHAT_DIFF_CHARS {
+        patch.push_str("... (truncated)\n");
+        break;
+      }
+      patch.push_str(&hunk.header);
+      patch.push('\n');
+      for line in &hunk.lines {
+        if patch.len() + line.len() + 2 > MAX_CHAT_DIFF_CHARS {
+          patch.push_str("... (truncated)\n");
+          break;
+        }
+        patch.push_str(line);
+        patch.push('\n');
+      }
+    }
+  }
+  let br_label = branch.unwrap_or("HEAD");
+  if locale == Locale::EnUs {
+    format!(
+      "Based on the following Git diff on branch `{br_label}`, write a concise Conventional Commit message (English imperative subject <= 72 chars + bullet summary):\n```diff\n{patch}```\n"
+    )
+  } else {
+    format!(
+      "请根据当前分支 `{br_label}` 的以下 Git Diff，帮我生成规范的 Conventional Commit 提交信息（一行英文祈使句标题 <= 72 字符 + 空行 + 中文 `- ` 改动要点列表）：\n```diff\n{patch}```\n"
+    )
+  }
+}
+
 fn ref_badge_variant(badge: &GitCommitRefBadge) -> BadgeVariant {
   if badge.is_head {
     BadgeVariant::Default
@@ -184,6 +230,7 @@ pub fn GitExplorerPanel(
   let mut diff_data = use_signal(move || seed_diff);
   let mut loading_detail = use_signal(|| false);
   let mut detail_error = use_signal(|| None::<String>);
+  let git_action_busy = use_signal(|| false);
 
   // Fetch status, branches, and first page of commit graph whenever path/branch/search/tick changes.
   let path_for_load = repo_path.clone();
@@ -493,8 +540,66 @@ pub fn GitExplorerPanel(
   }
 
   let path_for_more = repo_path.clone();
+  let path_for_checkout = repo_path.clone();
+  let path_for_fetch = repo_path.clone();
+  let path_for_pull = repo_path.clone();
+  let path_for_wt_ops = repo_path.clone();
   let sid_commit_cite = session_id.clone();
   let sid_diff_cite = session_id.clone();
+
+  let run_local_git_op = move |op_name_zh: &'static str,
+                               op_name_en: &'static str,
+                               work: Box<dyn FnOnce() -> Result<String, String> + Send>| {
+    let mut busy_sig = git_action_busy;
+    let mut err_sig = error_msg;
+    let mut tick_sig = reload_tick;
+    if *busy_sig.peek() {
+      return;
+    }
+    busy_sig.set(true);
+    err_sig.set(None);
+    spawn(async move {
+      let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+      let res = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          let (tx, rx) = tokio::sync::oneshot::channel();
+          let _ = std::thread::Builder::new()
+            .name("dsh-local-git-op".to_string())
+            .spawn(move || {
+              let _ = tx.send(work());
+            });
+          rx.await
+            .unwrap_or_else(|_| Err("Local Git action cancelled".to_string()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          work()
+        }
+      };
+      match res {
+        Ok(detail_msg) => {
+          let next = tick_sig.peek().wrapping_add(1);
+          tick_sig.set(next);
+          if let Some(st) = state {
+            let base = loc.pick(op_name_zh, op_name_en);
+            let trimmed = detail_msg.trim();
+            let msg = if trimmed.is_empty() {
+              base.to_string()
+            } else {
+              let first_line = trimmed.lines().next().unwrap_or(trimmed);
+              format!("{base}: {first_line}")
+            };
+            st.notify(BannerKind::Success, msg);
+          }
+        }
+        Err(err) => {
+          err_sig.set(Some(err));
+        }
+      }
+      busy_sig.set(false);
+    });
+  };
 
   rsx! {
     div { class: "flex h-full min-h-0 flex-col gap-3 overflow-hidden",
@@ -603,6 +708,73 @@ pub fn GitExplorerPanel(
               reload_tick.set(next);
             },
             "{locale.t(CopyKey::CommonRefresh)}"
+          }
+          if local_mode {
+            if let Some(br) = &branches_now
+              && br.locals.len() > 1
+            {
+              div { class: "w-36",
+                NativeSelect {
+                  size: NativeSelectSize::Sm,
+                  disabled: git_action_busy(),
+                  "aria-label": locale.pick("切换本地分支", "Switch local branch"),
+                  on_value_change: move |target_branch: String| {
+                    if target_branch.is_empty() {
+                      return;
+                    }
+                    let rp = path_for_checkout.clone();
+                    let tb = target_branch.clone();
+                    run_local_git_op(
+                      "已切换本地分支",
+                      "Switched local branch",
+                      Box::new(move || {
+                        local_git_checkout_branch(&rp, &tb)?;
+                        Ok(tb)
+                      }),
+                    );
+                  },
+                  for b in br.locals.iter() {
+                    NativeSelectOption {
+                      key: "sw-{b.name}",
+                      value: b.name.clone(),
+                      selected: b.is_current,
+                      if b.is_current { "⎇ {b.name}" } else { "{b.name}" }
+                    }
+                  }
+                }
+              }
+            }
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              disabled: git_action_busy(),
+              onclick: move |_| {
+                let rp = path_for_fetch.clone();
+                run_local_git_op(
+                  "Fetch 完成",
+                  "Fetch complete",
+                  Box::new(move || local_git_fetch(&rp)),
+                );
+              },
+              "Fetch"
+            }
+            Button {
+              variant: ButtonVariant::Outline,
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              disabled: git_action_busy(),
+              title: locale.pick("仅快进拉取 (git pull --ff-only)", "Fast-forward pull (git pull --ff-only)"),
+              onclick: move |_| {
+                let rp = path_for_pull.clone();
+                run_local_git_op(
+                  "Pull (ff-only) 完成",
+                  "Pull (ff-only) complete",
+                  Box::new(move || local_git_pull_ff_only(&rp)),
+                );
+              },
+              "Pull"
+            }
           }
         }
       }
@@ -828,9 +1000,165 @@ pub fn GitExplorerPanel(
                           }
                         }
                       }
+                      if local_mode {
+                        {
+                          let rp_stage_all = path_for_wt_ops.clone();
+                          let rp_unstage_all = path_for_wt_ops.clone();
+                          let has_unstaged = st_ref
+                            .as_ref()
+                            .is_some_and(|s| !s.unstaged.is_empty() || !s.untracked.is_empty());
+                          let has_staged = st_ref.as_ref().is_some_and(|s| !s.staged.is_empty());
+                          let branch_for_ai = st_ref.as_ref().and_then(|s| s.branch.clone());
+                          let diff_for_ai = current_diff.clone();
+                          let sid_ai = sid_cite.clone();
+                          rsx! {
+                            div { class: "flex flex-wrap items-center gap-1.5",
+                              if has_unstaged {
+                                Button {
+                                  variant: ButtonVariant::Outline,
+                                  size: ButtonSize::Xs,
+                                  class: "whitespace-nowrap shrink-0",
+                                  disabled: git_action_busy(),
+                                  onclick: move |_| {
+                                    let rp = rp_stage_all.clone();
+                                    run_local_git_op(
+                                      "已暂存全部改动",
+                                      "Staged all changes",
+                                      Box::new(move || {
+                                        local_git_stage_all(&rp)?;
+                                        Ok(String::new())
+                                      }),
+                                    );
+                                  },
+                                  {locale.pick("全部暂存", "Stage All")}
+                                }
+                              }
+                              if has_staged {
+                                Button {
+                                  variant: ButtonVariant::Outline,
+                                  size: ButtonSize::Xs,
+                                  class: "whitespace-nowrap shrink-0",
+                                  disabled: git_action_busy(),
+                                  onclick: move |_| {
+                                    let rp = rp_unstage_all.clone();
+                                    run_local_git_op(
+                                      "已取消全部暂存",
+                                      "Unstaged all changes",
+                                      Box::new(move || {
+                                        local_git_unstage_all(&rp)?;
+                                        Ok(String::new())
+                                      }),
+                                    );
+                                  },
+                                  {locale.pick("全部取消暂存", "Unstage All")}
+                                }
+                              }
+                              if let Some(df_ai) = diff_for_ai
+                                && !df_ai.files.is_empty()
+                              {
+                                Button {
+                                  variant: ButtonVariant::Secondary,
+                                  size: ButtonSize::Xs,
+                                  class: "whitespace-nowrap shrink-0",
+                                  onclick: move |_| {
+                                    let prompt = format_commit_message_prompt(
+                                      branch_for_ai.as_deref(),
+                                      &df_ai.files,
+                                      locale,
+                                    );
+                                    insert_text_to_chat(
+                                      sid_ai.clone(),
+                                      prompt,
+                                      "已将当前 Diff 发至会话以生成 Commit Message",
+                                      "Sent current diff to chat to draft a commit message",
+                                    );
+                                  },
+                                  {locale.pick("AI 生成 Commit", "AI Commit Msg")}
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
 
                     div { class: "min-h-0 flex-1 overflow-y-auto p-3 space-y-3",
+                      if local_mode
+                        && let Some(st) = &status_now
+                        && (!st.staged.is_empty() || !st.unstaged.is_empty())
+                      {
+                        {
+                          let active_entries = if scope == GitDiffScope::Staged {
+                            st.staged.clone()
+                          } else {
+                            st.unstaged.clone()
+                          };
+                          let is_staged_view = scope == GitDiffScope::Staged;
+                          rsx! {
+                            if !active_entries.is_empty() {
+                              div { class: "rounded-md border border-border bg-muted/20 p-2.5 text-xs space-y-1.5",
+                                div { class: "font-medium text-muted-foreground",
+                                  if is_staged_view {
+                                    {locale.pick("已暂存文件（点击取消暂存）", "Staged files (click to unstage)")}
+                                  } else {
+                                    {locale.pick("工作区修改文件（点击暂存）", "Modified files (click to stage)")}
+                                  }
+                                }
+                                div { class: "flex flex-wrap gap-1.5",
+                                  for entry in active_entries.iter().take(40) {
+                                    {
+                                      let file_path = entry.path.clone();
+                                      let rp_item = path_for_wt_ops.clone();
+                                      rsx! {
+                                        div {
+                                          key: "wt-{is_staged_view}-{entry.path}",
+                                          class: "inline-flex items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 text-[11px]",
+                                          span { class: "dsh-mono text-muted-foreground", "{entry.status}" }
+                                          span { class: "dsh-mono text-foreground max-w-52 truncate", "{entry.path}" }
+                                          button {
+                                            r#type: "button",
+                                            class: "rounded px-1 font-semibold text-primary hover:bg-accent",
+                                            disabled: git_action_busy(),
+                                            title: if is_staged_view {
+                                              locale.pick("取消暂存此文件", "Unstage file")
+                                            } else {
+                                              locale.pick("暂存此文件", "Stage file")
+                                            },
+                                            onclick: move |_| {
+                                              let rp = rp_item.clone();
+                                              let fp = file_path.clone();
+                                              if is_staged_view {
+                                                run_local_git_op(
+                                                  "已取消暂存",
+                                                  "Unstaged file",
+                                                  Box::new(move || {
+                                                    local_git_unstage_paths(&rp, std::slice::from_ref(&fp))?;
+                                                    Ok(fp)
+                                                  }),
+                                                );
+                                              } else {
+                                                run_local_git_op(
+                                                  "已暂存文件",
+                                                  "Staged file",
+                                                  Box::new(move || {
+                                                    local_git_stage_paths(&rp, std::slice::from_ref(&fp))?;
+                                                    Ok(fp)
+                                                  }),
+                                                );
+                                              }
+                                            },
+                                            if is_staged_view { "−" } else { "+" }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
                       if let Some(st) = &status_now
                         && !st.untracked.is_empty()
                       {
@@ -844,8 +1172,41 @@ pub fn GitExplorerPanel(
                           }
                           div { class: "flex flex-wrap gap-1.5",
                             for u in st.untracked.iter().take(20) {
-                              Badge { key: "{u}", variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
-                                "{u}"
+                              if local_mode {
+                                {
+                                  let fp = u.clone();
+                                  let rp_u = path_for_wt_ops.clone();
+                                  rsx! {
+                                    div {
+                                      key: "u-{u}",
+                                      class: "inline-flex items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 text-[11px]",
+                                      span { class: "dsh-mono text-foreground", "{u}" }
+                                      button {
+                                        r#type: "button",
+                                        class: "rounded px-1 font-semibold text-primary hover:bg-accent",
+                                        disabled: git_action_busy(),
+                                        title: locale.pick("暂存此未跟踪文件", "Stage untracked file"),
+                                        onclick: move |_| {
+                                          let rp = rp_u.clone();
+                                          let file_p = fp.clone();
+                                          run_local_git_op(
+                                            "已暂存未跟踪文件",
+                                            "Staged untracked file",
+                                            Box::new(move || {
+                                              local_git_stage_paths(&rp, std::slice::from_ref(&file_p))?;
+                                              Ok(file_p)
+                                            }),
+                                          );
+                                        },
+                                        "+"
+                                      }
+                                    }
+                                  }
+                                }
+                              } else {
+                                Badge { key: "{u}", variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+                                  "{u}"
+                                }
                               }
                             }
                           }
@@ -1068,5 +1429,10 @@ mod tests {
     };
     let diff_en = format_file_diff_chat_citation(&file, Locale::EnUs);
     assert!(diff_en.contains("```diff") && diff_en.contains("+fn b() {}"));
+
+    let cm_en = format_commit_message_prompt(Some("feat/local"), std::slice::from_ref(&file), Locale::EnUs);
+    assert!(cm_en.contains("feat/local") && cm_en.contains("Conventional Commit"));
+    let cm_zh = format_commit_message_prompt(Some("feat/local"), std::slice::from_ref(&file), Locale::ZhCn);
+    assert!(cm_zh.contains("feat/local") && cm_zh.contains("Conventional Commit"));
   }
 }

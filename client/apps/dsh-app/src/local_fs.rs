@@ -15,6 +15,8 @@ const MAX_SEARCH_VISITED: usize = 15_000;
 const DEFAULT_TEXT_PAGE_LINES: u64 = 250;
 const MAX_TEXT_PAGE_LINES: u64 = 2_000;
 const MAX_TEXT_FILE_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum file size eligible for lightweight in-app local text editing (1 MiB).
+pub const MAX_LOCAL_EDIT_BYTES: usize = 1024 * 1024;
 const MAX_DIFF_PARSE_BYTES: usize = 1_500_000;
 const MAX_STATUS_ENTRIES: usize = 500;
 
@@ -163,6 +165,131 @@ fn metadata_version_token(meta: &std::fs::Metadata) -> String {
     .map(|d| (d.as_secs(), d.subsec_nanos()))
     .unwrap_or((0, 0));
   format!("{len}:{secs}:{nanos}")
+}
+
+/// Validate a repo-relative file path passed to local Git index commands (rejects option injection and traversal).
+pub fn validate_git_rel_path(raw: &str) -> Result<&str, String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty()
+    || trimmed.len() > 1024
+    || trimmed.starts_with('/')
+    || trimmed.starts_with('-')
+    || trimmed.contains('\0')
+    || trimmed.chars().any(char::is_control)
+  {
+    return Err(format!("Invalid repository file path: {raw}"));
+  }
+  for comp in Path::new(trimmed).components() {
+    if matches!(
+      comp,
+      Component::ParentDir | Component::RootDir | Component::Prefix(_)
+    ) {
+      return Err(format!("Repository file path escapes repo root: {raw}"));
+    }
+  }
+  Ok(trimmed)
+}
+
+/// Inspect the current disk version token (`size:mtime_secs:mtime_nanos`) for a local file.
+/// Returns `Ok(None)` when the file has been deleted or moved.
+pub fn stat_local_file_version(root: &str, rel_path: &str) -> Result<Option<String>, String> {
+  let Ok((_root_real, file_real, _)) = resolve_contained_path(root, rel_path) else {
+    return Ok(None);
+  };
+  match std::fs::metadata(&file_real) {
+    Ok(meta) if meta.is_file() => Ok(Some(metadata_version_token(&meta))),
+    Ok(_) => Ok(None),
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    Err(err) => Err(format!("Failed to stat file \"{}\": {err}", file_real.display())),
+  }
+}
+
+/// Read the complete UTF-8 contents of a bounded local file (<= 1 MiB) together with its version token.
+pub fn read_local_file_full_text(root: &str, rel_path: &str) -> Result<(String, String), String> {
+  let (_root_real, file_real, _) = resolve_contained_path(root, rel_path)?;
+  let meta = std::fs::metadata(&file_real)
+    .map_err(|err| format!("Failed to stat file \"{}\": {err}", file_real.display()))?;
+  if !meta.is_file() {
+    return Err(format!("Not a regular file: {}", file_real.display()));
+  }
+  if meta.len() > MAX_LOCAL_EDIT_BYTES as u64 {
+    return Err(format!(
+      "File size ({} bytes) exceeds 1 MiB inline edit limit",
+      meta.len()
+    ));
+  }
+  let bytes = std::fs::read(&file_real)
+    .map_err(|err| format!("Failed to read file \"{}\": {err}", file_real.display()))?;
+  let text = String::from_utf8(bytes)
+    .map_err(|_| "File is not valid UTF-8 and cannot be edited inline".to_string())?;
+  Ok((text, metadata_version_token(&meta)))
+}
+
+/// Atomically save UTF-8 text back to a contained local file with optional optimistic version check.
+pub fn write_local_file_text(
+  root: &str,
+  rel_path: &str,
+  content: &str,
+  expected_version: Option<&str>,
+) -> Result<String, String> {
+  use std::io::Write;
+
+  if content.len() > MAX_LOCAL_EDIT_BYTES {
+    return Err(format!(
+      "Edited content ({} bytes) exceeds 1 MiB inline edit limit",
+      content.len()
+    ));
+  }
+  let (_root_real, file_real, _) = resolve_contained_path(root, rel_path)?;
+  let meta = std::fs::metadata(&file_real)
+    .map_err(|err| format!("Failed to stat file \"{}\": {err}", file_real.display()))?;
+  if !meta.is_file() {
+    return Err(format!("Not a regular file: {}", file_real.display()));
+  }
+  if let Some(exp) = expected_version {
+    let actual = metadata_version_token(&meta);
+    if actual != exp {
+      return Err(
+        "VERSION_CONFLICT: File was modified on disk since you opened it. Reload to avoid overwriting external changes."
+          .to_string(),
+      );
+    }
+  }
+
+  let parent = file_real
+    .parent()
+    .ok_or_else(|| format!("Cannot resolve parent directory for {}", file_real.display()))?;
+  let fname = file_real
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or("file");
+  let stamp = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_nanos())
+    .unwrap_or(0);
+  let tmp_path = parent.join(format!(".{fname}.dsh-edit-{}-{stamp}", std::process::id()));
+
+  let write_res: Result<(), String> = (|| {
+    let mut f = std::fs::File::create(&tmp_path)
+      .map_err(|err| format!("Failed to create temporary file: {err}"))?;
+    f.write_all(content.as_bytes())
+      .map_err(|err| format!("Failed to write file contents: {err}"))?;
+    f.sync_all()
+      .map_err(|err| format!("Failed to sync file to disk: {err}"))?;
+    let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+    std::fs::rename(&tmp_path, &file_real)
+      .map_err(|err| format!("Failed to replace target file atomically: {err}"))?;
+    Ok(())
+  })();
+
+  if let Err(err) = write_res {
+    let _ = std::fs::remove_file(&tmp_path);
+    return Err(err);
+  }
+
+  let updated_meta = std::fs::metadata(&file_real)
+    .map_err(|err| format!("Saved file, but failed to re-stat version: {err}"))?;
+  Ok(metadata_version_token(&updated_meta))
 }
 
 /// List one directory inside `root`, bounded to [`MAX_DIR_ENTRIES`].
@@ -1227,6 +1354,96 @@ mod local_git_impl {
       files,
     })
   }
+
+  pub fn local_git_stage_paths(repo_path: &str, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+      return Ok(());
+    }
+    let root = resolve_git_toplevel(repo_path)?
+      .ok_or_else(|| "Directory is not a Git repository".to_string())?;
+    let mut owned_args = vec!["add".to_string(), "--".to_string()];
+    for p in paths {
+      owned_args.push(validate_git_rel_path(p)?.to_string());
+    }
+    let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let _ = run_git(&root, &refs)?;
+    Ok(())
+  }
+
+  pub fn local_git_stage_all(repo_path: &str) -> Result<(), String> {
+    let root = resolve_git_toplevel(repo_path)?
+      .ok_or_else(|| "Directory is not a Git repository".to_string())?;
+    let _ = run_git(&root, &["add", "-A"])?;
+    Ok(())
+  }
+
+  pub fn local_git_unstage_paths(repo_path: &str, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+      return Ok(());
+    }
+    let root = resolve_git_toplevel(repo_path)?
+      .ok_or_else(|| "Directory is not a Git repository".to_string())?;
+    let mut owned_args = vec!["reset".to_string(), "HEAD".to_string(), "--".to_string()];
+    for p in paths {
+      owned_args.push(validate_git_rel_path(p)?.to_string());
+    }
+    let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    match run_git(&root, &refs) {
+      Ok(_) => Ok(()),
+      Err(err) if err.contains("ambiguous argument 'HEAD'") || err.contains("unborn") => {
+        let mut fallback = vec!["rm".to_string(), "--cached".to_string(), "--".to_string()];
+        for p in paths {
+          fallback.push(validate_git_rel_path(p)?.to_string());
+        }
+        let fb_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
+        let _ = run_git(&root, &fb_refs)?;
+        Ok(())
+      }
+      Err(err) => Err(err),
+    }
+  }
+
+  pub fn local_git_unstage_all(repo_path: &str) -> Result<(), String> {
+    let root = resolve_git_toplevel(repo_path)?
+      .ok_or_else(|| "Directory is not a Git repository".to_string())?;
+    match run_git(&root, &["reset", "HEAD"]) {
+      Ok(_) => Ok(()),
+      Err(err) if err.contains("ambiguous argument 'HEAD'") || err.contains("unborn") => {
+        let _ = run_git(&root, &["rm", "-r", "--cached", "."])?;
+        Ok(())
+      }
+      Err(err) => Err(err),
+    }
+  }
+
+  pub fn local_git_checkout_branch(repo_path: &str, branch: &str) -> Result<(), String> {
+    let valid = validate_git_ref(branch)
+      .ok_or_else(|| format!("Invalid local branch name: {branch}"))?;
+    let root = resolve_git_toplevel(repo_path)?
+      .ok_or_else(|| "Directory is not a Git repository".to_string())?;
+    let ref_check = format!("refs/heads/{valid}");
+    let _ = run_git(&root, &["show-ref", "--verify", "--quiet", &ref_check])
+      .map_err(|_| format!("Local branch does not exist: {valid}"))?;
+    match run_git(&root, &["switch", "--", valid]) {
+      Ok(_) => Ok(()),
+      Err(_) => {
+        let _ = run_git(&root, &["checkout", valid, "--"])?;
+        Ok(())
+      }
+    }
+  }
+
+  pub fn local_git_fetch(repo_path: &str) -> Result<String, String> {
+    let root = resolve_git_toplevel(repo_path)?
+      .ok_or_else(|| "Directory is not a Git repository".to_string())?;
+    run_git(&root, &["fetch", "--prune"])
+  }
+
+  pub fn local_git_pull_ff_only(repo_path: &str) -> Result<String, String> {
+    let root = resolve_git_toplevel(repo_path)?
+      .ok_or_else(|| "Directory is not a Git repository".to_string())?;
+    run_git(&root, &["pull", "--ff-only"])
+  }
 }
 
 #[cfg(not(all(
@@ -1257,10 +1474,40 @@ mod local_git_impl {
   pub fn local_git_diff(_query: &GitDiffQuery) -> Result<GitDiffResponse, String> {
     Err("Local Git inspection is only supported on Desktop".to_string())
   }
+
+  pub fn local_git_stage_paths(_repo_path: &str, _paths: &[String]) -> Result<(), String> {
+    Err("Local Git actions are only supported on Desktop".to_string())
+  }
+
+  pub fn local_git_stage_all(_repo_path: &str) -> Result<(), String> {
+    Err("Local Git actions are only supported on Desktop".to_string())
+  }
+
+  pub fn local_git_unstage_paths(_repo_path: &str, _paths: &[String]) -> Result<(), String> {
+    Err("Local Git actions are only supported on Desktop".to_string())
+  }
+
+  pub fn local_git_unstage_all(_repo_path: &str) -> Result<(), String> {
+    Err("Local Git actions are only supported on Desktop".to_string())
+  }
+
+  pub fn local_git_checkout_branch(_repo_path: &str, _branch: &str) -> Result<(), String> {
+    Err("Local Git actions are only supported on Desktop".to_string())
+  }
+
+  pub fn local_git_fetch(_repo_path: &str) -> Result<String, String> {
+    Err("Local Git actions are only supported on Desktop".to_string())
+  }
+
+  pub fn local_git_pull_ff_only(_repo_path: &str) -> Result<String, String> {
+    Err("Local Git actions are only supported on Desktop".to_string())
+  }
 }
 
 pub use local_git_impl::{
-  local_git_branches, local_git_commit, local_git_diff, local_git_graph, local_git_status,
+  local_git_branches, local_git_checkout_branch, local_git_commit, local_git_diff, local_git_fetch,
+  local_git_graph, local_git_pull_ff_only, local_git_stage_all, local_git_stage_paths,
+  local_git_status, local_git_unstage_all, local_git_unstage_paths,
 };
 
 #[cfg(test)]
@@ -1434,6 +1681,74 @@ index 1111111..2222222 100644
     .unwrap();
     assert_eq!(diff.files.len(), 1);
     assert_eq!(diff.files[0].additions, 1);
+
+    // Stage and unstage individual files + all files + local branch checkout
+    assert!(validate_git_rel_path("-evil").is_err());
+    assert!(validate_git_rel_path("../escape").is_err());
+    assert!(validate_git_rel_path("hello.txt").is_ok());
+
+    local_git_stage_paths(&root, &["hello.txt".to_string()]).unwrap();
+    let st_staged = local_git_status(&root).unwrap();
+    assert_eq!(st_staged.staged.len(), 1);
+    assert!(st_staged.unstaged.is_empty());
+
+    local_git_unstage_paths(&root, &["hello.txt".to_string()]).unwrap();
+    let st_unstaged = local_git_status(&root).unwrap();
+    assert!(st_unstaged.staged.is_empty());
+    assert_eq!(st_unstaged.unstaged.len(), 1);
+
+    local_git_stage_all(&root).unwrap();
+    assert_eq!(local_git_status(&root).unwrap().staged.len(), 1);
+    local_git_unstage_all(&root).unwrap();
+    assert!(local_git_status(&root).unwrap().staged.is_empty());
+
+    // Create a second branch and switch cleanly using local_git_checkout_branch
+    let _ = std::process::Command::new("git")
+      .args(["-C", &root, "branch", "feat/switch-test"])
+      .status();
+    local_git_checkout_branch(&root, "feat/switch-test").unwrap();
+    assert_eq!(
+      local_git_status(&root).unwrap().branch.as_deref(),
+      Some("feat/switch-test")
+    );
+    assert!(local_git_checkout_branch(&root, "-bad").is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[test]
+  fn local_fs_writes_atomically_enforces_version_lock_and_stats_changes() {
+    let tmp = std::env::temp_dir().join(format!(
+      "dsh-local-edit-test-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("notes.md"), "hello v1\n").unwrap();
+    let root = tmp.to_string_lossy().to_string();
+
+    let (orig, ver1) = read_local_file_full_text(&root, "notes.md").unwrap();
+    assert_eq!(orig, "hello v1\n");
+    assert_eq!(
+      stat_local_file_version(&root, "notes.md").unwrap().as_deref(),
+      Some(ver1.as_str())
+    );
+
+    // Matching optimistic version saves cleanly and returns a new version token.
+    let ver2 =
+      write_local_file_text(&root, "notes.md", "hello v2 updated\n", Some(&ver1)).unwrap();
+    assert_ne!(ver1, ver2);
+    let (reloaded, _) = read_local_file_full_text(&root, "notes.md").unwrap();
+    assert_eq!(reloaded, "hello v2 updated\n");
+
+    // Stale expected version is rejected cleanly.
+    let conflict = write_local_file_text(&root, "notes.md", "overwrite", Some(&ver1));
+    assert!(conflict.is_err());
+    assert!(conflict.unwrap_err().contains("VERSION_CONFLICT"));
+
+    // Deleted file returns Ok(None) from stat_local_file_version.
+    std::fs::remove_file(tmp.join("notes.md")).unwrap();
+    assert_eq!(stat_local_file_version(&root, "notes.md").unwrap(), None);
 
     let _ = std::fs::remove_dir_all(&tmp);
   }
