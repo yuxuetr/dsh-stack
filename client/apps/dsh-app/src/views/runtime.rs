@@ -11,10 +11,11 @@ use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader, CardTitle,
-  Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, Input, InputSize, Label,
+  Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, InputSize, Label,
   NativeSelect, NativeSelectOption, NativeSelectSize, Spinner, SpinnerSize, Tabs, TabsContent,
-  TabsList, TabsTrigger, Textarea, TextareaSize,
+  TabsList, TabsTrigger, TextareaSize,
 };
+use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
   ConnectionState, JobChunk, JobFollowFrame, JobView, TerminalCreateRequest, TerminalFrame,
   TerminalInput, TerminalShell, UplinkSender, WebTerminalInfo,

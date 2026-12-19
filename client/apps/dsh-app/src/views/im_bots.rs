@@ -11,8 +11,9 @@ use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader, CardTitle,
-  Input, InputSize, Label, NativeSelect, NativeSelectOption, NativeSelectSize, Switch, SwitchSize,
+  InputSize, Label, NativeSelect, NativeSelectOption, NativeSelectSize, Switch, SwitchSize,
 };
+use crate::ime_input::Input;
 use dsh_client_rs::{
   DshError, ImBotAccessView, ImBotCreateRequest, ImBotDispatchView, ImBotOptionValue,
   ImBotOptions, ImBotReadinessView, ImBotStateView, ImBotUpdateRequest, ImConnectorErrorCode,

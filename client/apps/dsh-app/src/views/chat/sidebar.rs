@@ -2,9 +2,10 @@
 
 use dioxus::prelude::*;
 use dioxus_shadcn::{
-  Badge, BadgeSize, BadgeStyle, BadgeVariant, Button, ButtonSize, ButtonVariant, Input, InputSize,
+  Badge, BadgeSize, BadgeStyle, BadgeVariant, Button, ButtonSize, ButtonVariant, InputSize,
   Separator, Spinner, SpinnerSize, Status, StatusSize, StatusVariant,
 };
+use crate::ime_input::Input;
 use dsh_client_rs::{
   SessionSearchValue, SessionStatsProjection, SessionSummary, TurnOutlineEntry,
 };

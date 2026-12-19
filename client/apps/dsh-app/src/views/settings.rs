@@ -10,10 +10,11 @@ use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader, CardTitle,
   Collapsible, CollapsibleContent, CollapsibleTrigger, Empty, EmptyActions, EmptyDescription,
-  EmptyHeader, EmptyTitle, Input, InputSize, Label, NativeSelect, NativeSelectOption,
+  EmptyHeader, EmptyTitle, InputSize, Label, NativeSelect, NativeSelectOption,
   NativeSelectSize, Separator, Switch, SwitchSize, Tabs, TabsContent, TabsList, TabsTrigger,
-  TabsVariant, Textarea, TextareaSize,
+  TabsVariant, TextareaSize,
 };
+use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
   CredentialInfo, LlmConfigurableProvider, LlmDiscoveredModel, LlmModelDiscoveryRequest,
   LlmProviderInfo, SettingsDescribeValue, SettingsNamespaceView, SettingsPathOp,

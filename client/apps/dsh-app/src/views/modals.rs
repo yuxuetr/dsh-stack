@@ -7,8 +7,9 @@ use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Dialog, DialogContent, DialogDescription, DialogOverlay,
-  DialogTitle, Input, InputSize, Separator,
+  DialogTitle, InputSize, Separator,
 };
+use crate::ime_input::Input;
 use dsh_client_rs::{
   ApprovalOutcome, AskUserQuestionAnswer, AskUserQuestionAnswerItem, AskUserQuestionItem,
 };

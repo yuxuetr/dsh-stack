@@ -3,9 +3,10 @@
 use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
-  Button, ButtonSize, ButtonVariant, Input, InputSize, NativeSelect, NativeSelectOption,
+  Button, ButtonSize, ButtonVariant, InputSize, NativeSelect, NativeSelectOption,
   NativeSelectSize, Spinner, SpinnerSize,
 };
+use crate::ime_input::Input;
 use dsh_client_rs::{
   GitBranchesResponse, GitCommitDetailResponse, GitCommitRefBadge, GitDiffFile, GitDiffQuery,
   GitDiffResponse, GitDiffScope, GitGraphQuery, GitGraphResponse, GitStatusResponse,

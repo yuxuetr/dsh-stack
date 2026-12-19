@@ -10,10 +10,11 @@ use dioxus_shadcn::{
   BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader,
   CardTitle, Collapsible, CollapsibleContent, CollapsibleTrigger, Dialog, DialogClose,
   DialogContent, DialogDescription, DialogOverlay, DialogTitle, Empty, EmptyActions,
-  EmptyDescription, EmptyHeader, EmptyTitle, Input, InputSize, Label, NativeSelect,
+  EmptyDescription, EmptyHeader, EmptyTitle, InputSize, Label, NativeSelect,
   NativeSelectOption, NativeSelectSize, Separator, Status, StatusSize, StatusVariant, Switch,
-  SwitchSize, Tabs, TabsContent, TabsList, TabsTrigger, TabsVariant, Textarea, TextareaSize,
+  SwitchSize, Tabs, TabsContent, TabsList, TabsTrigger, TabsVariant, TextareaSize,
 };
+use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
   ChangeResult, InstallBundleOptions, MarketIndexSummary, MarketListingEntry, MarketQuery,
   MarketSearchResult, MarketSort, McpManagedServerView, PluginDetail, PluginEntryInfo,

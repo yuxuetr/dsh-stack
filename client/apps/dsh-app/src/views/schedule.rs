@@ -5,9 +5,10 @@ use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Card, CardContent, Dialog, DialogClose, DialogContent,
   DialogDescription, DialogOverlay, DialogTitle, Empty, EmptyActions, EmptyDescription,
-  EmptyHeader, EmptyTitle, Input, InputSize, Label, NativeSelect, NativeSelectOption,
-  NativeSelectSize, Spinner, SpinnerSize, Textarea, TextareaSize,
+  EmptyHeader, EmptyTitle, InputSize, Label, NativeSelect, NativeSelectOption,
+  NativeSelectSize, Spinner, SpinnerSize, TextareaSize,
 };
+use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
   ScheduleCatalogEntry, ScheduleCreateRequest, ScheduleCronInput, ScheduleDailyInput,
   ScheduleDeliveryHistoryPage, ScheduleDeliveryHistoryRequest, ScheduleEditRequest,

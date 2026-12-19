@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
-  Button, ButtonSize, ButtonVariant, Input, InputSize, NativeSelect, NativeSelectOption,
-  NativeSelectSize, Spinner, SpinnerSize, Textarea, TextareaSize,
+  Button, ButtonSize, ButtonVariant, InputSize, NativeSelect, NativeSelectOption,
+  NativeSelectSize, Spinner, SpinnerSize, TextareaSize,
 };
+use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
   AutoMergeRequest, ChangeRequestActivity, ChangeRequestDescription, ChangeRequestSnapshot,
   ChangeRequestSummary, ForgeChangeRequestDiff, ForgeCommitList, ForgeDiffFile,

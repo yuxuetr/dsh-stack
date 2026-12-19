@@ -5052,6 +5052,11 @@
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
 }
+@media (hover: none) and (pointer: coarse) {
+  .dsh-app-root input:not([type="checkbox"]):not([type="radio"]), .dsh-app-root textarea, .dsh-app-root select {
+    font-size: 16px;
+  }
+}
 @property --tw-translate-x {
   syntax: "*";
   inherits: false;

@@ -5,9 +5,10 @@ use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader, CardTitle,
-  Input, InputSize, Label, NativeSelect, NativeSelectOption, NativeSelectSize, Separator, Switch,
+  InputSize, Label, NativeSelect, NativeSelectOption, NativeSelectSize, Separator, Switch,
   SwitchSize,
 };
+use crate::ime_input::Input;
 use dsh_client_rs::{
   NotificationConfigUpdate, NotificationDeliveryOutcome, NotificationEventsConfig,
   NotificationsStateResponse, WebPushUnsubscribeRequest, WebhookChannelInput, WebhookChannelView,

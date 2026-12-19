@@ -33,12 +33,13 @@ use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Dialog, DialogClose, DialogContent, DialogDescription,
   DialogOverlay, DialogTitle, Dropdown, DropdownContent, DropdownItem, DropdownSeparator,
-  DropdownTrigger, Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, Input,
+  DropdownTrigger, Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle,
   InputSize, Kbd, KbdSize, Label, LayoutOrientation, MessageGroup, NativeSelect,
   NativeSelectGroup, NativeSelectOption, NativeSelectSize, ResizableHandle, ResizablePanel,
   ResizablePanelGroup, Sheet, SheetClose, SheetContent, SheetOverlay, SheetSide, SheetSize,
-  Spinner, SpinnerSize, Switch, Textarea, TextareaSize, button_class, use_density,
+  Spinner, SpinnerSize, Switch, TextareaSize, button_class, use_density,
 };
+use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
   CommandDescriptor, CommandResult, CommandSubmitAttachment, ConnectionState, CreateGoalRequest,
   EditGoalRequest, ExecHostOptionState, FileReferenceCandidate, GoalRef,

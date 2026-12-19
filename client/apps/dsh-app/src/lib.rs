@@ -9,6 +9,7 @@ pub mod doc_preview;
 pub mod download;
 pub mod hosts;
 pub mod i18n;
+pub mod ime_input;
 pub mod ios_scene;
 pub mod local_agent;
 pub mod local_forge;

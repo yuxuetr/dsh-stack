@@ -7,9 +7,10 @@
 use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
-  Button, ButtonSize, ButtonVariant, Input, InputSize, LayoutOrientation, ResizableHandle,
-  ResizablePanel, ResizablePanelGroup, Spinner, SpinnerSize, Textarea, TextareaSize,
+  Button, ButtonSize, ButtonVariant, InputSize, LayoutOrientation, ResizableHandle,
+  ResizablePanel, ResizablePanelGroup, Spinner, SpinnerSize, TextareaSize,
 };
+use crate::ime_input::{Input, Textarea};
 use dsh_client_rs::{
   PromptContentPart, PromptMode, SessionAddress, SessionFollowRequest, SessionPromptRequest,
   SidechatForkRequest, WorkspaceFileDiff,

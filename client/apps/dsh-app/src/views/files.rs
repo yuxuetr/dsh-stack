@@ -4,9 +4,10 @@
 use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Button, ButtonSize, ButtonVariant, Empty,
-  EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, Input, InputSize, NativeSelect,
+  EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, InputSize, NativeSelect,
   NativeSelectOption, NativeSelectSize,
 };
+use crate::ime_input::Input;
 use dsh_client_rs::{
   WorkspaceDirectoryEntry, WorkspaceFileSearchMatch, WorkspaceFileSearchRequest,
 };

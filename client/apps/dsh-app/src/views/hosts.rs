@@ -7,7 +7,7 @@ use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertTitle, AlertVariant, Badge, BadgeSize, BadgeStyle,
   BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader,
   CardTitle, Dialog, DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogTitle,
-  Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, Input, InputSize, Label,
+  Empty, EmptyActions, EmptyDescription, EmptyHeader, EmptyTitle, InputSize, Label,
   Separator, Status, StatusSize, StatusVariant, Switch, SwitchSize,
 };
 use dsh_client_rs::{ConnectionState, OpsDiskStats, OpsStatusResponse};
@@ -18,6 +18,7 @@ use crate::hosts::{
   probe_host,
 };
 use crate::i18n::{CopyKey, Locale};
+use crate::ime_input::Input;
 use crate::local_agent::{
   LocalAgentStatus, is_local_agent_supported, probe_local_agent, read_local_agent_token,
   start_local_agent, stop_local_agent, upsert_local_agent_host_profile,
@@ -47,7 +48,7 @@ impl HostFormState {
     Self {
       editing_id: None,
       name: String::new(),
-      base_url: "https://dsh.example.com".to_string(),
+      base_url: "https://".to_string(),
       bearer_token: String::new(),
       notes: String::new(),
       ssh_target: String::new(),
@@ -369,6 +370,10 @@ pub fn HostsView() -> Element {
                       size: InputSize::Sm,
                       class: "dsh-mono flex-1",
                       r#type: "password",
+                      autocomplete: "off",
+                      autocapitalize: "none",
+                      autocorrect: "off",
+                      "spellcheck": "false",
                       placeholder: locale.pick(
                         "粘贴服务端 /data/dsh-server/.env 中的 DSH_API_TOKEN",
                         "Paste DSH_API_TOKEN from /data/dsh-server/.env",
@@ -1429,6 +1434,12 @@ pub fn HostsView() -> Element {
                 id: "host-url",
                 size: InputSize::Sm,
                 class: "dsh-mono",
+                r#type: "url",
+                inputmode: "url",
+                autocomplete: "url",
+                autocapitalize: "none",
+                autocorrect: "off",
+                "spellcheck": "false",
                 placeholder: locale.pick(
                   "https://dsh.example.com 或 http://127.0.0.1:23080",
                   "https://dsh.example.com or http://127.0.0.1:23080",
@@ -1469,6 +1480,10 @@ pub fn HostsView() -> Element {
                 size: InputSize::Sm,
                 class: "dsh-mono",
                 r#type: if form.read().show_token { "text" } else { "password" },
+                autocomplete: "off",
+                autocapitalize: "none",
+                autocorrect: "off",
+                "spellcheck": "false",
                 placeholder: locale.pick(
                   "粘贴服务端 /data/dsh-server/.env 中的 DSH_API_TOKEN",
                   "Paste DSH_API_TOKEN from /data/dsh-server/.env",
@@ -1513,6 +1528,10 @@ pub fn HostsView() -> Element {
                   id: "host-ssh-target",
                   size: InputSize::Sm,
                   class: "dsh-mono",
+                  autocomplete: "off",
+                  autocapitalize: "none",
+                  autocorrect: "off",
+                  "spellcheck": "false",
                   placeholder: locale.pick(
                     "例如：my-server 或 user@host（外部终端直连用）",
                     "e.g. my-server or user@host (for external terminal)",
@@ -1535,6 +1554,10 @@ pub fn HostsView() -> Element {
                   id: "host-docker-container",
                   size: InputSize::Sm,
                   class: "dsh-mono",
+                  autocomplete: "off",
+                  autocapitalize: "none",
+                  autocorrect: "off",
+                  "spellcheck": "false",
                   placeholder: locale.pick(
                     "默认 dsh-server；直连宿主机留空",
                     "Default dsh-server; leave empty for bare host",

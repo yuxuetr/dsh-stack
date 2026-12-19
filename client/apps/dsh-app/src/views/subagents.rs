@@ -8,8 +8,9 @@ use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Dialog, DialogClose, DialogContent, DialogDescription,
   DialogOverlay, DialogTitle, NativeSelect, NativeSelectGroup, NativeSelectOption,
-  NativeSelectSize, Spinner, SpinnerSize, Textarea, TextareaSize,
+  NativeSelectSize, Spinner, SpinnerSize, TextareaSize,
 };
+use crate::ime_input::Textarea;
 use dsh_client_rs::{
   PromptContentPart, PromptMode, SessionAddress, SessionFollowRequest, SubagentCatalogEntry,
   SubagentPromptRequest, SubagentSelectModelRequest, TeamProjection, TeamTaskView,

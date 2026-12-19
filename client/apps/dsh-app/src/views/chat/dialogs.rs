@@ -4,9 +4,10 @@ use dioxus::prelude::*;
 use dioxus_shadcn::{
   Alert, AlertDescription, AlertStyle, AlertVariant, Badge, BadgeSize, BadgeStyle, BadgeVariant,
   Button, ButtonSize, ButtonVariant, Dialog, DialogClose, DialogContent, DialogDescription,
-  DialogOverlay, DialogTitle, Input, InputSize, Label, Spinner, SpinnerSize, Switch, SwitchSize,
+  DialogOverlay, DialogTitle, InputSize, Label, Spinner, SpinnerSize, Switch, SwitchSize,
   Tabs, TabsContent, TabsList, TabsTrigger, TabsVariant,
 };
+use crate::ime_input::Input;
 use dsh_client_rs::{
   DirectoryListing, ExecHostOptionListing, ExecHostOptionState, WorkspaceCloneRequest,
 };
@@ -340,6 +341,12 @@ pub(super) fn WorkspacePickerDialog(mut open: Signal<bool>) -> Element {
               Input {
                 size: InputSize::Sm,
                 class: "dsh-mono",
+                r#type: "url",
+                inputmode: "url",
+                autocomplete: "off",
+                autocapitalize: "none",
+                autocorrect: "off",
+                "spellcheck": "false",
                 placeholder: locale.pick(
                   "https://github.com/org/repo.git 或 git@github.com:org/repo.git",
                   "https://github.com/org/repo.git or git@github.com:org/repo.git"
