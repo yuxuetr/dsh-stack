@@ -229,6 +229,7 @@ pub fn App() -> Element {
       show_main_window();
     }
     DesktopMenuAction::QuitApp => {
+      state.close_all_local_terminals();
       if let Some(client) = state.client.peek().clone() {
         client.close();
       }
@@ -480,10 +481,14 @@ pub fn App() -> Element {
     } else {
       0
     };
+  let running_local_terminals = (state.local_terminal_running_count)();
   let nav_sections: [(NavSection, Option<usize>); 7] = [
     (NavSection::Chat, Some(snap.sessions.len())),
     (NavSection::Files, Some(files_badge_count)),
-    (NavSection::Runtime, None),
+    (
+      NavSection::Runtime,
+      (running_local_terminals > 0).then_some(running_local_terminals),
+    ),
     (NavSection::Schedule, (active_schedules > 0).then_some(active_schedules)),
     (NavSection::Extensions, Some(snap.bundles.len())),
     (NavSection::Settings, None),

@@ -28,8 +28,7 @@ use crate::hosts::is_loopback_url;
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::{is_local_fs_supported, local_project_name};
 use crate::local_pty::{
-  LocalPtyEvent, LocalPtyHandle, LocalPtySpawnRequest, LocalShellProfile, default_local_cwd,
-  detect_local_shells, is_local_pty_supported, spawn_local_pty,
+  LocalShellProfile, default_local_cwd, detect_local_shells, is_local_pty_supported,
 };
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::terminal_theme::{
@@ -280,9 +279,18 @@ pub fn RuntimeView() -> Element {
         div { class: "w-full dsh-tabs-scroll pb-0.5",
           TabsList { class: "inline-flex w-max min-w-full sm:min-w-0",
             if supports_local {
-              TabsTrigger { value: "local",
-                span { class: "whitespace-nowrap",
-                  {locale.pick("本机终端 (Local)", "Local Terminal")}
+              {
+                let running_local = (state.local_terminal_running_count)();
+                rsx! {
+                  TabsTrigger { value: "local",
+                    span { class: "whitespace-nowrap",
+                      if running_local > 0 {
+                        "{locale.pick(\"本机终端 (Local)\", \"Local Terminal\")} ({running_local})"
+                      } else {
+                        {locale.pick("本机终端 (Local)", "Local Terminal")}
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -1828,20 +1836,9 @@ fn TerminalPanel(session_id: String) -> Element {
   }
 }
 
-#[derive(Clone)]
-struct LocalTerminalSession {
-  id: String,
-  title: String,
-  cwd: String,
-  cols: u16,
-  rows: u16,
-  exited: Option<Option<i32>>,
-  handle: LocalPtyHandle,
-  screen: VtScreen,
-}
-
 /// Native Desktop local PTY multi-tab workbench (`T3a`) inheriting the user's real Mac/Linux
-/// `$SHELL` (`zsh`, `~/.zshrc`, Starship) and supporting one-click handoff to iTerm2 / Terminal.app.
+/// `$SHELL` (`zsh`, `~/.zshrc`, Starship) and backed by global [`AppState`] persistence so
+/// running shells survive navigation and tab switches.
 #[component]
 pub fn LocalTerminalPanel() -> Element {
   let state = use_context::<AppState>();
@@ -1860,109 +1857,50 @@ pub fn LocalTerminalPanel() -> Element {
       .unwrap_or_default()
   });
   let mut cwd_input = use_signal(move || {
-    state
-      .active_local_project
+    let active_term_cwd = state
+      .active_local_terminal_id
       .peek()
-      .clone()
+      .as_deref()
+      .and_then(|id| {
+        state
+          .local_terminals
+          .peek()
+          .iter()
+          .find(|s| s.id == id)
+          .map(|s| s.cwd.clone())
+      });
+    active_term_cwd
+      .or_else(|| state.active_local_project.peek().clone())
       .unwrap_or_else(default_local_cwd)
   });
-  let mut sessions = use_signal(Vec::<LocalTerminalSession>::new);
-  let mut active_id = use_signal(|| None::<String>);
-  let term_dims = use_signal(|| (DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS));
+  let sessions = state.local_terminals;
+  let mut active_id = state.active_local_terminal_id;
+  let term_dims = state.local_terminal_dims;
+  let output_tick = state.local_terminal_tick;
+  let mut error_msg = state.local_terminal_error;
   let mut term_viewport = use_signal(|| None::<Rc<MountedData>>);
   let mut term_bottom_sentinel = use_signal(|| None::<Rc<MountedData>>);
   let mut term_pinned_bottom = use_signal(|| true);
-  let mut output_tick = use_signal(|| 0u64);
   let mut cmd_input = use_signal(String::new);
-  let mut error_msg = use_signal(|| None::<String>);
   let mut show_extra_keys = use_signal(|| false);
   let mut show_cmd_bar = use_signal(|| false);
 
   let mut spawn_local_session = move |target_cwd: Option<String>, reuse_running_same_cwd: bool| {
-    let cwd_clean = target_cwd
-      .as_deref()
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(str::to_string);
-
-    if reuse_running_same_cwd
-      && let Some(ref want) = cwd_clean
-      && let Some(existing_id) = sessions
-        .peek()
-        .iter()
-        .find(|s| s.exited.is_none() && s.cwd == *want)
-        .map(|s| s.id.clone())
-    {
-      active_id.set(Some(existing_id));
-      cwd_input.set(want.clone());
-      return;
-    }
-
     let shell_path = {
       let s = selected_shell.peek().trim().to_string();
       (!s.is_empty()).then_some(s)
     };
-    let (cols, rows) = *term_dims.peek();
-    match spawn_local_pty(LocalPtySpawnRequest {
-      shell_path,
-      cwd: cwd_clean,
-      cols,
-      rows,
-    }) {
-      Ok((handle, mut rx)) => {
-        let id = format!("local-{}", &Uuid::new_v4().simple().to_string()[..10]);
-        let title = handle.shell_name().to_string();
-        let actual_cwd = handle.cwd().to_string();
-        cwd_input.set(actual_cwd.clone());
-        let sess = LocalTerminalSession {
-          id: id.clone(),
-          title,
-          cwd: actual_cwd,
-          cols,
-          rows,
-          exited: None,
-          handle: handle.clone(),
-          screen: VtScreen::new(cols, rows),
-        };
-        sessions.write().push(sess);
-        active_id.set(Some(id.clone()));
-        error_msg.set(None);
-        term_pinned_bottom.set(true);
-
-        spawn(async move {
-          while let Some(evt) = rx.recv().await {
-            match evt {
-              LocalPtyEvent::Output(chunk) => {
-                let pal = state.terminal_appearance.peek().effective_palette();
-                let replies = {
-                  let mut list = sessions.write();
-                  if let Some(s) = list.iter_mut().find(|s| s.id == id) {
-                    s.screen.push_chunk_with_palette(&chunk, &pal);
-                    s.screen.take_replies()
-                  } else {
-                    break;
-                  }
-                };
-                for reply in replies {
-                  let _ = handle.write_bytes(reply.as_bytes());
-                }
-                let next = output_tick.peek().wrapping_add(1);
-                output_tick.set(next);
-              }
-              LocalPtyEvent::Exited(code) => {
-                let mut list = sessions.write();
-                if let Some(s) = list.iter_mut().find(|s| s.id == id) {
-                  s.exited = Some(code);
-                }
-                let next = output_tick.peek().wrapping_add(1);
-                output_tick.set(next);
-                break;
-              }
-            }
-          }
-        });
+    if let Ok(new_id) = state.spawn_local_terminal(shell_path, target_cwd, reuse_running_same_cwd) {
+      if let Some(actual_cwd) = state
+        .local_terminals
+        .peek()
+        .iter()
+        .find(|s| s.id == new_id)
+        .map(|s| s.cwd.clone())
+      {
+        cwd_input.set(actual_cwd);
       }
-      Err(err) => error_msg.set(Some(err)),
+      term_pinned_bottom.set(true);
     }
   };
 
@@ -1980,41 +1918,11 @@ pub fn LocalTerminalPanel() -> Element {
   });
 
   let send_local_bytes = move |data: String| {
-    let mut err_sig = error_msg;
-    let Some(cur_id) = active_id.peek().clone() else {
-      return;
-    };
-    let handle_opt = sessions
-      .peek()
-      .iter()
-      .find(|s| s.id == cur_id && s.exited.is_none())
-      .map(|s| s.handle.clone());
-    if let Some(handle) = handle_opt
-      && let Err(err) = handle.write_bytes(data.as_bytes())
-    {
-      err_sig.set(Some(err));
-    }
+    state.send_local_terminal_bytes(&data);
   };
 
   let resize_active_local = move |cols: u16, rows: u16| {
-    let mut dims_sig = term_dims;
-    let mut sess_sig = sessions;
-    let mut err_sig = error_msg;
-    dims_sig.set((cols, rows));
-    let Some(cur_id) = active_id.peek().clone() else {
-      return;
-    };
-    let mut list = sess_sig.write();
-    if let Some(sess) = list.iter_mut().find(|s| s.id == cur_id) {
-      sess.cols = cols;
-      sess.rows = rows;
-      sess.screen.resize(cols, rows);
-      if sess.exited.is_none()
-        && let Err(err) = sess.handle.resize(cols, rows)
-      {
-        err_sig.set(Some(err));
-      }
-    }
+    state.resize_local_terminal(cols, rows);
   };
 
   let fit_local_to_viewport = move || {
@@ -2078,6 +1986,7 @@ pub fn LocalTerminalPanel() -> Element {
     }
   });
 
+  let _render_tick = output_tick();
   let selected_id = active_id.read().clone();
   let canvas_css = appearance.canvas_style_css();
   let header_css = appearance.header_style_css();
@@ -2090,6 +1999,24 @@ pub fn LocalTerminalPanel() -> Element {
       .and_then(|id| list.iter().find(|s| s.id == id))
     {
       let running = sess.exited.is_none();
+      let screen_snap = sess.screen.try_borrow().ok().map(|scr| {
+        (
+          scr.is_empty(),
+          scr.in_alt_screen(),
+          scr.title().map(str::to_string),
+          scr.cols(),
+          scr.rows(),
+          scr.rendered_lines(running),
+        )
+      });
+      let (is_empty, in_alt, title, cols, rows, lines) = screen_snap.unwrap_or((
+        true,
+        false,
+        None,
+        sess.cols,
+        sess.rows,
+        Vec::new(),
+      ));
       (
         Some((
           sess.id.clone(),
@@ -2097,12 +2024,12 @@ pub fn LocalTerminalPanel() -> Element {
           sess.cwd.clone(),
           sess.exited,
         )),
-        sess.screen.is_empty(),
-        sess.screen.in_alt_screen(),
-        sess.screen.title().map(str::to_string),
-        sess.screen.cols(),
-        sess.screen.rows(),
-        sess.screen.rendered_lines(running),
+        is_empty,
+        in_alt,
+        title,
+        cols,
+        rows,
+        lines,
       )
     } else {
       (
@@ -2461,7 +2388,7 @@ pub fn LocalTerminalPanel() -> Element {
                             .peek()
                             .iter()
                             .find(|s| s.id == copy_id)
-                            .map(|s| s.screen.plain_text())
+                            .and_then(|s| s.screen.try_borrow().ok().map(|scr| scr.plain_text()))
                             .unwrap_or_default();
                           if !text.is_empty() {
                             spawn(async move {
@@ -2486,10 +2413,7 @@ pub fn LocalTerminalPanel() -> Element {
                         size: ButtonSize::Xs,
                         class: "whitespace-nowrap shrink-0",
                         onclick: move |_| {
-                          let mut list = sessions.write();
-                          if let Some(s) = list.iter_mut().find(|s| s.id == clear_id) {
-                            s.screen.clear();
-                          }
+                          state.clear_local_terminal(&clear_id);
                         },
                         {locale.pick("清屏", "Clear")}
                       }
@@ -2508,15 +2432,7 @@ pub fn LocalTerminalPanel() -> Element {
                         size: ButtonSize::Xs,
                         class: "whitespace-nowrap shrink-0",
                         onclick: move |_| {
-                          let next_sel = {
-                            let mut list = sessions.write();
-                            if let Some(pos) = list.iter().position(|s| s.id == close_id) {
-                              let removed = list.remove(pos);
-                              removed.handle.close();
-                            }
-                            list.first().map(|s| s.id.clone())
-                          };
-                          active_id.set(next_sel);
+                          state.close_local_terminal(&close_id);
                         },
                         {locale.pick("关闭", "Close")}
                       }

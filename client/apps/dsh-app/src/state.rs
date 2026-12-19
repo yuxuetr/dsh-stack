@@ -1,6 +1,8 @@
 //! Reactive application state, multi-host connection lifecycle, and live stream supervision.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use dioxus::prelude::*;
 use dioxus_shadcn::Theme;
@@ -10,12 +12,16 @@ use dsh_client_rs::{
   PluginInventorySnapshot, RemoteEventDownlinkFrame, ScheduleCatalogEntry, SessionCreateRequest,
   SessionListRequest, SessionSummary, WorkspaceFollowFrame, WorkspaceView,
 };
+use uuid::Uuid;
 
 use crate::hosts::{ComposerSendMode, HostsStore, load_hosts_store, save_hosts_store};
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::is_local_fs_supported;
-use crate::local_pty::is_local_pty_supported;
+use crate::local_pty::{
+  LocalPtyEvent, LocalPtyHandle, LocalPtySpawnRequest, is_local_pty_supported, spawn_local_pty,
+};
 use crate::terminal_theme::TerminalAppearance;
+use crate::vt_screen::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, VtScreen};
 
 /// Top-level workspace navigation sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +335,35 @@ pub fn set_session_draft(
   drafts.insert(key, text);
 }
 
+/// Persistent in-process local PTY session owned by [`AppState`] so it survives
+/// `NavSection` navigation and `RuntimeView` tab switches.
+#[derive(Clone)]
+pub struct LocalTerminalSession {
+  pub id: String,
+  pub title: String,
+  pub cwd: String,
+  pub cols: u16,
+  pub rows: u16,
+  pub exited: Option<Option<i32>>,
+  pub handle: LocalPtyHandle,
+  pub screen: Rc<RefCell<VtScreen>>,
+}
+
+/// Remove a session by `id` from `ids` and choose the next active session id cleanly.
+pub fn pick_next_active_session_id(
+  remaining_ids: &[String],
+  current_active: Option<&str>,
+  removed_id: &str,
+) -> Option<String> {
+  if let Some(cur) = current_active
+    && cur != removed_id
+    && remaining_ids.iter().any(|id| id == cur)
+  {
+    return Some(cur.to_string());
+  }
+  remaining_ids.first().cloned()
+}
+
 /// Shared copyable reactive context for the entire Dioxus application.
 #[derive(Clone, Copy)]
 pub struct AppState {
@@ -352,6 +387,12 @@ pub struct AppState {
   pub preferred_runtime_tab: Signal<String>,
   pub preferred_files_scope: Signal<String>,
   pub pending_local_terminal_cwd: Signal<Option<String>>,
+  pub local_terminals: Signal<Vec<LocalTerminalSession>>,
+  pub active_local_terminal_id: Signal<Option<String>>,
+  pub local_terminal_dims: Signal<(u16, u16)>,
+  pub local_terminal_tick: Signal<u64>,
+  pub local_terminal_running_count: Signal<usize>,
+  pub local_terminal_error: Signal<Option<String>>,
 }
 
 impl AppState {
@@ -404,6 +445,12 @@ impl AppState {
       preferred_runtime_tab: use_signal(|| initial_runtime_tab),
       preferred_files_scope: use_signal(|| initial_files_scope),
       pending_local_terminal_cwd: use_signal(|| None),
+      local_terminals: use_signal(Vec::new),
+      active_local_terminal_id: use_signal(|| None),
+      local_terminal_dims: use_signal(|| (DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS)),
+      local_terminal_tick: use_signal(|| 0u64),
+      local_terminal_running_count: use_signal(|| 0usize),
+      local_terminal_error: use_signal(|| None),
     }
   }
 
@@ -495,6 +542,231 @@ impl AppState {
     self.preferred_runtime_tab.set("local".to_string());
     self.pending_local_terminal_cwd.set(Some(trimmed.to_string()));
     self.nav.set(NavSection::Runtime);
+  }
+
+  fn sync_local_terminal_running_count(mut self) {
+    let count = self
+      .local_terminals
+      .peek()
+      .iter()
+      .filter(|s| s.exited.is_none())
+      .count();
+    if *self.local_terminal_running_count.peek() != count {
+      self.local_terminal_running_count.set(count);
+    }
+  }
+
+  fn bump_local_terminal_tick(mut self) {
+    let next = self.local_terminal_tick.peek().wrapping_add(1);
+    self.local_terminal_tick.set(next);
+  }
+
+  /// Spawn (or focus an existing running session for the same directory) a persistent
+  /// root-scoped local PTY whose reader task survives navigation and tab switches.
+  pub fn spawn_local_terminal(
+    mut self,
+    shell_path: Option<String>,
+    target_cwd: Option<String>,
+    reuse_running_same_cwd: bool,
+  ) -> Result<String, String> {
+    let cwd_clean = target_cwd
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
+
+    if reuse_running_same_cwd
+      && let Some(ref want) = cwd_clean
+      && let Some(existing_id) = self
+        .local_terminals
+        .peek()
+        .iter()
+        .find(|s| s.exited.is_none() && s.cwd == *want)
+        .map(|s| s.id.clone())
+    {
+      self.active_local_terminal_id.set(Some(existing_id.clone()));
+      self.local_terminal_error.set(None);
+      self.bump_local_terminal_tick();
+      return Ok(existing_id);
+    }
+
+    let (cols, rows) = *self.local_terminal_dims.peek();
+    let (handle, mut rx) = match spawn_local_pty(LocalPtySpawnRequest {
+      shell_path,
+      cwd: cwd_clean,
+      cols,
+      rows,
+    }) {
+      Ok(pair) => pair,
+      Err(err) => {
+        self.local_terminal_error.set(Some(err.clone()));
+        return Err(err);
+      }
+    };
+
+    let id = format!("local-{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let title = handle.shell_name().to_string();
+    let actual_cwd = handle.cwd().to_string();
+    let screen = Rc::new(RefCell::new(VtScreen::new(cols, rows)));
+
+    let sess = LocalTerminalSession {
+      id: id.clone(),
+      title,
+      cwd: actual_cwd,
+      cols,
+      rows,
+      exited: None,
+      handle: handle.clone(),
+      screen: Rc::clone(&screen),
+    };
+    self.local_terminals.write().push(sess);
+    self.active_local_terminal_id.set(Some(id.clone()));
+    self.local_terminal_error.set(None);
+    self.sync_local_terminal_running_count();
+    self.bump_local_terminal_tick();
+
+    let reader_state = self;
+    let reader_id = id.clone();
+    let reader_screen = Rc::clone(&screen);
+    dioxus::core::spawn_forever(async move {
+      let mut st = reader_state;
+      while let Some(evt) = rx.recv().await {
+        match evt {
+          LocalPtyEvent::Output(chunk) => {
+            let still_present = st
+              .local_terminals
+              .peek()
+              .iter()
+              .any(|s| s.id == reader_id);
+            if !still_present {
+              break;
+            }
+            let pal = st.terminal_appearance.peek().effective_palette();
+            let replies = if let Ok(mut scr) = reader_screen.try_borrow_mut() {
+              scr.push_chunk_with_palette(&chunk, &pal);
+              scr.take_replies()
+            } else {
+              Vec::new()
+            };
+            for reply in replies {
+              let _ = handle.write_bytes(reply.as_bytes());
+            }
+            st.bump_local_terminal_tick();
+          }
+          LocalPtyEvent::Exited(code) => {
+            {
+              let mut list = st.local_terminals.write();
+              if let Some(s) = list.iter_mut().find(|s| s.id == reader_id) {
+                s.exited = Some(code);
+              }
+            }
+            st.sync_local_terminal_running_count();
+            st.bump_local_terminal_tick();
+            break;
+          }
+        }
+      }
+    });
+
+    Ok(id)
+  }
+
+  /// Send raw keystrokes or pasted bytes to the currently active running local PTY.
+  pub fn send_local_terminal_bytes(mut self, data: &str) {
+    let Some(cur_id) = self.active_local_terminal_id.peek().clone() else {
+      return;
+    };
+    let handle_opt = self
+      .local_terminals
+      .peek()
+      .iter()
+      .find(|s| s.id == cur_id && s.exited.is_none())
+      .map(|s| s.handle.clone());
+    if let Some(handle) = handle_opt
+      && let Err(err) = handle.write_bytes(data.as_bytes())
+    {
+      self.local_terminal_error.set(Some(err));
+    }
+  }
+
+  /// Resize the active local PTY grid and notify the OS PTY (`TIOCSWINSZ`).
+  pub fn resize_local_terminal(mut self, cols: u16, rows: u16) {
+    self.local_terminal_dims.set((cols, rows));
+    let Some(cur_id) = self.active_local_terminal_id.peek().clone() else {
+      return;
+    };
+    let resize_err = {
+      let mut list = self.local_terminals.write();
+      if let Some(sess) = list.iter_mut().find(|s| s.id == cur_id) {
+        if sess.cols == cols && sess.rows == rows {
+          None
+        } else {
+          sess.cols = cols;
+          sess.rows = rows;
+          if let Ok(mut scr) = sess.screen.try_borrow_mut() {
+            scr.resize(cols, rows);
+          }
+          if sess.exited.is_none() {
+            sess.handle.resize(cols, rows).err()
+          } else {
+            None
+          }
+        }
+      } else {
+        None
+      }
+    };
+    if let Some(err) = resize_err {
+      self.local_terminal_error.set(Some(err));
+    }
+    self.bump_local_terminal_tick();
+  }
+
+  /// Clear screen and scrollback for one local PTY session.
+  pub fn clear_local_terminal(self, id: &str) {
+    let screen_opt = self
+      .local_terminals
+      .peek()
+      .iter()
+      .find(|s| s.id == id)
+      .map(|s| Rc::clone(&s.screen));
+    if let Some(screen) = screen_opt
+      && let Ok(mut scr) = screen.try_borrow_mut()
+    {
+      scr.clear();
+    }
+    self.bump_local_terminal_tick();
+  }
+
+  /// Terminate and remove one local PTY session, keeping another active session focused.
+  pub fn close_local_terminal(mut self, id: &str) {
+    let current_active = self.active_local_terminal_id.peek().clone();
+    let next_active = {
+      let mut list = self.local_terminals.write();
+      if let Some(pos) = list.iter().position(|s| s.id == id) {
+        let removed = list.remove(pos);
+        removed.handle.close();
+      }
+      let remaining: Vec<String> = list.iter().map(|s| s.id.clone()).collect();
+      pick_next_active_session_id(&remaining, current_active.as_deref(), id)
+    };
+    self.active_local_terminal_id.set(next_active);
+    self.sync_local_terminal_running_count();
+    self.bump_local_terminal_tick();
+  }
+
+  /// Cleanly close all local PTY process groups (e.g. on desktop app quit).
+  pub fn close_all_local_terminals(mut self) {
+    let drained: Vec<LocalTerminalSession> = {
+      let mut list = self.local_terminals.write();
+      std::mem::take(&mut *list)
+    };
+    for sess in drained {
+      sess.handle.close();
+    }
+    self.active_local_terminal_id.set(None);
+    self.sync_local_terminal_running_count();
+    self.bump_local_terminal_tick();
   }
 
   /// Open `dir` in Files -> Local Project mode and persist it in `local_projects`.
@@ -1253,5 +1525,22 @@ mod tests {
       set_session_draft(&mut map, Some(&format!("s-{i}")), format!("draft-{i}"));
     }
     assert!(map.len() <= MAX_SESSION_DRAFTS);
+  }
+
+  #[test]
+  fn picks_next_active_local_terminal_session_deterministically() {
+    let remaining = vec!["t1".to_string(), "t3".to_string()];
+    // Removing a non-active tab keeps the currently active tab focused.
+    assert_eq!(
+      pick_next_active_session_id(&remaining, Some("t3"), "t2"),
+      Some("t3".to_string())
+    );
+    // Removing the active tab falls back to the first remaining tab.
+    assert_eq!(
+      pick_next_active_session_id(&remaining, Some("t2"), "t2"),
+      Some("t1".to_string())
+    );
+    // Removing the last tab yields None.
+    assert_eq!(pick_next_active_session_id(&[], Some("t1"), "t1"), None);
   }
 }
