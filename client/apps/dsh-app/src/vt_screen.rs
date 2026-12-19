@@ -4,6 +4,7 @@
 //! bounded scrollback — zero JS `eval`, Desktop/Web/Mobile safe.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use dioxus::prelude::{Key, Modifiers};
 use unicode_width::UnicodeWidthChar;
@@ -194,6 +195,37 @@ pub struct RenderedLine {
   pub runs: Vec<StyledRun>,
 }
 
+/// Cheaply cloneable, pointer-equality short-circuiting handle to a cached [`RenderedLine`].
+/// Allows Dioxus row components to skip diffing unchanged scrollback rows in O(1).
+#[derive(Debug, Clone)]
+pub struct SharedRenderedLine(pub Arc<RenderedLine>);
+
+impl PartialEq for SharedRenderedLine {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+  }
+}
+
+impl Eq for SharedRenderedLine {}
+
+/// One rendered terminal row paired with a stable monotonic key (`scrollback` keys stay fixed
+/// as new lines arrive; active viewport rows use the high key range `ACTIVE_ROW_KEY_BASE..`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyedRenderedLine {
+  pub key: u64,
+  pub line: SharedRenderedLine,
+}
+
+/// Key namespace offset separating active viewport rows from monotonic scrollback rows.
+pub const ACTIVE_ROW_KEY_BASE: u64 = 1u64 << 62;
+
+#[derive(Debug, Clone)]
+struct ScrollbackRow {
+  seq: u64,
+  cells: Vec<TermCell>,
+  rendered: SharedRenderedLine,
+}
+
 #[derive(Debug, Clone)]
 struct SavedMainScreen {
   grid: Vec<Vec<TermCell>>,
@@ -221,7 +253,8 @@ pub struct VtScreen {
   cols: usize,
   rows: usize,
   grid: Vec<Vec<TermCell>>,
-  scrollback: VecDeque<Vec<TermCell>>,
+  scrollback: VecDeque<ScrollbackRow>,
+  next_scrollback_seq: u64,
   cursor_row: usize,
   cursor_col: usize,
   saved_cursor: (usize, usize),
@@ -254,6 +287,7 @@ impl VtScreen {
       rows: r,
       grid: vec![vec![TermCell::default(); c]; r],
       scrollback: VecDeque::new(),
+      next_scrollback_seq: 1,
       cursor_row: 0,
       cursor_col: 0,
       saved_cursor: (0, 0),
@@ -463,7 +497,7 @@ impl VtScreen {
     let mut lines: Vec<String> = Vec::new();
     if self.alt_screen.is_none() {
       for row in &self.scrollback {
-        lines.push(row_to_trimmed_string(row));
+        lines.push(row_to_trimmed_string(&row.cells));
       }
     }
     let last_non_empty = self
@@ -479,15 +513,8 @@ impl VtScreen {
   }
 
   /// Render all visible lines (scrollback + active viewport, or alternate screen only)
-  /// as coalesced styled runs ready for Dioxus `rsx!`.
-  pub fn rendered_lines(&self, show_cursor: bool) -> Vec<RenderedLine> {
-    let mut out = Vec::new();
-    if self.alt_screen.is_none() {
-      for row in &self.scrollback {
-        out.push(coalesce_row(row, None));
-      }
-    }
-
+  /// with stable keys and O(1)-cached scrollback [`SharedRenderedLine`] handles.
+  pub fn rendered_lines_keyed(&self, show_cursor: bool) -> Vec<KeyedRenderedLine> {
     let active_limit = if self.alt_screen.is_some() {
       self.rows
     } else {
@@ -500,18 +527,47 @@ impl VtScreen {
             .any(|c| c.ch != ' ' || c.style.bg != TermColor::Default || c.style.inverse)
         })
         .unwrap_or(0);
-      last_content.max(self.cursor_row) + 1
+      (last_content.max(self.cursor_row) + 1).min(self.rows)
     };
 
-    for (r_idx, row) in self.grid.iter().take(active_limit.min(self.rows)).enumerate() {
+    let sb_len = if self.alt_screen.is_none() {
+      self.scrollback.len()
+    } else {
+      0
+    };
+    let mut out = Vec::with_capacity(sb_len + active_limit);
+
+    if self.alt_screen.is_none() {
+      for row in &self.scrollback {
+        out.push(KeyedRenderedLine {
+          key: row.seq,
+          line: row.rendered.clone(),
+        });
+      }
+    }
+
+    for (r_idx, row) in self.grid.iter().take(active_limit).enumerate() {
       let cursor_col = if show_cursor && self.cursor_visible && r_idx == self.cursor_row {
         Some(self.cursor_col)
       } else {
         None
       };
-      out.push(coalesce_row(row, cursor_col));
+      out.push(KeyedRenderedLine {
+        key: ACTIVE_ROW_KEY_BASE + r_idx as u64,
+        line: SharedRenderedLine(Arc::new(coalesce_row(row, cursor_col))),
+      });
     }
     out
+  }
+
+  /// Render all visible lines (scrollback + active viewport, or alternate screen only)
+  /// as coalesced styled runs ready for Dioxus `rsx!`.
+  pub fn rendered_lines(&self, show_cursor: bool) -> Vec<RenderedLine> {
+    self
+      .rendered_lines_keyed(show_cursor)
+      .into_iter()
+      .map(|entry| (*entry.line.0).clone())
+      .collect()
   }
 
   /// Read one cell directly (for deterministic assertions).
@@ -687,8 +743,15 @@ impl VtScreen {
     }
   }
 
-  fn push_scrollback(&mut self, line: Vec<TermCell>) {
-    self.scrollback.push_back(line);
+  fn push_scrollback(&mut self, cells: Vec<TermCell>) {
+    let seq = self.next_scrollback_seq;
+    self.next_scrollback_seq = self.next_scrollback_seq.wrapping_add(1).max(1);
+    let rendered = SharedRenderedLine(Arc::new(coalesce_row(&cells, None)));
+    self.scrollback.push_back(ScrollbackRow {
+      seq,
+      cells,
+      rendered,
+    });
     while self.scrollback.len() > MAX_SCROLLBACK_LINES {
       let _ = self.scrollback.pop_front();
     }
@@ -1591,5 +1654,25 @@ mod tests {
     vt.reset_with("fresh");
     assert!(!vt.bracketed_paste());
     assert_eq!(vt.cwd(), None);
+  }
+
+  #[test]
+  fn caches_scrollback_rows_with_stable_keys_and_pointer_identity() {
+    let mut vt = VtScreen::new(40, 6);
+    for i in 0..12 {
+      vt.push_chunk(&format!("log-{i}\r\n"));
+    }
+    let snap1 = vt.rendered_lines_keyed(true);
+    assert!(vt.scrollback_len() >= 6);
+    let sb0_key = snap1[0].key;
+    let sb0_arc = Arc::clone(&snap1[0].line.0);
+    assert!(sb0_key < ACTIVE_ROW_KEY_BASE);
+
+    // Mutating the active prompt does not re-coalesce or shift existing scrollback row keys.
+    vt.push_chunk("prompt$ ");
+    let snap2 = vt.rendered_lines_keyed(true);
+    assert_eq!(snap2[0].key, sb0_key);
+    assert!(Arc::ptr_eq(&snap2[0].line.0, &sb0_arc));
+    assert!(snap2.last().unwrap().key >= ACTIVE_ROW_KEY_BASE);
   }
 }

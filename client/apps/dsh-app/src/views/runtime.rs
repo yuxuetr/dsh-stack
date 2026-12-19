@@ -2,7 +2,9 @@
 //! Terminal Themes / Nerd Font Appearance (`terminal_theme`), External iTerm2 / Terminal.app
 //! Launch (`desktop`), and Background Jobs (`job/*`) workbench.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -31,14 +33,60 @@ use crate::local_fs::{is_local_fs_supported, local_project_name};
 use crate::local_pty::{
   LocalShellProfile, default_local_cwd, detect_local_shells, is_local_pty_supported,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::state::{PTY_FRAME_INTERVAL_MS, coalesce_delay_ms};
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::terminal_theme::{
   BUILTIN_TERMINAL_THEMES, CUSTOM_TERMINAL_THEME_ID, ExternalTerminalApp, ImportedTerminalTheme,
   MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, TERMINAL_FONT_PRESETS, TerminalAppearance,
-  can_detect_macos_terminal_themes, detect_macos_terminal_themes, parse_itermcolors_xml,
+  TerminalPalette, can_detect_macos_terminal_themes, detect_macos_terminal_themes,
+  parse_itermcolors_xml,
 };
 use crate::transcript::session_display_title;
-use crate::vt_screen::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, VtScreen, encode_terminal_key};
+use crate::vt_screen::{
+  DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, KeyedRenderedLine, SharedRenderedLine, VtScreen,
+  encode_terminal_key,
+};
+
+/// Pointer-equality short-circuiting handle to the active terminal palette so memoized
+/// scrollback rows (`TerminalRowView`) skip diffing in O(1) unless the theme changes.
+#[derive(Clone)]
+pub(crate) struct SharedPalette(pub Arc<TerminalPalette>);
+
+impl PartialEq for SharedPalette {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+  }
+}
+
+impl Eq for SharedPalette {}
+
+/// Memoized single-row terminal renderer shared across Remote, Local, and Quick Drawer canvases.
+/// Because `SharedRenderedLine` and `SharedPalette` short-circuit on `Arc::ptr_eq`, unchanged
+/// scrollback rows bypass VDOM diffing in O(1) during high-throughput output bursts.
+#[component]
+pub(crate) fn TerminalRowView(line: SharedRenderedLine, palette: SharedPalette) -> Element {
+  rsx! {
+    div { class: "min-h-[1.2em] whitespace-pre",
+      if line.0.runs.is_empty() {
+        " "
+      } else {
+        for (run_idx, run) in line.0.runs.iter().enumerate() {
+          {
+            let css = run.style.to_inline_css_with_palette(run.is_cursor, &palette.0);
+            rsx! {
+              span {
+                key: "{run_idx}",
+                style: "{css}",
+                "{run.text}"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
 
 const MAX_JOB_CHUNKS: usize = 800;
 
@@ -846,7 +894,9 @@ fn TerminalPanel(session_id: String) -> Element {
     .unwrap_or(Locale::ZhCn);
   let conn_seq = (state.connection_seq)();
   let appearance = state.terminal_appearance.read().clone();
-  let palette = appearance.effective_palette();
+  let shared_palette = use_memo(move || {
+    SharedPalette(Arc::new(state.terminal_appearance.read().effective_palette()))
+  });
 
   let mut terminals = use_signal(Vec::<WebTerminalInfo>::new);
   let mut shells = use_signal(Vec::<TerminalShell>::new);
@@ -855,12 +905,15 @@ fn TerminalPanel(session_id: String) -> Element {
   let mut watch_seq = use_signal(|| 0u64);
   let mut attach_seq = use_signal(|| 0u64);
 
-  let mut screen = use_signal(VtScreen::default);
+  let screen = use_signal(|| Rc::new(RefCell::new(VtScreen::default())));
   let mut term_dims = use_signal(|| (DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS));
   let mut term_viewport = use_signal(|| None::<Rc<MountedData>>);
   let mut term_bottom_sentinel = use_signal(|| None::<Rc<MountedData>>);
   let mut term_pinned_bottom = use_signal(|| true);
   let mut term_output_tick = use_signal(|| 0u64);
+  let mut flush_scheduled = use_signal(|| false);
+  #[cfg(not(target_arch = "wasm32"))]
+  let mut last_flush_at = use_signal(|| None::<std::time::Instant>);
   let mut writable = use_signal(|| true);
   let mut attached_info = use_signal(|| None::<WebTerminalInfo>);
   let mut uplink_sender = use_signal(|| None::<UplinkSender>);
@@ -1012,7 +1065,13 @@ fn TerminalPanel(session_id: String) -> Element {
         let mut ws = write_seq;
         ws.set(0);
       }
-      screen.write().clear();
+      if let Ok(mut sc) = screen.peek().try_borrow_mut() {
+        sc.clear();
+      }
+      {
+        let next = term_output_tick.peek().wrapping_add(1);
+        term_output_tick.set(next);
+      }
 
       let Some(tid) = maybe_tid else {
         return;
@@ -1042,42 +1101,74 @@ fn TerminalPanel(session_id: String) -> Element {
                 }) => {
                   let pal = state.terminal_appearance.peek().effective_palette();
                   term_dims.set((info.cols, info.rows));
-                  {
-                    let mut sc = screen.write();
+                  if let Ok(mut sc) = screen.peek().try_borrow_mut() {
                     sc.resize(info.cols, info.rows);
-                    sc.clear();
+                    sc.reset_with("");
                     sc.push_chunk_with_palette(&initial, &pal);
                     let _ = sc.take_replies();
                   }
                   attached_info.set(Some(info));
                   writable.set(is_writable);
                   term_pinned_bottom.set(true);
+                  #[cfg(not(target_arch = "wasm32"))]
+                  last_flush_at.set(Some(std::time::Instant::now()));
                   let next = term_output_tick.peek().wrapping_add(1);
                   term_output_tick.set(next);
                 }
                 Ok(TerminalFrame::Output { data, .. }) => {
                   let pal = state.terminal_appearance.peek().effective_palette();
-                  let replies = {
-                    let mut sc = screen.write();
+                  let replies = if let Ok(mut sc) = screen.peek().try_borrow_mut() {
                     sc.push_chunk_with_palette(&data, &pal);
                     sc.take_replies()
+                  } else {
+                    Vec::new()
                   };
                   if *writable.peek() {
                     for reply in replies {
                       send_terminal_bytes(reply);
                     }
                   }
-                  let next = term_output_tick.peek().wrapping_add(1);
-                  term_output_tick.set(next);
+                  if !*flush_scheduled.peek() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let wait_ms = (*last_flush_at.peek())
+                      .map(|prev| {
+                        let elapsed = u64::try_from(prev.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        coalesce_delay_ms(elapsed, PTY_FRAME_INTERVAL_MS)
+                      })
+                      .unwrap_or(0);
+                    #[cfg(target_arch = "wasm32")]
+                    let wait_ms = 0u64;
+
+                    if wait_ms == 0 {
+                      #[cfg(not(target_arch = "wasm32"))]
+                      last_flush_at.set(Some(std::time::Instant::now()));
+                      let next = term_output_tick.peek().wrapping_add(1);
+                      term_output_tick.set(next);
+                    } else {
+                      flush_scheduled.set(true);
+                      spawn(async move {
+                        dsh_client_rs::transport::sleep(Duration::from_millis(wait_ms)).await;
+                        flush_scheduled.set(false);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        last_flush_at.set(Some(std::time::Instant::now()));
+                        let next = term_output_tick.peek().wrapping_add(1);
+                        term_output_tick.set(next);
+                      });
+                    }
+                  }
                 }
                 Ok(TerminalFrame::State {
                   info,
                   writable: is_writable,
                 }) => {
                   term_dims.set((info.cols, info.rows));
-                  screen.write().resize(info.cols, info.rows);
+                  if let Ok(mut sc) = screen.peek().try_borrow_mut() {
+                    sc.resize(info.cols, info.rows);
+                  }
                   attached_info.set(Some(info));
                   writable.set(is_writable);
+                  let next = term_output_tick.peek().wrapping_add(1);
+                  term_output_tick.set(next);
                 }
                 Ok(TerminalFrame::Ack {
                   refusal: Some(reason),
@@ -1124,9 +1215,13 @@ fn TerminalPanel(session_id: String) -> Element {
     let mut err_sig = error_msg;
     let mut seq_sig = write_seq;
     let mut dims_sig = term_dims;
-    let mut sc_sig = screen;
+    let mut tick_sig = term_output_tick;
     dims_sig.set((cols, rows));
-    sc_sig.write().resize(cols, rows);
+    if let Ok(mut sc) = screen.peek().try_borrow_mut() {
+      sc.resize(cols, rows);
+    }
+    let next_tick = tick_sig.peek().wrapping_add(1);
+    tick_sig.set(next_tick);
     let Some(sender) = uplink_sender.peek().clone() else {
       return;
     };
@@ -1193,7 +1288,11 @@ fn TerminalPanel(session_id: String) -> Element {
     spawn(async move {
       match clipboard::read_text().await {
         Ok(raw) => {
-          let bracketed = screen.peek().bracketed_paste();
+          let bracketed = screen
+            .peek()
+            .try_borrow()
+            .ok()
+            .is_some_and(|sc| sc.bracketed_paste());
           let payload = format_terminal_paste(&raw, bracketed);
           if !payload.is_empty() {
             send_terminal_bytes(payload);
@@ -1388,10 +1487,12 @@ fn TerminalPanel(session_id: String) -> Element {
               div { class: "min-w-0 flex items-center gap-2",
                 if let Some(info) = &current_info {
                   {
+                    let _ = term_output_tick();
                     let live_remote_cwd = screen
-                      .read()
-                      .cwd()
-                      .map(str::to_string)
+                      .peek()
+                      .try_borrow()
+                      .ok()
+                      .and_then(|sc| sc.cwd().map(str::to_string))
                       .unwrap_or_else(|| info.cwd.clone());
                     rsx! {
                       span { class: "truncate text-sm font-semibold text-foreground", "{info.title}" }
@@ -1420,9 +1521,10 @@ fn TerminalPanel(session_id: String) -> Element {
               if let Some(tid) = selected_tid.clone() {
                 {
                   let ext_cwd = screen
-                    .read()
-                    .cwd()
-                    .map(str::to_string)
+                    .peek()
+                    .try_borrow()
+                    .ok()
+                    .and_then(|sc| sc.cwd().map(str::to_string))
                     .or_else(|| current_info.as_ref().map(|i| i.cwd.clone()))
                     .unwrap_or_else(|| "/workspaces".to_string());
                   rsx! {
@@ -1501,7 +1603,12 @@ fn TerminalPanel(session_id: String) -> Element {
                         size: ButtonSize::Xs,
                         class: "whitespace-nowrap shrink-0",
                         onclick: move |_| {
-                          let text = screen.read().plain_text();
+                          let text = screen
+                            .peek()
+                            .try_borrow()
+                            .ok()
+                            .map(|sc| sc.plain_text())
+                            .unwrap_or_default();
                           if !text.is_empty() {
                             spawn(async move {
                               let loc = *state.locale.peek();
@@ -1524,7 +1631,13 @@ fn TerminalPanel(session_id: String) -> Element {
                         variant: ButtonVariant::Ghost,
                         size: ButtonSize::Xs,
                         class: "whitespace-nowrap shrink-0",
-                        onclick: move |_| screen.write().clear(),
+                        onclick: move |_| {
+                          if let Ok(mut sc) = screen.peek().try_borrow_mut() {
+                            sc.clear();
+                          }
+                          let next = term_output_tick.peek().wrapping_add(1);
+                          term_output_tick.set(next);
+                        },
                         {locale.pick("清屏", "Clear")}
                       }
                       Button {
@@ -1722,11 +1835,23 @@ fn TerminalPanel(session_id: String) -> Element {
           }
           CardContent { class: "p-0",
             {
-              let sc = screen.read();
-              let is_empty = sc.is_empty();
-              let alt_mode = sc.in_alt_screen();
-              let osc_title = sc.title().map(str::to_string);
-              let lines = sc.rendered_lines(is_attached);
+              let _render_tick = term_output_tick();
+              let pal_shared = shared_palette();
+              let (is_empty, alt_mode, osc_title, sc_cols, sc_rows, lines) = screen
+                .peek()
+                .try_borrow()
+                .ok()
+                .map(|sc| {
+                  (
+                    sc.is_empty(),
+                    sc.in_alt_screen(),
+                    sc.title().map(str::to_string),
+                    sc.cols(),
+                    sc.rows(),
+                    sc.rendered_lines_keyed(is_attached),
+                  )
+                })
+                .unwrap_or((true, false, None, DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, Vec::new()));
               rsx! {
                 div {
                   class: "flex items-center justify-between border-b border-white/10 px-4 py-1 text-[11px] opacity-80",
@@ -1746,7 +1871,7 @@ fn TerminalPanel(session_id: String) -> Element {
                       span { class: "rounded bg-sky-500/20 px-1.5 py-0.5 text-sky-300", "ALT-SCREEN" }
                     }
                     span { class: "hidden sm:inline opacity-75", "{theme_meta_label}" }
-                    span { "{sc.cols()}×{sc.rows()}" }
+                    span { "{sc_cols}×{sc_rows}" }
                   }
                 }
                 div {
@@ -1826,26 +1951,11 @@ fn TerminalPanel(session_id: String) -> Element {
                       }
                     }
                   } else {
-                    for (line_idx, line) in lines.iter().enumerate() {
-                      div {
-                        key: "{line_idx}",
-                        class: "min-h-[1.2em] whitespace-pre",
-                        if line.runs.is_empty() {
-                          " "
-                        } else {
-                          for (run_idx, run) in line.runs.iter().enumerate() {
-                            {
-                              let css = run.style.to_inline_css_with_palette(run.is_cursor, &palette);
-                              rsx! {
-                                span {
-                                  key: "{run_idx}",
-                                  style: "{css}",
-                                  "{run.text}"
-                                }
-                              }
-                            }
-                          }
-                        }
+                    for row in lines.iter() {
+                      TerminalRowView {
+                        key: "{row.key}",
+                        line: row.line.clone(),
+                        palette: pal_shared.clone(),
                       }
                     }
                   }
@@ -1906,7 +2016,9 @@ pub fn LocalTerminalPanel() -> Element {
     .map(|s| (s.locale)())
     .unwrap_or(Locale::ZhCn);
   let appearance = state.terminal_appearance.read().clone();
-  let palette = appearance.effective_palette();
+  let shared_palette = use_memo(move || {
+    SharedPalette(Arc::new(state.terminal_appearance.read().effective_palette()))
+  });
 
   let local_shells = use_signal::<Vec<LocalShellProfile>>(detect_local_shells);
   let mut selected_shell = use_signal(move || {
@@ -2090,17 +2202,17 @@ pub fn LocalTerminalPanel() -> Element {
           scr.title().map(str::to_string),
           scr.cols(),
           scr.rows(),
-          scr.rendered_lines(running),
+          scr.rendered_lines_keyed(running),
         )
       });
-      let (is_empty, in_alt, title, cols, rows, lines) = screen_snap.unwrap_or((
-        true,
-        false,
-        None,
-        sess.cols,
-        sess.rows,
-        Vec::new(),
-      ));
+      let (is_empty, in_alt, title, cols, rows, lines): (
+        bool,
+        bool,
+        Option<String>,
+        u16,
+        u16,
+        Vec<KeyedRenderedLine>,
+      ) = screen_snap.unwrap_or((true, false, None, sess.cols, sess.rows, Vec::new()));
       (
         Some((
           sess.id.clone(),
@@ -2706,24 +2818,14 @@ pub fn LocalTerminalPanel() -> Element {
                   }
                 }
               } else {
-                for (line_idx, line) in active_lines.iter().enumerate() {
-                  div {
-                    key: "local-line-{line_idx}",
-                    class: "min-h-[1.2em] whitespace-pre",
-                    if line.runs.is_empty() {
-                      " "
-                    } else {
-                      for (run_idx, run) in line.runs.iter().enumerate() {
-                        {
-                          let css = run.style.to_inline_css_with_palette(run.is_cursor, &palette);
-                          rsx! {
-                            span {
-                              key: "local-run-{run_idx}",
-                              style: "{css}",
-                              "{run.text}"
-                            }
-                          }
-                        }
+                {
+                  let pal_shared = shared_palette();
+                  rsx! {
+                    for row in active_lines.iter() {
+                      TerminalRowView {
+                        key: "local-{row.key}",
+                        line: row.line.clone(),
+                        palette: pal_shared.clone(),
                       }
                     }
                   }

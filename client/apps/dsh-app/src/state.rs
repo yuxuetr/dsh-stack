@@ -349,6 +349,16 @@ pub struct LocalTerminalSession {
   pub screen: Rc<RefCell<VtScreen>>,
 }
 
+/// Target frame coalescing interval (ms) for high-throughput PTY output (~60 fps cap).
+pub const PTY_FRAME_INTERVAL_MS: u64 = 16;
+const MAX_PTY_BATCH_BYTES: usize = 256 * 1024;
+
+/// Compute remaining wait milliseconds before the next throttled terminal flush
+/// (0 ms on leading edge when at least `interval_ms` has elapsed since the prior flush).
+pub const fn coalesce_delay_ms(elapsed_ms: u64, interval_ms: u64) -> u64 {
+  interval_ms.saturating_sub(elapsed_ms)
+}
+
 /// Remove a session by `id` from `ids` and choose the next active session id cleanly.
 pub fn pick_next_active_session_id(
   remaining_ids: &[String],
@@ -630,42 +640,125 @@ impl AppState {
     let reader_screen = Rc::clone(&screen);
     dioxus::core::spawn_forever(async move {
       let mut st = reader_state;
+      #[cfg(not(target_arch = "wasm32"))]
+      let mut last_flush_at: Option<std::time::Instant> = None;
+
+      let apply_chunk_and_sync = |st: &mut AppState, chunk: &str| -> bool {
+        let still_present = st
+          .local_terminals
+          .peek()
+          .iter()
+          .any(|s| s.id == reader_id);
+        if !still_present {
+          return false;
+        }
+        let pal = st.terminal_appearance.peek().effective_palette();
+        let (replies, osc_cwd) = if let Ok(mut scr) = reader_screen.try_borrow_mut() {
+          scr.push_chunk_with_palette(chunk, &pal);
+          (scr.take_replies(), scr.cwd().map(str::to_string))
+        } else {
+          (Vec::new(), None)
+        };
+        for reply in replies {
+          let _ = handle.write_bytes(reply.as_bytes());
+        }
+        if let Some(next_cwd) = osc_cwd
+          && std::path::Path::new(&next_cwd).is_dir()
+        {
+          let changed = st
+            .local_terminals
+            .peek()
+            .iter()
+            .find(|s| s.id == reader_id)
+            .is_some_and(|s| s.cwd != next_cwd);
+          if changed {
+            let mut list = st.local_terminals.write();
+            if let Some(s) = list.iter_mut().find(|s| s.id == reader_id) {
+              s.cwd = next_cwd;
+            }
+          }
+        }
+        true
+      };
+
       while let Some(evt) = rx.recv().await {
         match evt {
-          LocalPtyEvent::Output(chunk) => {
-            let still_present = st
-              .local_terminals
-              .peek()
-              .iter()
-              .any(|s| s.id == reader_id);
-            if !still_present {
+          LocalPtyEvent::Output(first_chunk) => {
+            let mut batch = first_chunk;
+            let mut exited_code: Option<Option<i32>> = None;
+
+            // Drain any already-buffered chunks immediately without sleeping.
+            while batch.len() < MAX_PTY_BATCH_BYTES {
+              match rx.try_recv() {
+                Ok(LocalPtyEvent::Output(more)) => batch.push_str(&more),
+                Ok(LocalPtyEvent::Exited(code)) => {
+                  exited_code = Some(code);
+                  break;
+                }
+                Err(_) => break,
+              }
+            }
+
+            if !apply_chunk_and_sync(&mut st, &batch) {
               break;
             }
-            let pal = st.terminal_appearance.peek().effective_palette();
-            let (replies, osc_cwd) = if let Ok(mut scr) = reader_screen.try_borrow_mut() {
-              scr.push_chunk_with_palette(&chunk, &pal);
-              (scr.take_replies(), scr.cwd().map(str::to_string))
-            } else {
-              (Vec::new(), None)
-            };
-            for reply in replies {
-              let _ = handle.write_bytes(reply.as_bytes());
-            }
-            if let Some(next_cwd) = osc_cwd
-              && std::path::Path::new(&next_cwd).is_dir()
-            {
-              let changed = st
-                .local_terminals
-                .peek()
-                .iter()
-                .find(|s| s.id == reader_id)
-                .is_some_and(|s| s.cwd != next_cwd);
-              if changed {
+
+            if let Some(code) = exited_code {
+              {
                 let mut list = st.local_terminals.write();
                 if let Some(s) = list.iter_mut().find(|s| s.id == reader_id) {
-                  s.cwd = next_cwd;
+                  s.exited = Some(code);
                 }
               }
+              st.sync_local_terminal_running_count();
+              st.bump_local_terminal_tick();
+              break;
+            }
+
+            // Leading-edge flush gives 0ms typing latency; bursts within 16ms coalesce into one frame.
+            #[cfg(not(target_arch = "wasm32"))]
+            let wait_ms = last_flush_at
+              .map(|prev| {
+                let elapsed = u64::try_from(prev.elapsed().as_millis()).unwrap_or(u64::MAX);
+                coalesce_delay_ms(elapsed, PTY_FRAME_INTERVAL_MS)
+              })
+              .unwrap_or(0);
+            #[cfg(target_arch = "wasm32")]
+            let wait_ms = 0u64;
+
+            if wait_ms > 0 {
+              dsh_client_rs::transport::sleep(std::time::Duration::from_millis(wait_ms)).await;
+              let mut trailing = String::new();
+              let mut trailing_exit: Option<Option<i32>> = None;
+              while trailing.len() < MAX_PTY_BATCH_BYTES {
+                match rx.try_recv() {
+                  Ok(LocalPtyEvent::Output(more)) => trailing.push_str(&more),
+                  Ok(LocalPtyEvent::Exited(code)) => {
+                    trailing_exit = Some(code);
+                    break;
+                  }
+                  Err(_) => break,
+                }
+              }
+              if !trailing.is_empty() && !apply_chunk_and_sync(&mut st, &trailing) {
+                break;
+              }
+              if let Some(code) = trailing_exit {
+                {
+                  let mut list = st.local_terminals.write();
+                  if let Some(s) = list.iter_mut().find(|s| s.id == reader_id) {
+                    s.exited = Some(code);
+                  }
+                }
+                st.sync_local_terminal_running_count();
+                st.bump_local_terminal_tick();
+                break;
+              }
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+              last_flush_at = Some(std::time::Instant::now());
             }
             st.bump_local_terminal_tick();
           }
@@ -1579,5 +1672,11 @@ mod tests {
     );
     // Removing the last tab yields None.
     assert_eq!(pick_next_active_session_id(&[], Some("t1"), "t1"), None);
+
+    // Frame coalescing helper: leading edge has 0ms latency, bursts wait remaining interval.
+    assert_eq!(coalesce_delay_ms(20, PTY_FRAME_INTERVAL_MS), 0);
+    assert_eq!(coalesce_delay_ms(16, PTY_FRAME_INTERVAL_MS), 0);
+    assert_eq!(coalesce_delay_ms(5, PTY_FRAME_INTERVAL_MS), 11);
+    assert_eq!(coalesce_delay_ms(0, PTY_FRAME_INTERVAL_MS), 16);
   }
 }
