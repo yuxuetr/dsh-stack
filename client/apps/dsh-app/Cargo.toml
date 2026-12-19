@@ -43,6 +43,7 @@ dioxus-shadcn = { git = "https://github.com/dioxuspress/dioxus-ui", rev = "ce8b8
   "theme-controller",
 ] }
 dsh-client-rs = { path = "../../crates/dsh-client-rs" }
+calamine = { version = "0.40", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

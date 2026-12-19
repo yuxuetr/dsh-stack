@@ -8,6 +8,13 @@ pub const MAX_PDF_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
 /// Hard HTML preview size ceiling (2 MiB) to protect sandboxed iframe `srcdoc` rendering.
 pub const MAX_HTML_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
+/// Hard spreadsheet preview size ceiling (10 MiB) to protect desktop WebView and browser WASM memory.
+pub const MAX_SPREADSHEET_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum rows rendered per spreadsheet sheet to keep DOM rendering responsive.
+pub const MAX_SPREADSHEET_PREVIEW_ROWS: usize = 300;
+/// Maximum columns rendered per spreadsheet sheet to keep horizontal scrolling manageable.
+pub const MAX_SPREADSHEET_PREVIEW_COLS: usize = 64;
+
 /// Maximum highlighted lines before gracefully falling back to plain text per line.
 const MAX_HIGHLIGHT_LINES: usize = 4000;
 /// Maximum line length (bytes) to tokenize before falling back to plain text.
@@ -1059,6 +1066,210 @@ pub fn is_html_path(path: &str) -> bool {
   lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml")
 }
 
+/// Detect whether `path` is a binary spreadsheet supported by `calamine` (`.xlsx`/`.xlsm`/`.xls`/`.xlsb`/`.ods`).
+pub fn spreadsheet_kind_for_path(path: &str) -> Option<&'static str> {
+  let lower = path.trim().to_ascii_lowercase();
+  if lower.ends_with(".xlsx") {
+    Some("XLSX")
+  } else if lower.ends_with(".xlsm") {
+    Some("XLSM")
+  } else if lower.ends_with(".xls") {
+    Some("XLS")
+  } else if lower.ends_with(".xlsb") {
+    Some("XLSB")
+  } else if lower.ends_with(".ods") {
+    Some("ODS")
+  } else {
+    None
+  }
+}
+
+/// Return true when `path` can be previewed as a multi-sheet spreadsheet.
+pub fn is_spreadsheet_path(path: &str) -> bool {
+  spreadsheet_kind_for_path(path).is_some()
+}
+
+/// One cell rendered in a parsed spreadsheet sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpreadsheetCell {
+  pub text: String,
+  pub is_merged: bool,
+}
+
+/// One bounded worksheet extracted from an `.xlsx`/`.xls`/`.xlsb`/`.ods` workbook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpreadsheetSheet {
+  pub name: String,
+  pub col_headers: Vec<String>,
+  pub rows: Vec<Vec<SpreadsheetCell>>,
+  pub total_rows: usize,
+  pub total_cols: usize,
+  pub rows_truncated: bool,
+  pub cols_truncated: bool,
+  pub merged_count: usize,
+}
+
+/// Multi-sheet workbook parsed purely in Rust (Desktop + WASM compatible).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSpreadsheet {
+  pub kind_label: String,
+  pub sheets: Vec<SpreadsheetSheet>,
+}
+
+/// Convert a 0-based spreadsheet column index into an Excel column header (`A`, `B`, ..., `Z`, `AA`, ...).
+pub fn excel_col_name(mut index: usize) -> String {
+  let mut chars = Vec::new();
+  loop {
+    let rem = index % 26;
+    chars.push((b'A' + rem as u8) as char);
+    if index < 26 {
+      break;
+    }
+    index = index / 26 - 1;
+  }
+  chars.into_iter().rev().collect()
+}
+
+fn format_calamine_cell(cell: &calamine::Data) -> String {
+  match cell {
+    calamine::Data::Empty => String::new(),
+    calamine::Data::String(s) => s.clone(),
+    calamine::Data::Int(v) => v.to_string(),
+    calamine::Data::Float(v) => {
+      if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.0}")
+      } else {
+        format!("{v}")
+      }
+    }
+    calamine::Data::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+    calamine::Data::DateTime(dt) => dt.to_string(),
+    calamine::Data::DateTimeIso(s) | calamine::Data::DurationIso(s) => s.clone(),
+    calamine::Data::Error(err) => format!("#ERR({err})"),
+  }
+}
+
+/// Parse an `.xlsx`/`.xlsm`/`.xls`/`.xlsb`/`.ods` file from raw bytes with strict size, row, and column bounds.
+pub fn parse_spreadsheet_bytes_for(
+  path: &str,
+  bytes: &[u8],
+  is_en: bool,
+) -> Result<ParsedSpreadsheet, String> {
+  use calamine::{Dimensions, Reader, Sheets, open_workbook_auto_from_rs};
+  use std::io::Cursor;
+
+  if bytes.is_empty() {
+    return Err(if is_en {
+      "Spreadsheet file is empty".to_string()
+    } else {
+      "电子表格文件为空".to_string()
+    });
+  }
+  if bytes.len() > MAX_SPREADSHEET_PREVIEW_BYTES {
+    return Err(if is_en {
+      format!(
+        "Spreadsheet size ({} bytes) exceeds the 10 MiB safe preview limit",
+        bytes.len()
+      )
+    } else {
+      format!(
+        "电子表格大小（{} 字节）超过 10 MiB 安全预览上限",
+        bytes.len()
+      )
+    });
+  }
+
+  let kind_label = spreadsheet_kind_for_path(path)
+    .unwrap_or("SHEET")
+    .to_string();
+  let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|err| {
+    if is_en {
+      format!("Failed to parse spreadsheet ({kind_label}): {err}")
+    } else {
+      format!("解析电子表格（{kind_label}）失败：{err}")
+    }
+  })?;
+
+  let sheet_names = workbook.sheet_names();
+  let mut sheets = Vec::with_capacity(sheet_names.len());
+
+  for name in sheet_names {
+    let merged_regions: Vec<Dimensions> = match &mut workbook {
+      Sheets::Xlsx(xlsx) => xlsx.merge_cells_by_sheet_name(&name).unwrap_or_default(),
+      Sheets::Xls(xls) => xls.merge_cells_by_sheet_name(&name).unwrap_or_default(),
+      Sheets::Xlsb(xlsb) => xlsb.merge_cells_by_sheet_name(&name).unwrap_or_default(),
+      Sheets::Ods(_) => Vec::new(),
+    };
+
+    let range = match workbook.worksheet_range(&name) {
+      Ok(r) => r,
+      Err(_) => {
+        sheets.push(SpreadsheetSheet {
+          name,
+          col_headers: Vec::new(),
+          rows: Vec::new(),
+          total_rows: 0,
+          total_cols: 0,
+          rows_truncated: false,
+          cols_truncated: false,
+          merged_count: merged_regions.len(),
+        });
+        continue;
+      }
+    };
+    let formulas = workbook.worksheet_formula(&name).ok();
+
+    let (total_rows, total_cols) = range.get_size();
+    let (start_r, start_c) = range.start().unwrap_or((0, 0));
+    let render_rows = total_rows.min(MAX_SPREADSHEET_PREVIEW_ROWS);
+    let render_cols = total_cols.min(MAX_SPREADSHEET_PREVIEW_COLS);
+    let col_headers = (0..render_cols)
+      .map(|ci| excel_col_name(start_c as usize + ci))
+      .collect();
+
+    let mut rows = Vec::with_capacity(render_rows);
+    for ri in 0..render_rows {
+      let abs_r = start_r.saturating_add(ri as u32);
+      let mut out_row = Vec::with_capacity(render_cols);
+      for ci in 0..render_cols {
+        let abs_c = start_c.saturating_add(ci as u32);
+        let mut text = range
+          .get((ri, ci))
+          .map(format_calamine_cell)
+          .unwrap_or_default();
+        if text.is_empty()
+          && let Some(formula_range) = formulas.as_ref()
+          && let Some(formula) = formula_range.get_value((abs_r, abs_c))
+          && !formula.trim().is_empty()
+        {
+          text = format!("={}", formula.trim());
+        }
+        let is_merged = merged_regions.iter().any(|dim| {
+          abs_r >= dim.start.0
+            && abs_r <= dim.end.0
+            && abs_c >= dim.start.1
+            && abs_c <= dim.end.1
+        });
+        out_row.push(SpreadsheetCell { text, is_merged });
+      }
+      rows.push(out_row);
+    }
+
+    sheets.push(SpreadsheetSheet {
+      name,
+      col_headers,
+      rows,
+      total_rows,
+      total_cols,
+      rows_truncated: total_rows > MAX_SPREADSHEET_PREVIEW_ROWS,
+      cols_truncated: total_cols > MAX_SPREADSHEET_PREVIEW_COLS,
+      merged_count: merged_regions.len(),
+    });
+  }
+
+  Ok(ParsedSpreadsheet { kind_label, sheets })
+}
+
 /// Return the exact `<iframe sandbox="...">` attribute value for HTML preview.
 ///
 /// Safe static mode uses an empty sandbox (`""`) which disables scripts, forms,
@@ -1828,5 +2039,191 @@ mod tests {
     let clean = sanitize_html_for_safe_preview(dirty);
     assert_eq!(clean.stripped_scripts, 1);
     assert_eq!(clean.html, "<p>Safe</p>");
+  }
+
+  fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+      let mut crc = 0xffff_ffffu32;
+      for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+          crc = if crc & 1 != 0 {
+            (crc >> 1) ^ 0xedb8_8320
+          } else {
+            crc >> 1
+          };
+        }
+      }
+      !crc
+    }
+
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+      let offset = out.len() as u32;
+      let crc = crc32(data);
+      let len = data.len() as u32;
+      let name_bytes = name.as_bytes();
+      let name_len = name_bytes.len() as u16;
+
+      // Local file header
+      out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+      out.extend_from_slice(&20u16.to_le_bytes());
+      out.extend_from_slice(&0u16.to_le_bytes());
+      out.extend_from_slice(&0u16.to_le_bytes()); // stored
+      out.extend_from_slice(&0u16.to_le_bytes());
+      out.extend_from_slice(&0u16.to_le_bytes());
+      out.extend_from_slice(&crc.to_le_bytes());
+      out.extend_from_slice(&len.to_le_bytes());
+      out.extend_from_slice(&len.to_le_bytes());
+      out.extend_from_slice(&name_len.to_le_bytes());
+      out.extend_from_slice(&0u16.to_le_bytes());
+      out.extend_from_slice(name_bytes);
+      out.extend_from_slice(data);
+
+      // Central directory header
+      central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+      central.extend_from_slice(&20u16.to_le_bytes());
+      central.extend_from_slice(&20u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&crc.to_le_bytes());
+      central.extend_from_slice(&len.to_le_bytes());
+      central.extend_from_slice(&len.to_le_bytes());
+      central.extend_from_slice(&name_len.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u32.to_le_bytes());
+      central.extend_from_slice(&offset.to_le_bytes());
+      central.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+  }
+
+  #[test]
+  fn detects_spreadsheets_and_formats_excel_column_headers() {
+    assert_eq!(spreadsheet_kind_for_path("report.xlsx"), Some("XLSX"));
+    assert_eq!(spreadsheet_kind_for_path("legacy.XLS"), Some("XLS"));
+    assert_eq!(spreadsheet_kind_for_path("fast.xlsb"), Some("XLSB"));
+    assert_eq!(spreadsheet_kind_for_path("calc.ods"), Some("ODS"));
+    assert_eq!(spreadsheet_kind_for_path("notes.csv"), None);
+
+    assert_eq!(excel_col_name(0), "A");
+    assert_eq!(excel_col_name(25), "Z");
+    assert_eq!(excel_col_name(26), "AA");
+    assert_eq!(excel_col_name(27), "AB");
+  }
+
+  #[test]
+  fn parses_multi_sheet_xlsx_with_cached_formulas_and_merged_cells() {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+
+    let workbook = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Summary" sheetId="1" r:id="rId1"/>
+    <sheet name="Metrics" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#;
+
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#;
+
+    let sheet1 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Quarter</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Total</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>Q1</t></is></c>
+      <c r="B2"><f>SUM(10,32)</f><v>42</v></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="b"><v>1</v></c>
+      <c r="B3"><f>B2*2</f></c>
+    </row>
+  </sheetData>
+  <mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>
+</worksheet>"#;
+
+    let sheet2 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Latency</t></is></c>
+      <c r="B1"><v>12.5</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+    let xlsx_bytes = build_stored_zip(&[
+      ("[Content_Types].xml", content_types),
+      ("_rels/.rels", root_rels),
+      ("xl/workbook.xml", workbook),
+      ("xl/_rels/workbook.xml.rels", wb_rels),
+      ("xl/worksheets/sheet1.xml", sheet1),
+      ("xl/worksheets/sheet2.xml", sheet2),
+    ]);
+
+    let parsed = parse_spreadsheet_bytes_for("reports/q1.xlsx", &xlsx_bytes, true)
+      .expect("valid xlsx parses cleanly");
+    assert_eq!(parsed.kind_label, "XLSX");
+    assert_eq!(parsed.sheets.len(), 2);
+
+    let s1 = &parsed.sheets[0];
+    assert_eq!(s1.name, "Summary");
+    assert_eq!(s1.col_headers, vec!["A", "B"]);
+    assert_eq!(s1.total_rows, 3);
+    assert_eq!(s1.total_cols, 2);
+    assert_eq!(s1.merged_count, 1);
+    assert!(s1.rows[0][0].is_merged);
+    assert!(s1.rows[0][1].is_merged);
+    assert_eq!(s1.rows[0][0].text, "Quarter");
+    assert_eq!(s1.rows[1][1].text, "42");
+    assert_eq!(s1.rows[2][0].text, "TRUE");
+    assert_eq!(s1.rows[2][1].text, "=B2*2");
+
+    let s2 = &parsed.sheets[1];
+    assert_eq!(s2.name, "Metrics");
+    assert_eq!(s2.rows[0][0].text, "Latency");
+    assert_eq!(s2.rows[0][1].text, "12.5");
+
+    assert!(parse_spreadsheet_bytes_for("empty.xlsx", &[], true).is_err());
+    assert!(parse_spreadsheet_bytes_for("bad.xlsx", b"not-a-zip", false).is_err());
   }
 }

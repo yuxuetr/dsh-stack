@@ -2264,4 +2264,90 @@ flowchart LR
       "leaked CJK in en-US HTML interactive preview"
     );
   }
+
+  #[test]
+  fn ssr_renders_spreadsheet_preview_multi_sheet_in_both_locales() {
+    use crate::i18n::Locale;
+    use crate::syntax::{ParsedSpreadsheet, SpreadsheetCell, SpreadsheetSheet};
+    use crate::views::file_preview::{FilePreviewPane, FilePreviewPayload};
+
+    let sample = ParsedSpreadsheet {
+      kind_label: "XLSX".to_string(),
+      sheets: vec![
+        SpreadsheetSheet {
+          name: "Overview".to_string(),
+          col_headers: vec!["A".to_string(), "B".to_string()],
+          rows: vec![vec![
+            SpreadsheetCell {
+              text: "Metric".to_string(),
+              is_merged: true,
+            },
+            SpreadsheetCell {
+              text: "42".to_string(),
+              is_merged: false,
+            },
+          ]],
+          total_rows: 400,
+          total_cols: 2,
+          rows_truncated: true,
+          cols_truncated: false,
+          merged_count: 1,
+        },
+        SpreadsheetSheet {
+          name: "Raw".to_string(),
+          col_headers: vec!["A".to_string()],
+          rows: vec![],
+          total_rows: 0,
+          total_cols: 0,
+          rows_truncated: false,
+          cols_truncated: false,
+          merged_count: 0,
+        },
+      ],
+    };
+
+    fn render_sheet(loc: Locale, parsed: ParsedSpreadsheet) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(target, sheet): (Locale, ParsedSpreadsheet)| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          provide_context(state);
+          rsx! {
+            FilePreviewPane {
+              session_id: "sess-1".to_string(),
+              path: "data/metrics.xlsx".to_string(),
+              initial_payload: Some(FilePreviewPayload::Spreadsheet {
+                parsed: sheet,
+                bytes: 4096,
+                version: "v1".to_string(),
+                raw_bytes: vec![1, 2, 3],
+              }),
+            }
+          }
+        },
+        (loc, parsed),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_sheet(Locale::ZhCn, sample.clone());
+    assert!(zh.contains("XLSX"));
+    assert!(zh.contains("Overview"));
+    assert!(zh.contains("Raw"));
+    assert!(zh.contains("2 个工作表"));
+    assert!(zh.contains("1 处合并"));
+    assert!(zh.contains("下载表格"));
+    assert!(zh.contains("工作表较大已按边界截断展示"));
+
+    let en = render_sheet(Locale::EnUs, sample);
+    assert!(en.contains("2 sheet(s)"));
+    assert!(en.contains("1 merged"));
+    assert!(en.contains("Download Spreadsheet"));
+    assert!(en.contains("Large worksheet truncated"));
+    assert!(
+      !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US spreadsheet preview"
+    );
+  }
 }

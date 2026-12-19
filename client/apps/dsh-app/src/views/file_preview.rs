@@ -2,10 +2,10 @@
 //! Workspace Files page and the dockable right-side Chat Workbench.
 //!
 //! Supports Markdown (Preview / Split / Source), HTML dual-mode sandboxed preview,
-//! interactive JSON tree, RFC 4180 CSV/TSV tables, bounded raster images (up to 5 MiB,
-//! excluding SVG) with lightbox, bounded read-only PDF preview (up to 10 MiB),
-//! syntax-highlighted source with line pagination, and live `watch_workspace_file`
-//! remote change notifications.
+//! pure-Rust spreadsheets (.xlsx/.xls/.xlsb/.ods), interactive JSON tree, RFC 4180
+//! CSV/TSV tables, bounded raster images (up to 5 MiB, excluding SVG) with lightbox,
+//! bounded read-only PDF preview (up to 10 MiB), syntax-highlighted source with
+//! line pagination, and live `watch_workspace_file` remote change notifications.
 
 use std::time::Duration;
 
@@ -33,9 +33,10 @@ use crate::markdown::{
 };
 use crate::state::{AppState, BannerKind, NavSection};
 use crate::syntax::{
-  MAX_HTML_PREVIEW_BYTES, MAX_PDF_PREVIEW_BYTES, SyntaxLang, delimited_table_kind,
-  encode_pdf_data_uri_for, html_iframe_sandbox_attr, is_html_path, is_json_path, is_markdown_path,
-  is_pdf_path, parse_delimited_table, sanitize_html_for_safe_preview,
+  MAX_HTML_PREVIEW_BYTES, MAX_PDF_PREVIEW_BYTES, MAX_SPREADSHEET_PREVIEW_BYTES, ParsedSpreadsheet,
+  SyntaxLang, delimited_table_kind, encode_pdf_data_uri_for, html_iframe_sandbox_attr,
+  is_html_path, is_json_path, is_markdown_path, is_pdf_path, is_spreadsheet_path,
+  parse_delimited_table, parse_spreadsheet_bytes_for, sanitize_html_for_safe_preview,
 };
 use crate::views::files::format_file_at_mention;
 
@@ -160,6 +161,12 @@ pub enum FilePreviewPayload {
     version: String,
     raw_bytes: Vec<u8>,
   },
+  Spreadsheet {
+    parsed: ParsedSpreadsheet,
+    bytes: usize,
+    version: String,
+    raw_bytes: Vec<u8>,
+  },
 }
 
 impl PartialEq for FilePreviewPayload {
@@ -201,6 +208,20 @@ impl PartialEq for FilePreviewPayload {
           ..
         },
       ) => a_uri == b_uri && a_bytes == b_bytes && a_ver == b_ver,
+      (
+        Self::Spreadsheet {
+          parsed: a_parsed,
+          bytes: a_bytes,
+          version: a_ver,
+          ..
+        },
+        Self::Spreadsheet {
+          parsed: b_parsed,
+          bytes: b_bytes,
+          version: b_ver,
+          ..
+        },
+      ) => a_parsed == b_parsed && a_bytes == b_bytes && a_ver == b_ver,
       _ => false,
     }
   }
@@ -403,6 +424,65 @@ pub fn FilePreviewPane(
                 )));
               }
             }
+          } else if is_spreadsheet_path(&p) {
+            let res = {
+              #[cfg(not(target_arch = "wasm32"))]
+              {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let r_c = root.clone();
+                let p_c = p.clone();
+                let _ = std::thread::Builder::new()
+                  .name("dsh-local-sheet".to_string())
+                  .spawn(move || {
+                    let _ = tx.send(read_local_file_bytes(
+                      &r_c,
+                      &p_c,
+                      MAX_SPREADSHEET_PREVIEW_BYTES,
+                    ));
+                  });
+                rx.await
+                  .unwrap_or_else(|_| Err("Local spreadsheet read cancelled".to_string()))
+              }
+              #[cfg(target_arch = "wasm32")]
+              {
+                read_local_file_bytes(&root, &p, MAX_SPREADSHEET_PREVIEW_BYTES)
+              }
+            };
+            match res {
+              Ok(bin) => {
+                if !bin.eof || bin.data.len() > MAX_SPREADSHEET_PREVIEW_BYTES {
+                  payload.set(None);
+                  error_msg.set(Some(
+                    loc
+                      .pick(
+                        "电子表格超过 10 MiB 安全预览上限，请使用外部应用打开。",
+                        "Spreadsheet exceeds the 10 MiB safe preview limit. Open externally instead.",
+                      )
+                      .to_string(),
+                  ));
+                } else {
+                  match parse_spreadsheet_bytes_for(&p, &bin.data, loc == Locale::EnUs) {
+                    Ok(parsed) => payload.set(Some(FilePreviewPayload::Spreadsheet {
+                      parsed,
+                      bytes: bin.data.len(),
+                      version: bin.version,
+                      raw_bytes: bin.data,
+                    })),
+                    Err(err) => {
+                      payload.set(None);
+                      error_msg.set(Some(err));
+                    }
+                  }
+                }
+              }
+              Err(err) => {
+                payload.set(None);
+                error_msg.set(Some(format!(
+                  "{}{err}",
+                  loc.pick("读取本地电子表格失败：", "Failed to read local spreadsheet: ")
+                )));
+              }
+            }
           } else {
             let initial_limit = if is_html_path(&p) {
               HTML_INITIAL_LINES
@@ -542,6 +622,51 @@ pub fn FilePreviewPane(
               )));
             }
           }
+        } else if is_spreadsheet_path(&p) {
+          let opts = WorkspaceByteReadOptions {
+            range: Some(WorkspaceByteRange {
+              offset: Some(0),
+              length: Some((MAX_SPREADSHEET_PREVIEW_BYTES + 1) as u64),
+            }),
+            base_file: None,
+          };
+          match client.read_workspace_file_bytes(sid, p.clone(), opts).await {
+            Ok(bin) => {
+              if !bin.eof || bin.data.len() > MAX_SPREADSHEET_PREVIEW_BYTES {
+                payload.set(None);
+                error_msg.set(Some(
+                  loc
+                    .pick(
+                      "电子表格超过 10 MiB 安全预览上限，无法直接内联展示。",
+                      "Spreadsheet exceeds the 10 MiB safe preview limit and cannot be displayed inline.",
+                    )
+                    .to_string(),
+                ));
+              } else {
+                match parse_spreadsheet_bytes_for(&p, &bin.data, loc == Locale::EnUs) {
+                  Ok(parsed) => {
+                    payload.set(Some(FilePreviewPayload::Spreadsheet {
+                      parsed,
+                      bytes: bin.data.len(),
+                      version: bin.version,
+                      raw_bytes: bin.data,
+                    }));
+                  }
+                  Err(err) => {
+                    payload.set(None);
+                    error_msg.set(Some(err));
+                  }
+                }
+              }
+            }
+            Err(err) => {
+              payload.set(None);
+              error_msg.set(Some(format!(
+                "{}{err}",
+                loc.pick("读取远端电子表格失败：", "Failed to read remote spreadsheet: ")
+              )));
+            }
+          }
         } else {
           let initial_limit = if is_html_path(&p) {
             HTML_INITIAL_LINES
@@ -590,7 +715,8 @@ pub fn FilePreviewPane(
             let current_ver = match payload.peek().as_ref() {
               Some(FilePreviewPayload::Text(t)) => Some(t.version.clone()),
               Some(FilePreviewPayload::Image { version, .. })
-              | Some(FilePreviewPayload::Pdf { version, .. }) => Some(version.clone()),
+              | Some(FilePreviewPayload::Pdf { version, .. })
+              | Some(FilePreviewPayload::Spreadsheet { version, .. }) => Some(version.clone()),
               None => None,
             };
             let Some(loaded_ver) = current_ver else {
@@ -662,7 +788,8 @@ pub fn FilePreviewPane(
                 let current_ver = match payload.peek().as_ref() {
                   Some(FilePreviewPayload::Text(t)) => Some(t.version.clone()),
                   Some(FilePreviewPayload::Image { version, .. })
-                  | Some(FilePreviewPayload::Pdf { version, .. }) => Some(version.clone()),
+                  | Some(FilePreviewPayload::Pdf { version, .. })
+                  | Some(FilePreviewPayload::Spreadsheet { version, .. }) => Some(version.clone()),
                   None => None,
                 };
                 if current_ver.as_deref() != Some(version.as_str()) {
@@ -702,7 +829,8 @@ pub fn FilePreviewPane(
   let size_bytes = match current_payload.as_ref() {
     Some(FilePreviewPayload::Text(t)) => t.bytes,
     Some(FilePreviewPayload::Image { bytes, .. })
-    | Some(FilePreviewPayload::Pdf { bytes, .. }) => Some(*bytes as u64),
+    | Some(FilePreviewPayload::Pdf { bytes, .. })
+    | Some(FilePreviewPayload::Spreadsheet { bytes, .. }) => Some(*bytes as u64),
     None => None,
   };
   let line_count = match current_payload.as_ref() {
@@ -1240,6 +1368,19 @@ pub fn FilePreviewPane(
                 }
               }
             }
+            FilePreviewPayload::Spreadsheet {
+              parsed,
+              bytes,
+              raw_bytes,
+              ..
+            } => rsx! {
+              SpreadsheetPreview {
+                path: path.clone(),
+                parsed,
+                bytes,
+                raw_bytes,
+              }
+            },
             FilePreviewPayload::Text(file) => {
               if edit_mode() && is_local {
                 rsx! {
@@ -1784,6 +1925,177 @@ pub fn HtmlSandboxPreview(
         "referrerpolicy": "no-referrer",
         title: "{path}",
         class: "min-h-[62vh] w-full rounded-md border border-border bg-white",
+      }
+    }
+  }
+}
+
+/// Multi-sheet pure-Rust spreadsheet preview (`.xlsx`/`.xlsm`/`.xls`/`.xlsb`/`.ods`)
+/// reusing the CSV/TSV table aesthetic with Sheet switcher tabs and bounded rows/columns.
+#[component]
+pub fn SpreadsheetPreview(
+  path: String,
+  parsed: ParsedSpreadsheet,
+  bytes: usize,
+  raw_bytes: Vec<u8>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let is_en = locale == Locale::EnUs;
+
+  let mut active_sheet = use_signal(|| 0usize);
+  let path_reset = path.clone();
+  use_effect(use_reactive(&path_reset, move |_| {
+    active_sheet.set(0);
+  }));
+
+  let sheet_count = parsed.sheets.len();
+  let selected_idx = active_sheet().min(sheet_count.saturating_sub(1));
+  let active = parsed.sheets.get(selected_idx);
+  let dl_name = file_basename(&path);
+
+  rsx! {
+    div { class: "space-y-2.5",
+      div { class: "flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground",
+        div { class: "flex flex-wrap items-center gap-1.5",
+          Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+            "{parsed.kind_label}"
+          }
+          span {
+            if is_en {
+              "{sheet_count} sheet(s) · {format_bytes(bytes as u64)}"
+            } else {
+              "{sheet_count} 个工作表 · {format_bytes(bytes as u64)}"
+            }
+          }
+          if let Some(sheet) = active {
+            span {
+              if is_en {
+                "· {sheet.total_cols} cols · {sheet.total_rows} rows"
+              } else {
+                "· {sheet.total_cols} 列 · {sheet.total_rows} 行"
+              }
+            }
+            if sheet.merged_count > 0 {
+              Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
+                if is_en {
+                  "{sheet.merged_count} merged"
+                } else {
+                  "{sheet.merged_count} 处合并"
+                }
+              }
+            }
+          }
+        }
+        Button {
+          variant: ButtonVariant::Outline,
+          size: ButtonSize::Xs,
+          class: "whitespace-nowrap shrink-0",
+          onclick: move |_| {
+            let data = raw_bytes.clone();
+            let name = dl_name.clone();
+            spawn(async move {
+              let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+              match download::save_exported_bytes(&name, "application/octet-stream", &data) {
+                Ok(saved) => {
+                  if let Some(st) = state {
+                    st.notify_with_reveal(
+                      BannerKind::Success,
+                      format!("{}{saved}", loc.pick("已保存电子表格：", "Saved spreadsheet: ")),
+                      saved,
+                    );
+                  }
+                }
+                Err(err) => {
+                  if let Some(st) = state {
+                    st.notify(BannerKind::Error, err);
+                  }
+                }
+              }
+            });
+          },
+          {locale.pick("下载表格", "Download Spreadsheet")}
+        }
+      }
+
+      if sheet_count > 0 {
+        div { class: "flex flex-wrap items-center gap-1 border-b border-border pb-1.5",
+          for (idx, sheet) in parsed.sheets.iter().enumerate() {
+            Button {
+              key: "{idx}-{sheet.name}",
+              variant: if idx == selected_idx { ButtonVariant::Soft } else { ButtonVariant::Ghost },
+              size: ButtonSize::Xs,
+              class: "whitespace-nowrap shrink-0",
+              onclick: move |_| active_sheet.set(idx),
+              "{sheet.name}"
+            }
+          }
+        }
+      }
+
+      if let Some(sheet) = active {
+        if sheet.rows_truncated || sheet.cols_truncated {
+          div { class: "rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300",
+            if is_en {
+              "Large worksheet truncated for responsive preview (showing {sheet.rows.len()}/{sheet.total_rows} rows, {sheet.col_headers.len()}/{sheet.total_cols} cols)."
+            } else {
+              "工作表较大已按边界截断展示（当前渲染 {sheet.rows.len()}/{sheet.total_rows} 行，{sheet.col_headers.len()}/{sheet.total_cols} 列）。"
+            }
+          }
+        }
+        if sheet.rows.is_empty() || sheet.col_headers.is_empty() {
+          div { class: "rounded-md border border-border bg-muted/20 p-4 text-xs text-muted-foreground",
+            {locale.pick("当前工作表为空。", "This worksheet is empty.")}
+          }
+        } else {
+          div { class: "overflow-x-auto rounded-md border border-border bg-background",
+            table { class: "w-full border-collapse text-xs",
+              thead { class: "sticky top-0 bg-muted/70 text-foreground",
+                tr {
+                  th { class: "w-10 border-b border-r border-border px-2 py-1.5 text-right font-mono text-[10px] text-muted-foreground",
+                    "#"
+                  }
+                  for (ci, header) in sheet.col_headers.iter().enumerate() {
+                    th {
+                      key: "{ci}",
+                      class: "border-b border-border px-2.5 py-1.5 text-left font-mono font-semibold whitespace-nowrap",
+                      "{header}"
+                    }
+                  }
+                }
+              }
+              tbody {
+                for (ri, row) in sheet.rows.iter().enumerate() {
+                  tr { key: "{ri}", class: "border-t border-border/60 even:bg-muted/20 hover:bg-accent/40",
+                    td { class: "border-r border-border/60 px-2 py-1 text-right font-mono text-[10px] text-muted-foreground",
+                      "{ri + 1}"
+                    }
+                    for (ci, cell) in row.iter().enumerate() {
+                      {
+                        let merged_cls = if cell.is_merged {
+                          "bg-primary/5 border-r border-border/40"
+                        } else {
+                          ""
+                        };
+                        rsx! {
+                          td {
+                            key: "{ci}",
+                            class: "px-2.5 py-1 align-top whitespace-pre-wrap break-words max-w-[260px] {merged_cls}",
+                            "{cell.text}"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        div { class: "rounded-md border border-border bg-muted/20 p-4 text-xs text-muted-foreground",
+          {locale.pick("工作簿不包含任何工作表。", "Workbook contains no worksheets.")}
+        }
       }
     }
   }
