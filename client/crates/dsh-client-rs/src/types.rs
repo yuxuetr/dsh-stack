@@ -4391,6 +4391,226 @@ pub struct ExecHostOptionState {
   pub selection: Option<ExecHostOptionSelection>,
 }
 
+// ============================================================================
+// Session Handoff & One-Time Mobile Pairing (`/api/handoff/*`)
+// ============================================================================
+
+/// Active short-TTL handoff record published by a Desktop client for one-tap Mobile takeover.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHandoffRecord {
+  pub id: String,
+  pub session_id: String,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub node_id: Option<String>,
+  #[serde(default)]
+  pub node_name: Option<String>,
+  #[serde(default)]
+  pub source_device: String,
+  #[serde(default)]
+  pub workspace_path: Option<String>,
+  #[serde(default)]
+  pub created_at: String,
+  #[serde(default)]
+  pub expires_at: String,
+}
+
+/// Request payload for `POST /api/handoff/publish`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPublishRequest {
+  pub session_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub node_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub node_name: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub source_device: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub workspace_path: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ttl_seconds: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub notify: Option<bool>,
+}
+
+/// Wire envelope returned by `POST /api/handoff/publish`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPublishResponse {
+  pub ok: bool,
+  pub handoff: SessionHandoffRecord,
+}
+
+/// Wire envelope returned by `GET /api/handoff/active`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffActiveResponse {
+  #[serde(default)]
+  pub ok: bool,
+  #[serde(default)]
+  pub handoffs: Vec<SessionHandoffRecord>,
+}
+
+/// Wire envelope returned by `DELETE /api/handoff/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffDismissResponse {
+  #[serde(default)]
+  pub ok: bool,
+  #[serde(default)]
+  pub deleted: bool,
+}
+
+/// Request payload for `POST /api/handoff/pair-code`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairCodeRequest {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub label: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub handoff_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ttl_seconds: Option<u64>,
+}
+
+/// Wire response returned by `POST /api/handoff/pair-code`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairCodeResponse {
+  pub ok: bool,
+  pub code: String,
+  #[serde(default)]
+  pub label: String,
+  #[serde(default)]
+  pub handoff_id: Option<String>,
+  #[serde(default)]
+  pub ttl_seconds: u64,
+  #[serde(default)]
+  pub expires_at: String,
+}
+
+/// Request payload for anonymous `POST /api/handoff/redeem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairRedeemRequest {
+  pub code: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub device_label: Option<String>,
+}
+
+/// Wire response returned by `POST /api/handoff/redeem` (single-use code exchanged for a revocable per-device token).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairRedeemResponse {
+  pub ok: bool,
+  pub token_id: String,
+  #[serde(default)]
+  pub label: String,
+  pub bearer_token: String,
+  #[serde(default)]
+  pub handoff: Option<SessionHandoffRecord>,
+}
+
+/// Validated fields parsed from a `dsh://pair?...` deep link (never carries a permanent token).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPairingLink {
+  pub server_url: String,
+  pub code: String,
+  pub handoff_id: Option<String>,
+}
+
+/// Build a safe `dsh://pair?server=...&code=...[&handoff=...]` deep link suitable for QR codes.
+/// Returns `None` if `server_url` is not a valid `http://` or `https://` URL or `code` is empty.
+pub fn build_pairing_deep_link(
+  server_url: &str,
+  code: &str,
+  handoff_id: Option<&str>,
+) -> Option<String> {
+  let parsed_srv = url::Url::parse(server_url.trim()).ok()?;
+  if !matches!(parsed_srv.scheme(), "http" | "https") || parsed_srv.host_str().is_none() {
+    return None;
+  }
+  if !parsed_srv.username().is_empty() || parsed_srv.password().is_some() {
+    return None;
+  }
+  let clean_code = code.trim();
+  if clean_code.len() < 16 || clean_code.len() > 128 || clean_code.chars().any(char::is_whitespace) {
+    return None;
+  }
+  let canonical_server = parsed_srv.as_str().trim_end_matches('/').to_string();
+  let mut link = url::Url::parse("dsh://pair").ok()?;
+  {
+    let mut qp = link.query_pairs_mut();
+    qp.append_pair("server", &canonical_server);
+    qp.append_pair("code", clean_code);
+    if let Some(hid) = handoff_id.map(str::trim).filter(|s| !s.is_empty()) {
+      qp.append_pair("handoff", hid);
+    }
+  }
+  Some(link.to_string())
+}
+
+/// Parse and validate a `dsh://pair?...` deep link, rejecting embedded secrets or invalid servers.
+pub fn parse_pairing_deep_link(raw: &str) -> Option<ParsedPairingLink> {
+  let trimmed = raw.trim();
+  let parsed = url::Url::parse(trimmed).ok()?;
+  if !parsed.scheme().eq_ignore_ascii_case("dsh") {
+    return None;
+  }
+  let host_or_path = parsed
+    .host_str()
+    .unwrap_or_else(|| parsed.path().trim_start_matches('/'));
+  if !host_or_path.eq_ignore_ascii_case("pair") {
+    return None;
+  }
+
+  let mut server: Option<String> = None;
+  let mut code: Option<String> = None;
+  let mut handoff_id: Option<String> = None;
+  for (k, v) in parsed.query_pairs() {
+    let key = k.to_ascii_lowercase();
+    // Defense-in-depth: refuse any URL attempting to pass permanent credentials directly.
+    if matches!(key.as_str(), "token" | "bearer" | "bearertoken" | "secret" | "apikey") {
+      return None;
+    }
+    match key.as_str() {
+      "server" | "url" => server = Some(v.trim().to_string()),
+      "code" => code = Some(v.trim().to_string()),
+      "handoff" | "handoffid" => {
+        let h = v.trim();
+        if !h.is_empty() && h.len() <= 64 {
+          handoff_id = Some(h.to_string());
+        }
+      }
+      _ => {}
+    }
+  }
+
+  let server_raw = server?;
+  let srv_url = url::Url::parse(&server_raw).ok()?;
+  if !matches!(srv_url.scheme(), "http" | "https") || srv_url.host_str().is_none() {
+    return None;
+  }
+  if !srv_url.username().is_empty() || srv_url.password().is_some() {
+    return None;
+  }
+  let code_val = code?;
+  if code_val.len() < 16 || code_val.len() > 128 || code_val.chars().any(char::is_whitespace) {
+    return None;
+  }
+
+  Some(ParsedPairingLink {
+    server_url: srv_url.as_str().trim_end_matches('/').to_string(),
+    code: code_val,
+    handoff_id,
+  })
+}
+
 #[cfg(test)]
 mod im_connector_types_tests {
   use super::*;
@@ -4570,5 +4790,42 @@ mod im_connector_types_tests {
     assert_eq!(listing.crumbs.len(), 3);
     assert_eq!(listing.directories.len(), 2);
     assert!(listing.directories[1].hidden);
+  }
+
+  #[test]
+  fn builds_and_parses_pairing_deep_links_and_rejects_secrets() {
+    let link = build_pairing_deep_link(
+      "https://dsh.example.dev/",
+      "pairCode0123456789abcdef",
+      Some("ho_0123456789abcdef"),
+    )
+    .expect("build valid pairing deep link");
+    assert!(link.starts_with("dsh://pair?"));
+
+    let parsed = parse_pairing_deep_link(&link).expect("parse valid pairing link");
+    assert_eq!(parsed.server_url, "https://dsh.example.dev");
+    assert_eq!(parsed.code, "pairCode0123456789abcdef");
+    assert_eq!(parsed.handoff_id.as_deref(), Some("ho_0123456789abcdef"));
+
+    // Rejects permanent token query parameter, non-dsh scheme, embedded userinfo, short code
+    assert!(parse_pairing_deep_link("dsh://pair?server=https://dsh.example.dev&code=pairCode0123456789abcdef&token=leaked").is_none());
+    assert!(parse_pairing_deep_link("https://dsh.example.dev/pair?server=https://dsh.example.dev&code=pairCode0123456789abcdef").is_none());
+    assert!(parse_pairing_deep_link("dsh://pair?server=https://user:pass@dsh.example.dev&code=pairCode0123456789abcdef").is_none());
+    assert!(parse_pairing_deep_link("dsh://pair?server=https://dsh.example.dev&code=short").is_none());
+
+    let handoff: SessionHandoffRecord = serde_json::from_value(json!({
+      "id": "ho_0123456789abcdef",
+      "sessionId": "sess-1",
+      "title": "Mobile UX",
+      "nodeId": "macbook",
+      "nodeName": "My Mac",
+      "sourceDevice": "DSH Desktop",
+      "workspacePath": "/workspaces/app",
+      "createdAt": "2026-12-19T12:00:00Z",
+      "expiresAt": "2026-12-19T12:15:00Z"
+    }))
+    .expect("parse handoff record");
+    assert_eq!(handoff.session_id, "sess-1");
+    assert_eq!(handoff.node_id.as_deref(), Some("macbook"));
   }
 }

@@ -10,12 +10,15 @@ use dsh_client_rs::{
   AgentPresetRow, ApprovalRequestPayload, AskUserQuestionRequestPayload, BundleInfo,
   ConnectionState, CotTranslationSnapshot, DshClient, HealthStatus, McpManagedServerView,
   ModelCatalog, PermissionCatalog, PluginInventorySnapshot, RemoteEventDownlinkFrame,
-  ScheduleCatalogEntry, SessionAutoResumeView, SessionCreateRequest, SessionListRequest,
-  SessionSummary, WorkspaceFollowFrame, WorkspaceView,
+  ScheduleCatalogEntry, SessionAutoResumeView, SessionCreateRequest, SessionHandoffRecord,
+  SessionListRequest, SessionSummary, WorkspaceFollowFrame, WorkspaceView, parse_pairing_deep_link,
+  redeem_pair_code,
 };
 use uuid::Uuid;
 
-use crate::hosts::{ComposerSendMode, HostsStore, load_hosts_store, save_hosts_store};
+use crate::hosts::{
+  ComposerSendMode, HostProfile, HostsStore, is_loopback_url, load_hosts_store, save_hosts_store,
+};
 use crate::i18n::{CopyKey, Locale};
 use crate::local_pty::{LocalPtyEvent, LocalPtyHandle, LocalPtySpawnRequest, spawn_local_pty};
 use crate::platform::{ClientCapabilities, ClientFormFactor, PrimaryNavMode};
@@ -171,6 +174,7 @@ pub struct ServerSnapshot {
   pub pending_questions: Vec<PendingQuestions>,
   pub auto_resume: Option<SessionAutoResumeView>,
   pub cot_translation: Option<CotTranslationSnapshot>,
+  pub active_handoffs: Vec<SessionHandoffRecord>,
 }
 
 impl ServerSnapshot {
@@ -467,6 +471,7 @@ pub struct AppState {
   pub quick_terminal_height_px: Signal<u16>,
   pub dragged_file: Signal<Option<InternalDraggedFile>>,
   pub form_factor: Signal<ClientFormFactor>,
+  pub published_handoff_ids: Signal<Vec<String>>,
 }
 
 impl AppState {
@@ -529,6 +534,7 @@ impl AppState {
       quick_terminal_height_px: use_signal(|| 280u16),
       dragged_file: use_signal(|| None),
       form_factor: use_signal(|| form_factor),
+      published_handoff_ids: use_signal(Vec::new),
     }
   }
 
@@ -1500,6 +1506,150 @@ pub async fn refresh_snapshot(mut state: AppState, expected_seq: u64) {
     && *state.connection_seq.peek() == expected_seq
   {
     state.snapshot.write().cot_translation = Some(cot_limits);
+  }
+
+  refresh_active_handoffs(state, expected_seq).await;
+}
+
+/// Silently refresh active short-TTL session handoff banners (`GET /api/handoff/active`).
+pub async fn refresh_active_handoffs(mut state: AppState, expected_seq: u64) {
+  let Some(client) = state.client.peek().clone() else {
+    return;
+  };
+  if let Ok(handoffs) = client.list_active_handoffs().await
+    && *state.connection_seq.peek() == expected_seq
+  {
+    state.snapshot.write().active_handoffs = handoffs;
+  }
+}
+
+/// Record one handoff ID published by this client instance so it does not show a self-takeover banner.
+pub fn mark_published_handoff(mut state: AppState, handoff_id: String) {
+  let mut ids = state.published_handoff_ids.write();
+  if !ids.iter().any(|existing| existing == &handoff_id) {
+    ids.push(handoff_id);
+    if ids.len() > 32 {
+      let overflow = ids.len() - 32;
+      ids.drain(0..overflow);
+    }
+  }
+}
+
+/// Take over an incoming session handoff: focus its session, navigate to Chat, and dismiss it on server.
+pub async fn take_over_handoff(mut state: AppState, handoff: SessionHandoffRecord) {
+  let target_sid = handoff.session_id.clone();
+  let handoff_id = handoff.id.clone();
+  {
+    let mut snap = state.snapshot.write();
+    snap.active_session_id = Some(target_sid.clone());
+    snap.active_handoffs.retain(|h| h.id != handoff_id);
+  }
+  state.nav.set(NavSection::Chat);
+  if let Some(client) = state.client.peek().clone() {
+    let _ = client.dismiss_handoff(&handoff_id).await;
+    if let Ok(list) = client.list_sessions(SessionListRequest::default()).await {
+      let mut snap = state.snapshot.write();
+      snap.sessions = list.items;
+      snap.active_session_id = Some(target_sid);
+    }
+  }
+}
+
+/// Dismiss one active handoff without taking over.
+pub async fn dismiss_active_handoff(mut state: AppState, handoff_id: String) {
+  state
+    .snapshot
+    .write()
+    .active_handoffs
+    .retain(|h| h.id != handoff_id);
+  if let Some(client) = state.client.peek().clone() {
+    let _ = client.dismiss_handoff(&handoff_id).await;
+  }
+}
+
+/// Redeem a `dsh://pair?...` deep link (60s single-use code, zero permanent token in URL),
+/// save the minted revocable device token into `HostsStore`, connect immediately, and open any
+/// linked handed-off session.
+pub async fn apply_pairing_deep_link(mut state: AppState, raw_link: &str) -> Result<String, String> {
+  let locale = *state.locale.peek();
+  let parsed = parse_pairing_deep_link(raw_link).ok_or_else(|| {
+    locale
+      .pick(
+        "配对链接格式无效（需要 dsh://pair?server=...&code=...，且禁止包含永久 Token）。",
+        "Invalid pairing link (expected dsh://pair?server=...&code=... without permanent tokens).",
+      )
+      .to_string()
+  })?;
+
+  let device_label = match state.peek_capabilities().form_factor {
+    ClientFormFactor::Mobile => "DSH Mobile",
+    ClientFormFactor::Web => "DSH Web",
+    ClientFormFactor::Desktop => "DSH Desktop",
+  };
+  let bypass_proxy = is_loopback_url(&parsed.server_url);
+  let redeemed = redeem_pair_code(&parsed.server_url, &parsed.code, Some(device_label), bypass_proxy)
+    .await
+    .map_err(|err| {
+      format!(
+        "{}{err}",
+        locale.pick("配对码无效或已过期：", "Pairing code is invalid or expired: ")
+      )
+    })?;
+
+  let host_name = parsed
+    .server_url
+    .split_once("://")
+    .map(|(_, rest)| rest)
+    .unwrap_or(parsed.server_url.as_str())
+    .split('/')
+    .next()
+    .and_then(|authority| authority.split(':').next())
+    .filter(|h| !h.is_empty())
+    .unwrap_or("DSH Server")
+    .to_string();
+
+  let canonical = parsed.server_url.trim_end_matches('/').to_string();
+  let host_id = {
+    let mut store = state.hosts.write();
+    if let Some(existing) = store
+      .hosts
+      .iter_mut()
+      .find(|h| h.base_url.trim_end_matches('/').eq_ignore_ascii_case(&canonical))
+    {
+      existing.bearer_token = redeemed.bearer_token.clone();
+      existing.auto_connect = true;
+      let id = existing.id.clone();
+      store.set_active(&id);
+      let _ = save_hosts_store(&store);
+      id
+    } else {
+      let mut profile = HostProfile::new(host_name.clone(), canonical.clone(), redeemed.bearer_token.clone());
+      profile.notes = format!("Paired ({})", redeemed.token_id);
+      let id = profile.id.clone();
+      store.upsert(profile);
+      store.set_active(&id);
+      let _ = save_hosts_store(&store);
+      id
+    }
+  };
+
+  connect_host(state, host_id).await;
+
+  if let Some(handoff) = redeemed.handoff {
+    let title = handoff.title.clone();
+    take_over_handoff(state, handoff).await;
+    Ok(if locale == Locale::EnUs {
+      format!("Paired with {host_name} and opened session \"{title}\"")
+    } else {
+      format!("已配对连接 {host_name} 并接管会话「{title}」")
+    })
+  } else {
+    state.nav.set(NavSection::Chat);
+    Ok(if locale == Locale::EnUs {
+      format!("Paired and connected to {host_name} ({})", redeemed.token_id)
+    } else {
+      format!("已配对并连接到 {host_name}（{}）", redeemed.token_id)
+    })
   }
 }
 

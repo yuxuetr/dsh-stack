@@ -3233,4 +3233,105 @@ flowchart LR
     assert!(desk_zh.contains("双分栏"), "Desktop workbench must preserve Split Pane toggle");
     assert!(desk_zh.contains("高级 JSON 命名空间"), "Desktop settings must show full tabs");
   }
+
+  #[test]
+  fn ssr_renders_handoff_banner_qr_dialog_quick_pair_and_deep_link_queue() {
+    use crate::app::HandoffTakeoverBanner;
+    use crate::i18n::Locale;
+    use crate::ios_scene::{push_incoming_deep_link, take_pending_deep_link};
+    use crate::views::chat::{HandoffDialogSeed, SessionHandoffDialog};
+    use crate::views::hosts::HostsView;
+    use dsh_client_rs::{SessionHandoffRecord, build_pairing_deep_link};
+
+    // 1) Deep-link queue preserves FIFO delivery
+    push_incoming_deep_link("dsh://pair?server=https://dsh.example.dev&code=pairCode0123456789abcdef".to_string());
+    assert_eq!(
+      take_pending_deep_link().as_deref(),
+      Some("dsh://pair?server=https://dsh.example.dev&code=pairCode0123456789abcdef")
+    );
+
+    let handoff = SessionHandoffRecord {
+      id: "ho_0123456789abcdef".to_string(),
+      session_id: "sess-handoff-42".to_string(),
+      title: "Refactor Auth Flow".to_string(),
+      node_id: Some("mac-pro".to_string()),
+      node_name: Some("My Mac".to_string()),
+      source_device: "DSH Desktop".to_string(),
+      workspace_path: Some("/workspaces/app".to_string()),
+      created_at: "2026-12-19T12:00:00Z".to_string(),
+      expires_at: "2026-12-19T12:15:00Z".to_string(),
+    };
+    let pair_url = build_pairing_deep_link(
+      "https://dsh.example.dev",
+      "pairCode0123456789abcdef",
+      Some(&handoff.id),
+    )
+    .expect("build pairing url");
+    let seed = HandoffDialogSeed {
+      handoff: handoff.clone(),
+      pairing_url: pair_url.clone(),
+      expires_at: "2026-12-19T12:01:00Z".to_string(),
+    };
+
+    fn render_handoff_surface(
+      loc: Locale,
+      ho: SessionHandoffRecord,
+      dlg_seed: HandoffDialogSeed,
+    ) -> String {
+      let mut dom = VirtualDom::new_with_props(
+        |(target, h, s): (Locale, SessionHandoffRecord, HandoffDialogSeed)| {
+          let mut state = AppState::init();
+          state.locale.set(target);
+          if target == Locale::EnUs {
+            let mut store = state.hosts.peek().clone();
+            for host in &mut store.hosts {
+              host.name = "Test Server".to_string();
+              host.notes = "Primary node".to_string();
+            }
+            state.hosts.set(store);
+          }
+          provide_context(state);
+          let open = use_signal(|| true);
+          rsx! {
+            HandoffTakeoverBanner {
+              handoff: h.clone(),
+              on_take_over: move |_| {},
+              on_dismiss: move |_| {},
+            }
+            SessionHandoffDialog {
+              open,
+              session_id: h.session_id.clone(),
+              session_title: h.title.clone(),
+              seed: Some(s),
+            }
+            HostsView {}
+          }
+        },
+        (loc, ho, dlg_seed),
+      );
+      dom.rebuild_in_place();
+      dioxus_ssr::render(&dom)
+    }
+
+    let zh = render_handoff_surface(Locale::ZhCn, handoff.clone(), seed.clone());
+    assert!(zh.contains("一键接管"), "missing zh-CN handoff banner CTA");
+    assert!(zh.contains("Refactor Auth Flow"), "missing session title in handoff banner");
+    assert!(zh.contains("<svg"), "missing pure-Rust SVG QR code");
+    assert!(zh.contains("不含永久密钥"), "missing zero-token security badge");
+    assert!(zh.contains("配对链接快速接入"), "missing Hosts quick-pair card");
+
+    let en = render_handoff_surface(Locale::EnUs, handoff, seed);
+    assert!(en.contains("Take Over"), "missing en-US handoff banner CTA");
+    assert!(en.contains("Continue on Mobile"), "missing en-US handoff dialog heading");
+    assert!(en.contains("Copy Pairing Link"), "missing en-US copy pairing link button");
+    assert!(en.contains("Quick Pair via Link"), "missing en-US Hosts quick-pair card");
+    let scrubbed = en
+      .replace("简体中文", "")
+      .replace("EN / 中", "")
+      .replace("中 / EN", "");
+    assert!(
+      !scrubbed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+      "leaked CJK in en-US Handoff / Pairing UI"
+    );
+  }
 }

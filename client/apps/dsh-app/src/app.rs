@@ -8,7 +8,7 @@ use dioxus_shadcn::{
   SidebarGroupLabel, SidebarHeader, SidebarItem, SidebarProvider, SidebarTrigger, Status,
   StatusSize, StatusVariant, Theme, ThemeController,
 };
-use dsh_client_rs::ConnectionState;
+use dsh_client_rs::{ConnectionState, SessionHandoffRecord};
 
 use crate::desktop::{
   DesktopMenuAction, can_pick_local_folder, has_macos_unified_titlebar, quit_desktop_app,
@@ -19,8 +19,9 @@ use crate::desktop::{
 use crate::i18n::{CopyKey, Locale};
 use crate::local_fs::local_project_name;
 use crate::state::{
-  AppState, BannerAction, BannerKind, NavSection, connect_host, connection_state_label_for,
-  create_quick_session, refresh_snapshot,
+  AppState, BannerAction, BannerKind, NavSection, apply_pairing_deep_link, connect_host,
+  connection_state_label_for, create_quick_session, dismiss_active_handoff,
+  refresh_active_handoffs, refresh_snapshot, take_over_handoff,
 };
 use crate::views::chat::ChatView;
 use crate::views::command_palette::CommandPalette;
@@ -408,6 +409,35 @@ pub fn App() -> Element {
         doc.add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
       on_vis.forget();
     }
+  });
+
+  // Consume incoming `dsh://pair?...` deep links (from iOS `openURLContexts:` / cold launch)
+  // and refresh active desktop-to-mobile handoff banners on foreground resume.
+  use_effect(move || {
+    if cfg!(test) {
+      return;
+    }
+    spawn(async move {
+      let mut deep_rx = crate::ios_scene::subscribe_deep_links();
+      loop {
+        while let Some(link) = crate::ios_scene::take_pending_deep_link() {
+          match apply_pairing_deep_link(state, &link).await {
+            Ok(msg) => state.notify(BannerKind::Success, msg),
+            Err(err) => state.notify(BannerKind::Error, err),
+          }
+        }
+        if deep_rx.changed().await.is_err() {
+          break;
+        }
+      }
+    });
+    spawn(async move {
+      let mut fg_rx = crate::ios_scene::subscribe_foreground_resume();
+      while fg_rx.changed().await.is_ok() {
+        let seq = *state.connection_seq.peek();
+        refresh_active_handoffs(state, seq).await;
+      }
+    });
   });
 
   // Auto-connect to the active host on startup:
@@ -1029,6 +1059,28 @@ pub fn App() -> Element {
             }
           }
 
+          // Zero-scan incoming Desktop -> Mobile Session Handoff banner
+          if let Some(incoming_handoff) = snap
+            .active_handoffs
+            .iter()
+            .find(|h| !state.published_handoff_ids.read().iter().any(|id| id == &h.id))
+            .cloned()
+          {
+            HandoffTakeoverBanner {
+              handoff: incoming_handoff,
+              on_take_over: move |h: SessionHandoffRecord| {
+                spawn(async move {
+                  take_over_handoff(state, h).await;
+                });
+              },
+              on_dismiss: move |hid: String| {
+                spawn(async move {
+                  dismiss_active_handoff(state, hid).await;
+                });
+              },
+            }
+          }
+
           main { class: "min-w-0 flex-1 overflow-y-auto overflow-x-hidden dsh-safe-bottom-md",
             match current_nav {
               NavSection::Hosts => rsx! { HostsView {} },
@@ -1121,6 +1173,77 @@ pub fn App() -> Element {
       }
       ShortcutsDialog { open: shortcuts_open }
       InteractionModals {}
+    }
+  }
+}
+
+/// Top banner notifying a signed-in client that another device published a session handoff.
+#[component]
+pub fn HandoffTakeoverBanner(
+  handoff: SessionHandoffRecord,
+  on_take_over: EventHandler<SessionHandoffRecord>,
+  on_dismiss: EventHandler<String>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let title = if handoff.title.trim().is_empty() {
+    handoff.session_id.clone()
+  } else {
+    handoff.title.clone()
+  };
+  let source = if handoff.source_device.trim().is_empty() {
+    "DSH Desktop".to_string()
+  } else {
+    handoff.source_device.clone()
+  };
+  let node_badge = handoff.node_name.clone().or_else(|| handoff.node_id.clone());
+  let h_take = handoff.clone();
+  let h_id = handoff.id.clone();
+
+  rsx! {
+    div { class: "shrink-0 border-b border-primary/30 bg-primary/10 px-3 py-2 sm:px-4",
+      div { class: "flex flex-wrap items-center justify-between gap-2 text-xs",
+        div { class: "flex min-w-0 flex-1 flex-wrap items-center gap-1.5",
+          Badge {
+            variant: BadgeVariant::Default,
+            style: BadgeStyle::Solid,
+            size: BadgeSize::Xs,
+            {locale.pick("会话接力", "Handoff")}
+          }
+          span { class: "truncate font-medium text-foreground",
+            if locale == Locale::EnUs {
+              "{source} sent session: {title}"
+            } else {
+              "{source} 发来会话：{title}"
+            }
+          }
+          if let Some(node_lbl) = node_badge {
+            Badge {
+              variant: BadgeVariant::Outline,
+              style: BadgeStyle::Outline,
+              size: BadgeSize::Xs,
+              class: "dsh-mono",
+              "{node_lbl}"
+            }
+          }
+        }
+        div { class: "flex shrink-0 items-center gap-1.5",
+          Button {
+            variant: ButtonVariant::Primary,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| on_take_over.call(h_take.clone()),
+            {locale.pick("一键接管", "Take Over")}
+          }
+          Button {
+            variant: ButtonVariant::Ghost,
+            size: ButtonSize::Xs,
+            class: "whitespace-nowrap shrink-0",
+            onclick: move |_| on_dismiss.call(h_id.clone()),
+            {locale.pick("忽略", "Dismiss")}
+          }
+        }
+      }
     }
   }
 }

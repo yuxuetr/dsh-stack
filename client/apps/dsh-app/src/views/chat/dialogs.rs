@@ -9,11 +9,14 @@ use dioxus_shadcn::{
 };
 use crate::ime_input::Input;
 use dsh_client_rs::{
-  DirectoryListing, ExecHostOptionListing, ExecHostOptionState, WorkspaceCloneRequest,
+  DirectoryListing, ExecHostOptionListing, ExecHostOptionState, HandoffPublishRequest,
+  PairCodeRequest, SessionHandoffRecord, WorkspaceCloneRequest, build_pairing_deep_link,
 };
 
+use crate::clipboard;
 use crate::i18n::{CopyKey, Locale};
-use crate::state::{AppState, BannerKind};
+use crate::state::{AppState, BannerKind, mark_published_handoff};
+use crate::views::im_bots::qr_svg_geometry;
 
 pub(super) fn preview_clone_target_dir(url: &str, custom_name: &str) -> String {
   let trimmed_name = custom_name.trim();
@@ -971,6 +974,304 @@ pub fn ExecHostPickerDialog(
               "Use Local Server"
             } else {
               "切回本机服务端"
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Optional seed state passed into [`SessionHandoffDialog`] for deterministic SSR rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffDialogSeed {
+  pub handoff: SessionHandoffRecord,
+  pub pairing_url: String,
+  pub expires_at: String,
+}
+
+/// Modal dialog for Desktop -> Mobile Session Handoff (`/handoff`) with zero-scan server broadcast
+/// and a pure-Rust SVG QR code encoding a 60s single-use pairing code (never permanent tokens).
+#[component]
+pub fn SessionHandoffDialog(
+  mut open: Signal<bool>,
+  session_id: String,
+  session_title: String,
+  #[props(default)] node_id: Option<String>,
+  #[props(default)] node_name: Option<String>,
+  #[props(default)] seed: Option<HandoffDialogSeed>,
+) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let is_en = locale == Locale::EnUs;
+
+  let initial_handoff = seed.as_ref().map(|s| s.handoff.clone());
+  let initial_url = seed.as_ref().map(|s| s.pairing_url.clone());
+  let initial_exp = seed.as_ref().map(|s| s.expires_at.clone());
+
+  let mut busy = use_signal(|| false);
+  let mut error_msg = use_signal(|| None::<String>);
+  let mut active_handoff = use_signal(move || initial_handoff);
+  let mut pairing_url = use_signal(move || initial_url);
+  let mut pair_expires = use_signal(move || initial_exp);
+  let mut pair_note = use_signal(|| None::<String>);
+  let mut last_published_sid = use_signal(|| None::<String>);
+
+  let has_seed = seed.is_some();
+  let sid_trigger = session_id.clone();
+  let title_trigger = session_title.clone();
+  let node_id_trigger = node_id.clone();
+  let node_name_trigger = node_name.clone();
+
+  let trigger_publish = move |force_new_handoff: bool| {
+    let Some(st) = state else {
+      return;
+    };
+    let Some(client) = st.client.peek().clone() else {
+      return;
+    };
+    let server_base = st
+      .hosts
+      .peek()
+      .active_host()
+      .map(|h| h.base_url.clone())
+      .unwrap_or_default();
+    let sid = sid_trigger.clone();
+    let title = title_trigger.clone();
+    let nid = node_id_trigger.clone();
+    let nname = node_name_trigger.clone();
+    let existing_hid = active_handoff.peek().as_ref().map(|h| h.id.clone());
+
+    busy.set(true);
+    error_msg.set(None);
+    pair_note.set(None);
+    spawn(async move {
+      let loc = *st.locale.peek();
+      let handoff_res = if !force_new_handoff && let Some(prev) = active_handoff.peek().clone() {
+        Ok(prev)
+      } else {
+        let req = HandoffPublishRequest {
+          session_id: sid.clone(),
+          title: Some(title.clone()),
+          node_id: nid.clone(),
+          node_name: nname.clone(),
+          source_device: Some("DSH Desktop".to_string()),
+          workspace_path: None,
+          ttl_seconds: Some(900),
+          notify: Some(true),
+        };
+        client.publish_handoff(&req).await
+      };
+
+      match handoff_res {
+        Ok(handoff) => {
+          let hid = handoff.id.clone();
+          mark_published_handoff(st, hid.clone());
+          active_handoff.set(Some(handoff));
+          last_published_sid.set(Some(sid));
+          let pair_req = PairCodeRequest {
+            label: Some("DSH Mobile".to_string()),
+            handoff_id: Some(hid.clone()),
+            ttl_seconds: Some(60),
+          };
+          match client.create_pair_code(&pair_req).await {
+            Ok(code_resp) => {
+              if let Some(link) =
+                build_pairing_deep_link(&server_base, &code_resp.code, Some(&hid))
+              {
+                pairing_url.set(Some(link));
+                pair_expires.set(Some(code_resp.expires_at));
+              } else {
+                pair_note.set(Some(
+                  loc
+                    .pick(
+                      "当前服务器地址无法生成移动端扫码链接，已登录同一服务器的手机仍可通过顶部横幅一键接管。",
+                      "Current server URL cannot form a mobile pairing link, but phones signed in to this server will still see the one-tap banner.",
+                    )
+                    .to_string(),
+                ));
+              }
+            }
+            Err(err) => {
+              pair_note.set(Some(format!(
+                "{}{err}",
+                loc.pick(
+                  "已发布同服接力横幅；生成一次性扫码配对码失败：",
+                  "Handoff banner published; failed to mint one-time pairing code: ",
+                )
+              )));
+            }
+          }
+        }
+        Err(err) => {
+          let _ = existing_hid;
+          error_msg.set(Some(format!(
+            "{}{err}",
+            loc.pick(
+              "发布会话接力失败（请确认服务端已升级包含 session-handoff 插件）：",
+              "Failed to publish session handoff (ensure server includes session-handoff plugin): ",
+            )
+          )));
+        }
+      }
+      busy.set(false);
+    });
+  };
+
+  let mut trigger_on_open = trigger_publish.clone();
+  let sid_watch = session_id.clone();
+  use_effect(use_reactive((&open(), &sid_watch), move |(is_open, sid)| {
+    if is_open && !has_seed && !cfg!(test) && last_published_sid.peek().as_deref() != Some(sid.as_str()) {
+      trigger_on_open(true);
+    }
+  }));
+
+  let qr_geom = pairing_url
+    .read()
+    .as_deref()
+    .and_then(qr_svg_geometry);
+  let url_display = pairing_url.read().clone();
+  let exp_display = pair_expires.read().clone();
+  let handoff_now = active_handoff.read().clone();
+
+  let mut trigger_refresh_code = trigger_publish.clone();
+  let mut trigger_republish = trigger_publish;
+
+  rsx! {
+    Dialog {
+      open: Some(open()),
+      on_open_change: move |v| open.set(v),
+      DialogOverlay {}
+      DialogContent { class: "max-w-md space-y-4",
+        DialogClose { "✕" }
+        DialogTitle {
+          {locale.pick("转到手机继续（会话接力）", "Continue on Mobile (Session Handoff)")}
+        }
+        DialogDescription {
+          {locale.pick(
+            "已登录同一服务器的手机将零扫码弹出「一键接管」横幅；未登录设备可扫描下方 60 秒一次性安全二维码配对并直达当前会话。",
+            "Phones signed in to this server will pop a zero-scan \"Take Over\" banner; unpaired devices can scan the 60s single-use QR code below to pair and open this session.",
+          )}
+        }
+
+        div { class: "rounded-md border border-border bg-muted/30 px-3 py-2 text-xs space-y-0.5",
+          div { class: "font-medium text-foreground truncate", "{session_title}" }
+          div { class: "dsh-mono text-[11px] text-muted-foreground truncate", "{session_id}" }
+        }
+
+        if let Some(err) = error_msg.read().clone() {
+          Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-3",
+            AlertDescription { class: "text-xs break-all", "{err}" }
+          }
+        }
+
+        if busy() && handoff_now.is_none() {
+          div { class: "flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground",
+            Spinner { size: SpinnerSize::Sm }
+            span { {locale.pick("正在发布会话接力与一次性配对码…", "Publishing handoff and one-time pairing code…")} }
+          }
+        } else {
+          if handoff_now.is_some() {
+            Alert { variant: AlertVariant::Success, style: AlertStyle::Soft, class: "p-2.5",
+              AlertDescription { class: "text-xs",
+                {locale.pick(
+                  "已发布接力信号（15 分钟有效）：在手机端打开 DSH 即可一键接管当前会话。",
+                  "Handoff broadcast is active (15 min TTL): open DSH on your phone to take over in one tap.",
+                )}
+              }
+            }
+          }
+
+          if let Some(note) = pair_note.read().clone() {
+            Alert { variant: AlertVariant::Info, style: AlertStyle::Soft, class: "p-2.5",
+              AlertDescription { class: "text-xs break-all", "{note}" }
+            }
+          }
+
+          if let Some((vb_size, svg_path)) = qr_geom {
+            div { class: "flex flex-col items-center gap-3 rounded-lg border border-border bg-card p-4",
+              div { class: "rounded-md bg-white p-2.5 shadow-xs",
+                svg {
+                  xmlns: "http://www.w3.org/2000/svg",
+                  view_box: "0 0 {vb_size} {vb_size}",
+                  width: "192",
+                  height: "192",
+                  shape_rendering: "crispEdges",
+                  "aria-label": locale.pick("一次性安全配对二维码", "One-time mobile pairing QR code"),
+                  rect { width: "{vb_size}", height: "{vb_size}", fill: "#ffffff" }
+                  path { d: "{svg_path}", fill: "#09090b" }
+                }
+              }
+              div { class: "flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-muted-foreground",
+                Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+                  {locale.pick("不含永久密钥 · 单次消费", "Zero Permanent Token · Single-Use")}
+                }
+                if let Some(exp) = exp_display {
+                  span { class: "dsh-mono",
+                    if is_en { "Expires {exp}" } else { "过期 {exp}" }
+                  }
+                }
+              }
+              if let Some(link) = url_display {
+                {
+                  let link_copy = link.clone();
+                  rsx! {
+                    div { class: "w-full space-y-2",
+                      div { class: "rounded border border-border bg-muted/40 px-2.5 py-1.5 dsh-mono text-[10px] text-muted-foreground break-all select-all",
+                        "{link}"
+                      }
+                      div { class: "flex flex-wrap items-center justify-end gap-2",
+                        Button {
+                          variant: ButtonVariant::Outline,
+                          size: ButtonSize::Xs,
+                          loading: busy(),
+                          onclick: move |_| trigger_refresh_code(false),
+                          {locale.pick("刷新配对码", "Refresh Code")}
+                        }
+                        Button {
+                          variant: ButtonVariant::Primary,
+                          size: ButtonSize::Xs,
+                          onclick: move |_| {
+                            let l = link_copy.clone();
+                            spawn(async move {
+                              let loc = state.map(|s| *s.locale.peek()).unwrap_or(Locale::ZhCn);
+                              match clipboard::copy_text(l).await {
+                                Ok(()) => {
+                                  if let Some(st) = state {
+                                    st.notify(
+                                      BannerKind::Success,
+                                      loc.pick("已复制一次性配对链接", "Copied one-time pairing link"),
+                                    );
+                                  }
+                                }
+                                Err(err) => {
+                                  if let Some(st) = state {
+                                    st.notify(
+                                      BannerKind::Error,
+                                      format!("{}{err}", loc.pick("复制失败：", "Copy failed: ")),
+                                    );
+                                  }
+                                }
+                              }
+                            });
+                          },
+                          {locale.pick("复制配对链接", "Copy Pairing Link")}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            div { class: "flex justify-end gap-2",
+              Button {
+                variant: ButtonVariant::Primary,
+                size: ButtonSize::Sm,
+                loading: busy(),
+                onclick: move |_| trigger_republish(true),
+                {locale.pick("重新生成配对码", "Generate Pairing Code")}
+              }
             }
           }
         }

@@ -6,18 +6,59 @@
 //! `TaoUIWindow` onto the active `UIWindowScene`, and broadcasts foreground resume signals so
 //! `dsh-client-rs` can immediately probe `/healthz` and reconnect `/api/remote.mux`.
 
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use tokio::sync::watch;
 
 static FOREGROUND_SEQ: AtomicU64 = AtomicU64::new(0);
 static FOREGROUND_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
+static DEEP_LINK_SEQ: AtomicU64 = AtomicU64::new(0);
+static DEEP_LINK_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
+static PENDING_DEEP_LINKS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 
 fn foreground_sender() -> &'static watch::Sender<u64> {
   FOREGROUND_TX.get_or_init(|| {
     let (tx, _rx) = watch::channel(0u64);
     tx
   })
+}
+
+fn deep_link_sender() -> &'static watch::Sender<u64> {
+  DEEP_LINK_TX.get_or_init(|| {
+    let (tx, _rx) = watch::channel(0u64);
+    tx
+  })
+}
+
+fn deep_link_queue() -> &'static Mutex<VecDeque<String>> {
+  PENDING_DEEP_LINKS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Enqueue one incoming custom-scheme URL (e.g. `dsh://pair?...`) and wake subscribers.
+pub fn push_incoming_deep_link(url: String) {
+  let clean = url.trim().to_string();
+  if clean.is_empty() {
+    return;
+  }
+  if let Ok(mut queue) = deep_link_queue().lock() {
+    while queue.len() >= 8 {
+      let _ = queue.pop_front();
+    }
+    queue.push_back(clean);
+  }
+  let next = DEEP_LINK_SEQ.fetch_add(1, AtomicOrdering::Relaxed).wrapping_add(1);
+  let _ = deep_link_sender().send(next);
+}
+
+/// Pop the next buffered incoming custom-scheme URL, if any.
+pub fn take_pending_deep_link() -> Option<String> {
+  deep_link_queue().lock().ok()?.pop_front()
+}
+
+/// Subscribe to incoming custom-scheme deep-link notifications across targets.
+pub fn subscribe_deep_links() -> watch::Receiver<u64> {
+  deep_link_sender().subscribe()
 }
 
 /// Signal that the app returned to foreground (iOS `sceneDidBecomeActive:`, Desktop wake/focus,
@@ -203,13 +244,48 @@ mod imp {
     attached
   }
 
+  unsafe fn enqueue_url_contexts(url_contexts: *mut AnyObject) {
+    if url_contexts.is_null() {
+      return;
+    }
+    let all_objects: *mut AnyObject = unsafe { msg_send![url_contexts, allObjects] };
+    if all_objects.is_null() {
+      return;
+    }
+    let count: usize = unsafe { msg_send![all_objects, count] };
+    for i in 0..count {
+      let ctx_obj: *mut AnyObject = unsafe { msg_send![all_objects, objectAtIndex: i] };
+      if ctx_obj.is_null() {
+        continue;
+      }
+      let ns_url: *mut AnyObject = unsafe { msg_send![ctx_obj, URL] };
+      if ns_url.is_null() {
+        continue;
+      }
+      let ns_str: *mut AnyObject = unsafe { msg_send![ns_url, absoluteString] };
+      if ns_str.is_null() {
+        continue;
+      }
+      let c_ptr: *const std::ffi::c_char = unsafe { msg_send![ns_str, UTF8String] };
+      if !c_ptr.is_null() {
+        if let Ok(url_str) = unsafe { std::ffi::CStr::from_ptr(c_ptr) }.to_str() {
+          super::push_incoming_deep_link(url_str.to_string());
+        }
+      }
+    }
+  }
+
   unsafe extern "C" fn scene_will_connect(
     this: *mut AnyObject,
     _cmd: Sel,
     scene: *mut AnyObject,
     _session: *mut AnyObject,
-    _options: *mut AnyObject,
+    options: *mut AnyObject,
   ) {
+    if !options.is_null() {
+      let url_contexts: *mut AnyObject = unsafe { msg_send![options, URLContexts] };
+      unsafe { enqueue_url_contexts(url_contexts) };
+    }
     if scene.is_null() {
       return;
     }
@@ -258,6 +334,19 @@ mod imp {
     if !scene.is_null() {
       let _ = unsafe { try_bind_existing_windows(scene) };
     }
+    super::notify_foreground_resume();
+  }
+
+  unsafe extern "C" fn scene_open_url_contexts(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    scene: *mut AnyObject,
+    url_contexts: *mut AnyObject,
+  ) {
+    if !scene.is_null() {
+      let _ = unsafe { try_bind_existing_windows(scene) };
+    }
+    unsafe { enqueue_url_contexts(url_contexts) };
     super::notify_foreground_resume();
   }
 
@@ -345,6 +434,11 @@ mod imp {
       builder.add_method(
         sel!(sceneDidBecomeActive:),
         scene_did_become_active as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+      );
+      builder.add_method(
+        sel!(scene:openURLContexts:),
+        scene_open_url_contexts
+          as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
       );
       builder.add_method(
         sel!(window),

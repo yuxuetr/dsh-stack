@@ -24,8 +24,8 @@ use crate::local_agent::{
   stop_local_agent, upsert_local_agent_host_profile,
 };
 use crate::state::{
-  AppState, BannerKind, NavSection, connect_host, connection_state_label_for, disconnect_host,
-  logout_web_host, refresh_snapshot,
+  AppState, BannerKind, NavSection, apply_pairing_deep_link, connect_host,
+  connection_state_label_for, disconnect_host, logout_web_host, refresh_snapshot,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -152,6 +152,9 @@ pub fn HostsView() -> Element {
   let mut form = use_signal(HostFormState::new_empty);
   let mut probes = use_signal(HashMap::<String, ProbeUiState>::new);
   let mut web_token_input = use_signal(String::new);
+  let mut pair_link_input = use_signal(String::new);
+  let mut pair_busy = use_signal(|| false);
+  let mut pair_err = use_signal(|| None::<String>);
   let local_agent_status = use_signal(|| None::<LocalAgentStatus>);
   let local_agent_busy = use_signal(|| false);
   let local_agent_err = use_signal(|| None::<String>);
@@ -313,6 +316,78 @@ pub fn HostsView() -> Element {
             size: ButtonSize::Sm,
             onclick: open_create,
             "{locale.t(CopyKey::HostsAddServer)}"
+          }
+        }
+      }
+
+      // Zero-typing Pairing Link quick-import card (`dsh://pair?server=...&code=...`)
+      Card { class: "border-border shadow-none",
+        CardHeader { class: "p-4 pb-2",
+          div { class: "flex flex-wrap items-center justify-between gap-2",
+            CardTitle { class: "text-sm",
+              {locale.pick("配对链接快速接入（零手输配置）", "Quick Pair via Link (Zero-Typing)")}
+            }
+            Badge { variant: BadgeVariant::Secondary, style: BadgeStyle::Soft, size: BadgeSize::Xs,
+              {locale.pick("60 秒一次性配对码", "60s Single-Use Code")}
+            }
+          }
+          CardDescription { class: "text-xs",
+            {locale.pick(
+              "在桌面端输入 /handoff 或点击「转到手机」生成安全配对链接（不含永久 Token），粘贴后一键签发本设备独立凭证并直达会话。",
+              "Generate a safe pairing link via /handoff or \"To Mobile\" on Desktop (zero permanent tokens), then paste below to pair and jump straight into the session.",
+            )}
+          }
+        }
+        CardContent { class: "p-4 pt-2 space-y-2",
+          div { class: "flex flex-col gap-2 sm:flex-row sm:items-center",
+            Input {
+              size: InputSize::Sm,
+              r#type: "url",
+              inputmode: "url",
+              autocapitalize: "none",
+              autocorrect: "off",
+              "spellcheck": "false",
+              class: "dsh-mono flex-1",
+              placeholder: "dsh://pair?server=https://...&code=...",
+              value: pair_link_input(),
+              on_value_change: move |v: String| {
+                pair_err.set(None);
+                pair_link_input.set(v);
+              },
+            }
+            Button {
+              variant: ButtonVariant::Primary,
+              size: ButtonSize::Sm,
+              class: "whitespace-nowrap shrink-0",
+              loading: pair_busy(),
+              disabled: pair_busy() || pair_link_input.read().trim().is_empty(),
+              onclick: move |_| {
+                let raw = pair_link_input.peek().clone();
+                if raw.trim().is_empty() {
+                  return;
+                }
+                pair_busy.set(true);
+                pair_err.set(None);
+                spawn(async move {
+                  match apply_pairing_deep_link(state, &raw).await {
+                    Ok(msg) => {
+                      pair_link_input.set(String::new());
+                      state.notify(BannerKind::Success, msg);
+                    }
+                    Err(err) => {
+                      pair_err.set(Some(err));
+                    }
+                  }
+                  pair_busy.set(false);
+                });
+              },
+              {locale.pick("配对并连接", "Pair & Connect")}
+            }
+          }
+          if let Some(err) = pair_err.read().clone() {
+            Alert { variant: AlertVariant::Destructive, style: AlertStyle::Soft, class: "p-2.5",
+              AlertDescription { class: "text-xs break-all", "{err}" }
+            }
           }
         }
       }

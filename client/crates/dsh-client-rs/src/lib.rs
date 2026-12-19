@@ -2287,4 +2287,104 @@ impl DshClient {
       )
       .await
   }
+
+  // -------------------------------------------------------------------------
+  // Session Handoff & One-Time Mobile Pairing (`/api/handoff/*`)
+  // -------------------------------------------------------------------------
+
+  /// Publish a short-TTL handoff record (`POST /api/handoff/publish`) so phones signed in to the
+  /// same server can take over the session without scanning a QR code.
+  pub async fn publish_handoff(
+    &self,
+    request: &HandoffPublishRequest,
+  ) -> Result<SessionHandoffRecord> {
+    let url = self.config.path_url("/api/handoff/publish");
+    let resp: HandoffPublishResponse = self.http.post_json(url, request).await?;
+    Ok(resp.handoff)
+  }
+
+  /// Fetch active non-expired session handoffs (`GET /api/handoff/active`).
+  pub async fn list_active_handoffs(&self) -> Result<Vec<SessionHandoffRecord>> {
+    let url = self.config.path_url("/api/handoff/active");
+    let resp: HandoffActiveResponse = self.http.get_json(url).await?;
+    Ok(resp.handoffs)
+  }
+
+  /// Dismiss an active handoff record after takeover or cancellation (`DELETE /api/handoff/:id`).
+  pub async fn dismiss_handoff(&self, id: &str) -> Result<bool> {
+    let clean = id.trim();
+    if clean.is_empty() || clean.contains('/') || clean.contains("..") {
+      return Err(DshError::InvalidConfig("invalid handoff id".to_string()));
+    }
+    let url = self.config.path_url(&format!("/api/handoff/{clean}"));
+    let resp: HandoffDismissResponse = self.http.delete_json(url, &json!({})).await?;
+    Ok(resp.deleted)
+  }
+
+  /// Mint a short-TTL (default 60s) single-use mobile pairing code (`POST /api/handoff/pair-code`).
+  pub async fn create_pair_code(&self, request: &PairCodeRequest) -> Result<PairCodeResponse> {
+    let url = self.config.path_url("/api/handoff/pair-code");
+    self.http.post_json(url, request).await
+  }
+}
+
+/// Redeem a 60s single-use pairing code anonymously against `server_url` (`POST /api/handoff/redeem`)
+/// to receive a revocable per-device Bearer token and any linked session handoff metadata.
+pub async fn redeem_pair_code(
+  server_url: &str,
+  code: &str,
+  device_label: Option<&str>,
+  bypass_proxy: bool,
+) -> Result<PairRedeemResponse> {
+  let cfg = ConnectionConfig::new(server_url, None)?;
+  let url = cfg.path_url("/api/handoff/redeem");
+  #[cfg(not(target_arch = "wasm32"))]
+  let http = {
+    let mut builder = reqwest::Client::builder();
+    if bypass_proxy {
+      builder = builder.no_proxy();
+    }
+    builder
+      .build()
+      .map_err(|err| DshError::Transport(format!("failed to build HTTP client: {err}")))?
+  };
+  #[cfg(target_arch = "wasm32")]
+  let http = {
+    let _ = bypass_proxy;
+    reqwest::Client::new()
+  };
+
+  let body = PairRedeemRequest {
+    code: code.trim().to_string(),
+    device_label: device_label
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string),
+  };
+  let resp = http
+    .post(url.clone())
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .json(&body)
+    .send()
+    .await
+    .map_err(|err| DshError::Transport(format!("POST {url} failed: {err}")))?;
+  let status = resp.status().as_u16();
+  let text = resp
+    .text()
+    .await
+    .map_err(|err| DshError::Transport(format!("reading /api/handoff/redeem body failed: {err}")))?;
+  if status == 200 {
+    serde_json::from_str(&text)
+      .map_err(|err| DshError::Protocol(format!("invalid JSON for /api/handoff/redeem: {err}")))
+  } else {
+    let friendly = serde_json::from_str::<Value>(&text)
+      .ok()
+      .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+      .unwrap_or(text);
+    Err(DshError::HttpStatus {
+      status,
+      path: "/api/handoff/redeem".to_string(),
+      body: friendly,
+    })
+  }
 }

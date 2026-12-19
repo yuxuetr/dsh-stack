@@ -10,7 +10,7 @@ pub use composer::{
   AttachmentDock, QueueDockPanel, QuoteSourceKind, QuotedSnippet, QuotedSnippetsDock,
   format_quoted_prompt, quote_preview_excerpt,
 };
-pub use dialogs::{ExecHostPickerDialog, ExecHostPickerSeed};
+pub use dialogs::{ExecHostPickerDialog, ExecHostPickerSeed, HandoffDialogSeed, SessionHandoffDialog};
 pub use messages::{
   DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner, ReasoningCollapsible,
   SessionAutoResumeBanner, TimelineTaskTreeCard, UserMessageBubble, split_text_for_translation,
@@ -204,6 +204,7 @@ pub fn ChatView() -> Element {
   let mut perm_confirm_target = use_signal(|| None::<(String, String)>);
   let mut forking = use_signal(|| false);
   let mut export_dialog_open = use_signal(|| false);
+  let mut handoff_dialog_open = use_signal(|| false);
   let mut export_include_descendants = use_signal(|| false);
   let mut export_busy = use_signal(|| false);
   let mut ws_rename_target = use_signal(|| None::<(String, String)>);
@@ -756,6 +757,18 @@ pub fn ChatView() -> Element {
     let ready_receipts = attachment_queue.read().ready_receipt_ids();
     let staged_quotes = pending_quotes.read().clone();
     if text.is_empty() && ready_receipts.is_empty() && staged_quotes.is_empty() {
+      return;
+    }
+
+    // Client-side `/handoff` and `/mobile` slash commands open the Continue on Mobile dialog.
+    if staged_quotes.is_empty()
+      && ready_receipts.is_empty()
+      && parse_leading_slash_command(&text)
+        .is_some_and(|cmd| cmd.eq_ignore_ascii_case("handoff") || cmd.eq_ignore_ascii_case("mobile"))
+    {
+      state.clear_draft_for_session(Some(&sid));
+      completion_dismissed_draft.set(None);
+      handoff_dialog_open.set(true);
       return;
     }
     let final_text = if staged_quotes.is_empty() {
@@ -1426,6 +1439,14 @@ pub fn ChatView() -> Element {
                           "{locale.t(CopyKey::ChatFork)}"
                         }
                         DropdownItem {
+                          onclick: move |_| handoff_dialog_open.set(true),
+                          if locale == Locale::EnUs {
+                            "Continue on Mobile (/handoff)"
+                          } else {
+                            "转到手机继续 (/handoff)"
+                          }
+                        }
+                        DropdownItem {
                           onclick: move |_| export_dialog_open.set(true),
                           "{locale.t(CopyKey::ChatExport)}"
                         }
@@ -1743,6 +1764,21 @@ pub fn ChatView() -> Element {
                       "{sel_label}"
                     }
                   }
+                }
+              }
+
+              // Desktop -> Mobile Session Handoff quick trigger (`/handoff`)
+              if !state.capabilities().form_factor.is_mobile() && active_session_id.is_some() {
+                Button {
+                  variant: ButtonVariant::Outline,
+                  size: ButtonSize::Xs,
+                  class: "whitespace-nowrap shrink-0 text-[11px]",
+                  title: locale.pick(
+                    "发送当前会话到手机继续（或输入 /handoff）",
+                    "Continue this session on Mobile (or run /handoff)",
+                  ),
+                  onclick: move |_| handoff_dialog_open.set(true),
+                  {locale.pick("转到手机", "To Mobile")}
                 }
               }
             }
@@ -3558,6 +3594,23 @@ pub fn ChatView() -> Element {
                   }
                 }
               }
+            }
+          }
+        }
+      }
+
+      // Desktop -> Mobile Session Handoff & One-Time QR Pairing Dialog (`/handoff`)
+      if let Some(sid_ho) = active_session_id.clone() {
+        {
+          let ho_title = current_summary
+            .as_ref()
+            .map(session_display_title)
+            .unwrap_or_else(|| sid_ho.clone());
+          rsx! {
+            SessionHandoffDialog {
+              open: handoff_dialog_open,
+              session_id: sid_ho,
+              session_title: ho_title,
             }
           }
         }

@@ -550,6 +550,22 @@ if "UIApplicationSceneManifest" not in info:
         },
     }
 
+# Register `dsh://` custom URL scheme for zero-typing one-time mobile pairing (`dsh://pair?...`).
+url_types = list(info.get("CFBundleURLTypes") or [])
+has_dsh_scheme = any(
+    isinstance(entry, dict) and "dsh" in [str(s).lower() for s in (entry.get("CFBundleURLSchemes") or [])]
+    for entry in url_types
+)
+if not has_dsh_scheme:
+    url_types.append(
+        {
+            "CFBundleTypeRole": "Editor",
+            "CFBundleURLName": f"{bundle_id}.pair",
+            "CFBundleURLSchemes": ["dsh"],
+        }
+    )
+    info["CFBundleURLTypes"] = url_types
+
 with open(plist_path, "wb") as f:
     plistlib.dump(info, f, fmt=plistlib.FMT_XML)
 PYEOF
