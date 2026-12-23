@@ -29,7 +29,7 @@ use crate::views::chat::composer::QuoteSourceKind;
 use crate::views::subagents::WorkflowRunCard;
 
 #[component]
-pub(super) fn TranscriptEntryRow(
+pub(crate) fn TranscriptEntryRow(
   session_id: String,
   entry: TranscriptEntry,
   #[props(default)] feedback: Option<MessageFeedbackItem>,
@@ -373,6 +373,47 @@ pub(super) fn TranscriptEntryRow(
           }
           if !display_detail.is_empty() {
             span { class: "max-w-lg text-center break-words", "{display_detail}" }
+          }
+        }
+      }
+    }
+    TranscriptEntry::ContextInjection {
+      source_kind,
+      label,
+      text,
+      ..
+    } => {
+      let title = crate::transcript::format_context_injection_title(&source_kind, locale);
+      let line_count = text.lines().count().max(1);
+      rsx! {
+        div { class: "pl-11",
+          Collapsible {
+            default_open: false,
+            class: "rounded-md border border-border/60 bg-muted/20 px-3 py-1.5",
+            CollapsibleTrigger { class: "w-full text-xs",
+              div { class: "flex items-center gap-2 min-w-0",
+                Badge {
+                  variant: BadgeVariant::Outline,
+                  style: BadgeStyle::Outline,
+                  size: BadgeSize::Xs,
+                  class: "whitespace-nowrap shrink-0 text-muted-foreground",
+                  "{title}"
+                }
+                if let Some(producer_label) = label {
+                  span { class: "truncate dsh-mono text-[11px] text-muted-foreground",
+                    "{producer_label}"
+                  }
+                }
+              }
+              span { class: "shrink-0 whitespace-nowrap text-[11px] text-muted-foreground",
+                if locale == Locale::EnUs { "{line_count} lines" } else { "{line_count} 行" }
+              }
+            }
+            CollapsibleContent { class: "pt-2",
+              pre { class: "max-h-72 overflow-auto rounded bg-background/80 p-2.5 dsh-mono text-xs text-muted-foreground whitespace-pre-wrap break-words",
+                "{text}"
+              }
+            }
           }
         }
       }

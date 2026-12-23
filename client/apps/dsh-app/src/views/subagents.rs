@@ -1001,6 +1001,25 @@ pub fn SubagentViewerDialog(
                       }
                     }
                   }
+                  TranscriptEntry::ContextInjection {
+                    seq,
+                    source_kind,
+                    label,
+                    ..
+                  } => {
+                    let title =
+                      crate::transcript::format_context_injection_title(source_kind, locale);
+                    rsx! {
+                      div {
+                        key: "{seq}",
+                        class: "rounded border border-border/50 bg-muted/20 px-2.5 py-1 text-[11px] text-muted-foreground",
+                        span { "{title}" }
+                        if let Some(producer_label) = label {
+                          span { class: "dsh-mono", " · {producer_label}" }
+                        }
+                      }
+                    }
+                  }
                   TranscriptEntry::WorkspaceChanges { seq, turn } => rsx! {
                     div {
                       key: "{seq}",

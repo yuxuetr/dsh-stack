@@ -946,12 +946,12 @@ flowchart LR
     use crate::i18n::Locale;
     use crate::markdown::MarkdownView;
     use crate::transcript::{
-      QueuedMessageView, WorkflowRunMemberView, WorkflowRunView, WorktreeBadgeInfo,
+      QueuedMessageView, TranscriptEntry, WorkflowRunMemberView, WorkflowRunView, WorktreeBadgeInfo,
     };
     use crate::views::chat::{
       ArchivedSessionBanner, AttachmentDock, DeliverablesCard, DiffHunksView, GoalStatusBar,
-      PlanModeBanner, QueueDockPanel, SessionOutlineStatsPanel, UserMessageBubble,
-      WorktreeStatusBadge,
+      PlanModeBanner, QueueDockPanel, SessionOutlineStatsPanel, TranscriptEntryRow,
+      UserMessageBubble, WorktreeStatusBadge,
     };
     use crate::views::extensions::ExtensionsView;
     use crate::views::hosts::{HostsView, OpsStatusCardBody};
@@ -1105,6 +1105,33 @@ flowchart LR
         OpsStatusCardBody { status: ops, locale: Locale::EnUs }
         RightWorkbenchPanel { session_id: "sess-1".to_string(), workbench: wb, show_width_toggle: true }
         ArchivedSessionBanner { session_id: "sess-1".to_string() }
+        TranscriptEntryRow {
+          session_id: "sess-1".to_string(),
+          entry: TranscriptEntry::ContextInjection {
+            seq: 9,
+            source_kind: "latest-reminder".to_string(),
+            label: Some("dsh-doc".to_string()),
+            text: "Current working directory: /workspaces".to_string(),
+          },
+          on_open_file: move |_| {},
+          on_open_diff: move |_| {},
+          on_open_subagent: move |_| {},
+          on_rate_message: move |_| {},
+          on_edit_feedback_note: move |_| {},
+        }
+        TranscriptEntryRow {
+          session_id: "sess-1".to_string(),
+          entry: TranscriptEntry::SystemNote {
+            seq: 10,
+            label: "turn/blocked".to_string(),
+            detail: String::new(),
+          },
+          on_open_file: move |_| {},
+          on_open_diff: move |_| {},
+          on_open_subagent: move |_| {},
+          on_rate_message: move |_| {},
+          on_edit_feedback_note: move |_| {},
+        }
         QueueDockPanel {
           session_id: "sess-1".to_string(),
           running: true,

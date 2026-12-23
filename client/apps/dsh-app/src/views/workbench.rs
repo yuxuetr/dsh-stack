@@ -1265,6 +1265,23 @@ fn WorkbenchSidechatTab(side_session_id: String) -> Element {
                 }
               }
             }
+            TranscriptEntry::ContextInjection {
+              seq,
+              source_kind,
+              label,
+              ..
+            } => {
+              let title = crate::transcript::format_context_injection_title(source_kind, locale);
+              rsx! {
+                div { key: "side-ctx-{seq}", class: "text-[11px] text-muted-foreground/80",
+                  if let Some(producer_label) = label {
+                    "• {title} · {producer_label}"
+                  } else {
+                    "• {title}"
+                  }
+                }
+              }
+            }
             _ => rsx! {},
           }
         }

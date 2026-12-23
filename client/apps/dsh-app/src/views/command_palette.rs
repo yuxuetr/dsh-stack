@@ -260,8 +260,7 @@ pub fn CommandPalette(
       return;
     }
     if let Some(sid) = selected.strip_prefix("session:") {
-      let mut snap_sig = state.snapshot;
-      snap_sig.write().select_session(sid.to_string());
+      state.select_session(sid.to_string());
       let mut nav_sig = state.nav;
       nav_sig.set(NavSection::Chat);
       return;

@@ -72,6 +72,13 @@ pub enum TranscriptEntry {
     label: String,
     detail: String,
   },
+  /// Non-user context or `<system-reminder>` injected into model history (`user/message` with `source.kind != "user"`).
+  ContextInjection {
+    seq: u64,
+    source_kind: String,
+    label: Option<String>,
+    text: String,
+  },
   WorkspaceChanges {
     seq: u64,
     turn: u64,
@@ -95,6 +102,7 @@ impl TranscriptEntry {
       | Self::Assistant { seq, .. }
       | Self::ToolResult { seq, .. }
       | Self::SystemNote { seq, .. }
+      | Self::ContextInjection { seq, .. }
       | Self::WorkspaceChanges { seq, .. }
       | Self::Deliverables { seq, .. }
       | Self::WorkflowRun { seq, .. } => *seq,
@@ -751,12 +759,14 @@ impl TranscriptState {
         }
       }
       "user/message" => {
+        let source = event.data.get("source");
+        let source_kind = source.and_then(|s| s.get("kind")).and_then(Value::as_str);
         if !is_backfill
-          && let Some(source) = event.data.get("source")
-          && source.get("kind").and_then(Value::as_str) == Some("goal")
+          && let Some(src) = source
+          && source_kind == Some("goal")
           && let (Some(goal_id), Some(round)) = (
-            source.get("goalId").and_then(Value::as_str),
-            source.get("round").and_then(Value::as_u64),
+            src.get("goalId").and_then(Value::as_str),
+            src.get("round").and_then(Value::as_u64),
           )
           && let Some(active_goal) = self.goal.as_mut()
           && active_goal.goal.id == goal_id
@@ -770,26 +780,46 @@ impl TranscriptState {
             .or_else(|| event.data.get("message").and_then(|m| m.get("content"))),
         );
         let (text, attachments) = extract_user_content(&blocks);
-        if !is_backfill
-          && !text.is_empty()
-          && let Some(last_turn) = self.turn_outline.last_mut()
-          && last_turn.prompt.is_empty()
-        {
-          last_turn.prompt = preview_line(&text, 120);
-        }
-        let user_msg_obj = event.data.get("message").unwrap_or(&event.data);
-        let message_id = user_msg_obj
-          .get("id")
-          .and_then(Value::as_str)
-          .filter(|s| !s.is_empty())
-          .map(String::from);
-        if !text.is_empty() || !attachments.is_empty() {
-          self.push_unique(TranscriptEntry::User {
-            seq,
-            message_id,
-            text,
-            attachments,
-          });
+        let is_human_user = source_kind.is_none() || source_kind == Some("user");
+        if is_human_user {
+          if !is_backfill
+            && !text.is_empty()
+            && let Some(last_turn) = self.turn_outline.last_mut()
+            && last_turn.prompt.is_empty()
+          {
+            last_turn.prompt = preview_line(&text, 120);
+          }
+          let user_msg_obj = event.data.get("message").unwrap_or(&event.data);
+          let message_id = user_msg_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+          if !text.is_empty() || !attachments.is_empty() {
+            self.push_unique(TranscriptEntry::User {
+              seq,
+              message_id,
+              text,
+              attachments,
+            });
+          }
+        } else if let Some(kind) = source_kind {
+          if kind == "retry" && text.is_empty() && attachments.is_empty() {
+            self.push_unique(TranscriptEntry::SystemNote {
+              seq,
+              label: "retry".to_string(),
+              detail: String::new(),
+            });
+          } else if !text.is_empty() {
+            let label = extract_context_injection_label(source, kind);
+            let cleaned = strip_system_reminder_wrapper(&text);
+            self.push_unique(TranscriptEntry::ContextInjection {
+              seq,
+              source_kind: kind.to_string(),
+              label,
+              text: cleaned,
+            });
+          }
         }
       }
       "assistant/message" => {
@@ -1523,8 +1553,85 @@ pub fn format_system_note(
       },
       detail.to_string(),
     ),
+    "retry" => (
+      locale.pick("继续生成", "Continuation").to_string(),
+      locale
+        .pick("请求继续上一轮输出", "Requested continuation of previous turn")
+        .to_string(),
+    ),
     _ => (label.to_string(), detail.to_string()),
   }
+}
+
+/// Format a non-user injected context `source.kind` into a localized row title.
+pub fn format_context_injection_title(source_kind: &str, locale: crate::i18n::Locale) -> String {
+  match source_kind {
+    "latest-reminder" | "runtime-context" | "working-directory" => {
+      locale.pick("会话上下文", "Session context").to_string()
+    }
+    "skill-catalog" => locale.pick("可用技能目录", "Skill catalog").to_string(),
+    "skill-invocation" => locale.pick("加载技能", "Skill loaded").to_string(),
+    "time-context" => locale.pick("时间上下文", "Time context").to_string(),
+    "session-reference" => locale.pick("会话引用", "Session recall").to_string(),
+    "agent-instructions" => locale.pick("工作区指令", "Workspace instructions").to_string(),
+    "plan-mode" => locale.pick("规划模式提示", "Plan mode notice").to_string(),
+    "goal" => locale.pick("目标推进", "Goal trigger").to_string(),
+    "schedule" => locale.pick("自动化任务", "Automation task").to_string(),
+    "tool-jobs" => locale.pick("后台任务", "Background job").to_string(),
+    "subagent" | "agent" | "team" => locale.pick("协作代理消息", "Agent handoff").to_string(),
+    "tmux-context" => locale.pick("终端上下文", "Terminal context").to_string(),
+    "ptc-mode" => locale.pick("代码执行上下文", "PTC context").to_string(),
+    "compact-checkpoint" => locale
+      .pick("压缩上下文检查点", "Compaction checkpoint")
+      .to_string(),
+    "webhook" => locale.pick("Webhook 触发", "Webhook trigger").to_string(),
+    other => format!("{}: {other}", locale.pick("上下文注入", "Context")),
+  }
+}
+
+/// Extract a compact language-neutral producer label from a durable `user/message` source object.
+fn extract_context_injection_label(source: Option<&Value>, source_kind: &str) -> Option<String> {
+  let src = source?;
+  match source_kind {
+    "session-reference" => collect_unique_field(src, "references", "label"),
+    "agent-instructions" => collect_unique_field(src, "changes", "path"),
+    "skill-invocation" => src
+      .get("name")
+      .and_then(Value::as_str)
+      .filter(|s| !s.is_empty())
+      .map(String::from),
+    "goal" => src.get("round").and_then(Value::as_u64).map(|r| format!("#{r}")),
+    _ => None,
+  }
+}
+
+fn collect_unique_field(source: &Value, array_key: &str, field_key: &str) -> Option<String> {
+  let items = source.get(array_key)?.as_array()?;
+  let mut seen: Vec<String> = Vec::new();
+  for item in items {
+    if let Some(v) = item.get(field_key).and_then(Value::as_str)
+      && !v.is_empty()
+      && !seen.iter().any(|existing| existing == v)
+    {
+      seen.push(v.to_string());
+    }
+  }
+  if seen.is_empty() {
+    None
+  } else {
+    Some(seen.join(", "))
+  }
+}
+
+/// Strip a single outer `<system-reminder>...</system-reminder>` tag pair for cleaner disclosure inspection.
+fn strip_system_reminder_wrapper(raw: &str) -> String {
+  let trimmed = raw.trim();
+  if let Some(rest) = trimmed.strip_prefix("<system-reminder>")
+    && let Some(inner) = rest.strip_suffix("</system-reminder>")
+  {
+    return inner.trim().to_string();
+  }
+  trimmed.to_string()
 }
 
 /// Extract a human-readable session title from `SessionSummary` projections, with ID fallback.
@@ -3138,5 +3245,116 @@ mod tests {
     let (zh_label, zh_detail) = format_system_note("turn/blocked", "", Locale::ZhCn);
     assert_eq!(zh_label, "轮次已拦截");
     assert!(zh_detail.contains("归档"));
+  }
+
+  #[test]
+  fn folds_non_user_system_reminders_into_context_injections_not_user_bubbles() {
+    use crate::i18n::Locale;
+
+    let mut state = TranscriptState::new("sess-ctx");
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event("turn/start", 7, json!({ "turn": 1 })),
+    });
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event(
+        "user/message",
+        8,
+        json!({
+          "id": "m-user-1",
+          "source": { "kind": "user" },
+          "content": [{ "type": "text", "text": "What skills do you have?" }],
+        }),
+      ),
+    });
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event(
+        "user/message",
+        9,
+        json!({
+          "id": "m-ctx-1",
+          "source": { "kind": "latest-reminder", "form": "snapshot" },
+          "content": [{
+            "type": "text",
+            "text": "<system-reminder>\nCurrent working directory: \"/workspaces\".\n</system-reminder>",
+          }],
+        }),
+      ),
+    });
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event(
+        "user/message",
+        10,
+        json!({
+          "id": "m-ctx-2",
+          "source": { "kind": "skill-catalog", "form": "catalog" },
+          "content": [{
+            "type": "text",
+            "text": "<system-reminder>\n<available_skills>dsh-doc</available_skills>\n</system-reminder>",
+          }],
+        }),
+      ),
+    });
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event(
+        "user/message",
+        11,
+        json!({
+          "id": "m-ctx-3",
+          "source": { "kind": "skill-invocation", "name": "dsh-doc" },
+          "content": [{ "type": "text", "text": "<skill_content>docs</skill_content>" }],
+        }),
+      ),
+    });
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event(
+        "user/message",
+        12,
+        json!({
+          "id": "m-retry-1",
+          "source": { "kind": "retry" },
+          "content": [],
+        }),
+      ),
+    });
+
+    assert_eq!(state.entries.len(), 5);
+    assert!(matches!(
+      &state.entries[0],
+      TranscriptEntry::User { seq: 8, text, .. } if text == "What skills do you have?"
+    ));
+    assert!(matches!(
+      &state.entries[1],
+      TranscriptEntry::ContextInjection { seq: 9, source_kind, label: None, text }
+        if source_kind == "latest-reminder" && text == "Current working directory: \"/workspaces\"."
+    ));
+    assert!(matches!(
+      &state.entries[2],
+      TranscriptEntry::ContextInjection { seq: 10, source_kind, .. }
+        if source_kind == "skill-catalog"
+    ));
+    assert!(matches!(
+      &state.entries[3],
+      TranscriptEntry::ContextInjection { seq: 11, source_kind, label: Some(name), .. }
+        if source_kind == "skill-invocation" && name == "dsh-doc"
+    ));
+    assert!(matches!(
+      &state.entries[4],
+      TranscriptEntry::SystemNote { seq: 12, label, .. } if label == "retry"
+    ));
+    assert_eq!(state.turn_outline.len(), 1);
+    assert_eq!(state.turn_outline[0].prompt, "What skills do you have?");
+
+    assert_eq!(
+      format_context_injection_title("latest-reminder", Locale::EnUs),
+      "Session context"
+    );
+    assert_eq!(
+      format_context_injection_title("skill-catalog", Locale::ZhCn),
+      "可用技能目录"
+    );
+    assert_eq!(
+      format_context_injection_title("time-context", Locale::EnUs),
+      "Time context"
+    );
   }
 }

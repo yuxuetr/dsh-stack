@@ -16,6 +16,7 @@ pub use messages::{
   ReasoningCollapsible, SessionAutoResumeBanner, TimelineTaskTreeCard, UserMessageBubble,
   split_text_for_translation,
 };
+pub(crate) use messages::TranscriptEntryRow;
 pub use sidebar::SessionOutlineStatsPanel;
 
 use composer::{
@@ -23,7 +24,7 @@ use composer::{
   permission_preset_option_label,
 };
 use dialogs::WorkspacePickerDialog;
-use messages::{StreamingDraftHost, TranscriptEntryRow};
+use messages::StreamingDraftHost;
 use sidebar::SessionRailContent;
 
 use std::rc::Rc;
@@ -1155,8 +1156,7 @@ pub fn ChatView() -> Element {
             on_open_ws_picker: move |_| ws_picker_open.set(true),
             on_create_session: create_session_in_workspace,
             on_select_session: move |sid: String| {
-              let mut s = state.snapshot;
-              s.write().select_session(sid);
+              state.select_session(sid);
             },
             on_refresh: move |_| refresh_sessions(),
             on_rename_workspace: move |(ws_id, current_title): (String, String)| {
@@ -1981,8 +1981,7 @@ pub fn ChatView() -> Element {
           SessionAutoResumeBanner {
             view: auto_resume_view,
             on_select_session: move |sid: String| {
-              let mut s = state.snapshot;
-              s.write().select_session(sid);
+              state.select_session(sid);
             },
           }
         }
@@ -3155,8 +3154,7 @@ pub fn ChatView() -> Element {
               },
               on_create_session: create_session_in_workspace,
               on_select_session: move |sid: String| {
-                let mut s = state.snapshot;
-                s.write().select_session(sid);
+                state.select_session(sid);
                 mobile_sessions_open.set(false);
               },
               on_refresh: move |_| refresh_sessions(),

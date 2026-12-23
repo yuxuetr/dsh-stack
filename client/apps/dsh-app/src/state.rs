@@ -1117,6 +1117,21 @@ impl AppState {
     }));
   }
 
+  /// Explicitly switch active session and clear stale informational banners from the previous session.
+  pub fn select_session(mut self, session_id: String) {
+    let changed = self.snapshot.peek().active_session_id.as_deref() != Some(session_id.as_str());
+    self.snapshot.write().select_session(session_id);
+    if changed
+      && self
+        .banner
+        .peek()
+        .as_ref()
+        .is_some_and(|b| b.kind == BannerKind::Info)
+    {
+      self.banner.set(None);
+    }
+  }
+
   /// Show a banner with an optional "Reveal in Finder" action on native Desktop targets.
   pub fn notify_with_reveal(
     mut self,
