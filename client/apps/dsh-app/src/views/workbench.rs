@@ -1252,11 +1252,19 @@ fn WorkbenchSidechatTab(side_session_id: String) -> Element {
                 }
               }
             },
-            TranscriptEntry::SystemNote { seq, label, detail } => rsx! {
-              div { key: "side-n-{seq}", class: "text-[11px] text-muted-foreground",
-                "• {label}: {detail}"
+            TranscriptEntry::SystemNote { seq, label, detail } => {
+              let (display_label, display_detail) =
+                crate::transcript::format_system_note(label, detail, locale);
+              rsx! {
+                div { key: "side-n-{seq}", class: "text-[11px] text-muted-foreground",
+                  if display_detail.is_empty() {
+                    "• {display_label}"
+                  } else {
+                    "• {display_label}: {display_detail}"
+                  }
+                }
               }
-            },
+            }
             _ => rsx! {},
           }
         }

@@ -12,8 +12,9 @@ pub use composer::{
 };
 pub use dialogs::{ExecHostPickerDialog, ExecHostPickerSeed, HandoffDialogSeed, SessionHandoffDialog};
 pub use messages::{
-  DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner, ReasoningCollapsible,
-  SessionAutoResumeBanner, TimelineTaskTreeCard, UserMessageBubble, split_text_for_translation,
+  ArchivedSessionBanner, DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner,
+  ReasoningCollapsible, SessionAutoResumeBanner, TimelineTaskTreeCard, UserMessageBubble,
+  split_text_for_translation,
 };
 pub use sidebar::SessionOutlineStatsPanel;
 
@@ -744,6 +745,16 @@ pub fn ChatView() -> Element {
       );
       return;
     };
+    if state.snapshot.peek().is_session_archived(&sid) {
+      state.notify(
+        BannerKind::Error,
+        locale.pick(
+          "当前会话已归档，服务端会拦截推理；请先点击上方「取消归档并恢复」再发送消息",
+          "This session is archived and cannot run turns. Click \"Unarchive & Restore\" first.",
+        ),
+      );
+      return;
+    }
     let text = state
       .peek_draft_for_session(Some(&sid))
       .trim()
@@ -1045,6 +1056,9 @@ pub fn ChatView() -> Element {
     .as_deref()
     .and_then(|id| find_session(&snap.sessions, id))
     .cloned();
+  let is_active_archived = active_session_id
+    .as_deref()
+    .is_some_and(|sid| snap.is_session_archived(sid));
   let is_running = current_transcript.running
     || current_summary.as_ref().is_some_and(|s| s.running);
   let header_title = current_transcript
@@ -1142,7 +1156,7 @@ pub fn ChatView() -> Element {
             on_create_session: create_session_in_workspace,
             on_select_session: move |sid: String| {
               let mut s = state.snapshot;
-              s.write().active_session_id = Some(sid);
+              s.write().select_session(sid);
             },
             on_refresh: move |_| refresh_sessions(),
             on_rename_workspace: move |(ws_id, current_title): (String, String)| {
@@ -1400,6 +1414,15 @@ pub fn ChatView() -> Element {
               div { class: "min-w-0 flex-1",
                 div { class: "flex items-center gap-1.5 min-w-0",
                   span { class: "truncate text-sm font-semibold leading-tight text-foreground", "{header_title}" }
+                  if is_active_archived {
+                    Badge {
+                      variant: BadgeVariant::Warning,
+                      style: BadgeStyle::Soft,
+                      size: BadgeSize::Xs,
+                      class: "whitespace-nowrap shrink-0",
+                      if locale == Locale::EnUs { "Archived" } else { "已归档" }
+                    }
+                  }
                   if active_session_id.is_some() {
                     Button {
                       variant: ButtonVariant::Ghost,
@@ -1959,7 +1982,7 @@ pub fn ChatView() -> Element {
             view: auto_resume_view,
             on_select_session: move |sid: String| {
               let mut s = state.snapshot;
-              s.write().active_session_id = Some(sid);
+              s.write().select_session(sid);
             },
           }
         }
@@ -2491,6 +2514,11 @@ pub fn ChatView() -> Element {
         if let Some(sid_compose) = active_session_id.clone() {
           div { class: "shrink-0 border-t border-border bg-card px-3 py-3 sm:px-6",
             div { class: "mx-auto flex w-full max-w-3xl flex-col gap-2",
+              // Archived Session Guard Banner (`workspace/unarchiveSession`)
+              if is_active_archived {
+                ArchivedSessionBanner { session_id: sid_compose.clone() }
+              }
+
               // Plan Mode Status Banner (`plan` projection + `/plan off`)
               if current_transcript.plan_mode.active || current_transcript.plan_mode.pending {
                 PlanModeBanner {
@@ -2513,15 +2541,19 @@ pub fn ChatView() -> Element {
                 }
               }
 
-              // Pending Queued Prompts Dock (`inbox` projection + `session/updateQueue`)
-              if !current_transcript.queued_next_turn.is_empty()
-                || !current_transcript.queued_next_step.is_empty()
+              // Pending Queued Prompts Dock (`inbox` projection + `session/updateQueue`; user-authored items only)
               {
-                QueueDockPanel {
-                  session_id: sid_compose.clone(),
-                  running: is_running,
-                  next_turn: current_transcript.queued_next_turn.clone(),
-                  next_step: current_transcript.queued_next_step.clone(),
+                let visible_next_turn = current_transcript.visible_queued_next_turn();
+                let visible_next_step = current_transcript.visible_queued_next_step();
+                rsx! {
+                  if !visible_next_turn.is_empty() || !visible_next_step.is_empty() {
+                    QueueDockPanel {
+                      session_id: sid_compose.clone(),
+                      running: is_running,
+                      next_turn: visible_next_turn,
+                      next_step: visible_next_step,
+                    }
+                  }
                 }
               }
 
@@ -3051,7 +3083,8 @@ pub fn ChatView() -> Element {
                     size: ButtonSize::Sm,
                     class: "min-h-[44px] px-4 sm:min-h-0 sm:px-3 whitespace-nowrap shrink-0",
                     loading: sending(),
-                    disabled: attachment_queue.read().has_in_flight()
+                    disabled: is_active_archived
+                      || attachment_queue.read().has_in_flight()
                       || (draft_now.trim().is_empty()
                         && attachment_queue.read().ready_count() == 0
                         && pending_quotes.read().is_empty()),
@@ -3123,7 +3156,7 @@ pub fn ChatView() -> Element {
               on_create_session: create_session_in_workspace,
               on_select_session: move |sid: String| {
                 let mut s = state.snapshot;
-                s.write().active_session_id = Some(sid);
+                s.write().select_session(sid);
                 mobile_sessions_open.set(false);
               },
               on_refresh: move |_| refresh_sessions(),

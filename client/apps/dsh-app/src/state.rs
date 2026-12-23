@@ -163,6 +163,9 @@ pub struct ServerSnapshot {
   pub pinned_session_ids: Vec<String>,
   pub sessions: Vec<SessionSummary>,
   pub active_session_id: Option<String>,
+  /// True when the active session was chosen explicitly by the user (preserving deliberate views
+  /// of archived sessions), false when auto-selected on connect or fallback.
+  pub active_session_explicit: bool,
   pub bundles: Vec<BundleInfo>,
   pub plugin_inventory: Option<PluginInventorySnapshot>,
   pub mcp_servers: Vec<McpManagedServerView>,
@@ -196,6 +199,26 @@ impl ServerSnapshot {
       .map(|m| format!("{}/{}", m.default.provider, m.default.model))
   }
 
+  /// Return true when `session_id` is currently archived in workspace metadata.
+  pub fn is_session_archived(&self, session_id: &str) -> bool {
+    self.archived_session_ids.iter().any(|id| id == session_id)
+  }
+
+  /// Return the first session id that is not archived (preferring active conversations).
+  pub fn first_unarchived_session_id(&self) -> Option<String> {
+    self
+      .sessions
+      .iter()
+      .find(|s| !self.is_session_archived(&s.session_id))
+      .map(|s| s.session_id.clone())
+  }
+
+  /// Record an explicit user session selection.
+  pub fn select_session(&mut self, session_id: String) {
+    self.active_session_id = Some(session_id);
+    self.active_session_explicit = true;
+  }
+
   /// Apply one `workspace/follow` frame to the in-memory workspace state.
   pub fn apply_workspace_frame(&mut self, frame: WorkspaceFollowFrame) {
     match frame {
@@ -203,6 +226,12 @@ impl ServerSnapshot {
         self.workspaces = value.items;
         self.archived_session_ids = value.archived_session_ids;
         self.pinned_session_ids = value.pinned_session_ids;
+        if !self.active_session_explicit
+          && let Some(cur) = self.active_session_id.as_deref()
+          && self.is_session_archived(cur)
+        {
+          self.active_session_id = self.first_unarchived_session_id();
+        }
       }
       WorkspaceFollowFrame::Upsert { workspace } => {
         if let Some(existing) = self
@@ -231,7 +260,18 @@ impl ServerSnapshot {
       WorkspaceFollowFrame::Archived {
         archived_session_ids,
       } => {
+        let was_active_archived = self
+          .active_session_id
+          .as_deref()
+          .is_some_and(|cur| self.is_session_archived(cur));
         self.archived_session_ids = archived_session_ids;
+        if let Some(cur) = self.active_session_id.as_deref()
+          && self.is_session_archived(cur)
+          && (!was_active_archived || !self.active_session_explicit)
+        {
+          self.active_session_id = self.first_unarchived_session_id();
+          self.active_session_explicit = false;
+        }
       }
       WorkspaceFollowFrame::Pinned { pinned_session_ids } => {
         self.pinned_session_ids = pinned_session_ids;
@@ -276,7 +316,8 @@ impl ServerSnapshot {
           if let Some(id) = args.first().and_then(|v| v.as_str()) {
             self.sessions.retain(|s| s.session_id != id);
             if self.active_session_id.as_deref() == Some(id) {
-              self.active_session_id = self.sessions.first().map(|s| s.session_id.clone());
+              self.active_session_id = self.first_unarchived_session_id();
+              self.active_session_explicit = false;
             }
           }
         } else if event == "api-session/status" {
@@ -1587,9 +1628,9 @@ pub async fn create_quick_session(mut state: AppState) {
       if let Ok(list) = client.list_sessions(SessionListRequest::default()).await {
         let mut snap = state.snapshot.write();
         snap.sessions = list.items;
-        snap.active_session_id = Some(new_sid);
+        snap.select_session(new_sid);
       } else {
-        state.snapshot.write().active_session_id = Some(new_sid);
+        state.snapshot.write().select_session(new_sid);
       }
       state.nav.set(NavSection::Chat);
     }
@@ -1649,10 +1690,9 @@ pub async fn refresh_snapshot(mut state: AppState, expected_seq: u64) {
   {
     let mut snap = state.snapshot.write();
     snap.sessions = list.items;
-    if snap.active_session_id.is_none()
-      && let Some(first) = snap.sessions.first()
-    {
-      snap.active_session_id = Some(first.session_id.clone());
+    if snap.active_session_id.is_none() {
+      snap.active_session_id = snap.first_unarchived_session_id();
+      snap.active_session_explicit = false;
     }
   }
 
@@ -2223,5 +2263,73 @@ mod tests {
     assert_eq!(coalesce_delay_ms(16, PTY_FRAME_INTERVAL_MS), 0);
     assert_eq!(coalesce_delay_ms(5, PTY_FRAME_INTERVAL_MS), 11);
     assert_eq!(coalesce_delay_ms(0, PTY_FRAME_INTERVAL_MS), 16);
+  }
+
+  fn sample_session_summary(id: &str) -> SessionSummary {
+    SessionSummary {
+      agent_available: true,
+      format_status: None,
+      session_id: id.to_string(),
+      updated_at: 100,
+      running: false,
+      blank: false,
+      parent_session_id: None,
+      origin: None,
+      cwd: Some("/workspaces".to_string()),
+      projections: None,
+    }
+  }
+
+  #[test]
+  fn skips_and_reconciles_archived_sessions_unless_explicitly_selected() {
+    let mut snap = ServerSnapshot {
+      sessions: vec![
+        sample_session_summary("s-arch-1"),
+        sample_session_summary("s-live-1"),
+        sample_session_summary("s-live-2"),
+      ],
+      ..ServerSnapshot::default()
+    };
+
+    // Simulate list_sessions completing before workspace/follow baseline: auto-select lands on s-arch-1.
+    snap.active_session_id = snap.first_unarchived_session_id();
+    snap.active_session_explicit = false;
+    assert_eq!(snap.active_session_id.as_deref(), Some("s-arch-1"));
+
+    // Baseline arrives marking s-arch-1 archived -> auto-selected active session switches to s-live-1.
+    snap.apply_workspace_frame(WorkspaceFollowFrame::Baseline {
+      value: WorkspaceBaseline {
+        items: vec![],
+        archived_session_ids: vec!["s-arch-1".into()],
+        pinned_session_ids: vec![],
+      },
+    });
+    assert_eq!(snap.active_session_id.as_deref(), Some("s-live-1"));
+
+    // Deliberately opening an archived session is preserved across subsequent Baseline/Replace frames.
+    snap.select_session("s-arch-1".into());
+    snap.apply_workspace_frame(WorkspaceFollowFrame::Replace {
+      value: WorkspaceBaseline {
+        items: vec![],
+        archived_session_ids: vec!["s-arch-1".into()],
+        pinned_session_ids: vec![],
+      },
+    });
+    assert_eq!(snap.active_session_id.as_deref(), Some("s-arch-1"));
+
+    // Archiving a currently active unarchived session automatically moves focus to the next unarchived session.
+    snap.select_session("s-live-1".into());
+    snap.apply_workspace_frame(WorkspaceFollowFrame::Archived {
+      archived_session_ids: vec!["s-arch-1".into(), "s-live-1".into()],
+    });
+    assert_eq!(snap.active_session_id.as_deref(), Some("s-live-2"));
+    assert!(!snap.active_session_explicit);
+
+    // Removing the last active unarchived session yields None instead of jumping back to archived history.
+    snap.apply_remote_event(RemoteEventDownlinkFrame::Emit {
+      event: "api-session/removed".into(),
+      args: vec![json!("s-live-2")],
+    });
+    assert_eq!(snap.active_session_id, None);
   }
 }

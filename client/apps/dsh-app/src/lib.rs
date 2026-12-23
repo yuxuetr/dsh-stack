@@ -201,12 +201,14 @@ mod tests {
             text: "请先跑完单测再总结".to_string(),
             attachments: vec![],
             editable: true,
+            user_visible: true,
           }],
           next_step: vec![QueuedMessageView {
             id: "q2".to_string(),
             text: "顺便检查 clippy".to_string(),
             attachments: vec![],
             editable: true,
+            user_visible: true,
           }],
         }
       }
@@ -297,12 +299,15 @@ mod tests {
   fn ssr_renders_plan_mode_banner_and_goal_status_bar() {
     use dsh_client_rs::{GoalProjection, GoalSnapshot, PlanModeProjection};
 
-    use crate::views::chat::{GoalStatusBar, PlanModeBanner};
+    use crate::views::chat::{ArchivedSessionBanner, GoalStatusBar, PlanModeBanner};
 
     fn plan_and_goal_app() -> Element {
       let state = AppState::init();
       use_context_provider(|| state);
       rsx! {
+        ArchivedSessionBanner {
+          session_id: "sess-1".to_string(),
+        }
         PlanModeBanner {
           session_id: "sess-1".to_string(),
           plan: PlanModeProjection {
@@ -332,6 +337,8 @@ mod tests {
     let mut dom = VirtualDom::new(plan_and_goal_app);
     dom.rebuild_in_place();
     let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("此会话已归档"), "missing archived session banner");
+    assert!(html.contains("取消归档并恢复"), "missing unarchive button");
     assert!(html.contains("Plan Mode 已启用"), "missing plan mode banner");
     assert!(html.contains("/plan off"), "missing exit plan mode button");
     assert!(html.contains("目标已暂停"), "missing goal phase badge");
@@ -942,8 +949,9 @@ flowchart LR
       QueuedMessageView, WorkflowRunMemberView, WorkflowRunView, WorktreeBadgeInfo,
     };
     use crate::views::chat::{
-      AttachmentDock, DeliverablesCard, DiffHunksView, GoalStatusBar, PlanModeBanner,
-      QueueDockPanel, SessionOutlineStatsPanel, UserMessageBubble, WorktreeStatusBadge,
+      ArchivedSessionBanner, AttachmentDock, DeliverablesCard, DiffHunksView, GoalStatusBar,
+      PlanModeBanner, QueueDockPanel, SessionOutlineStatsPanel, UserMessageBubble,
+      WorktreeStatusBadge,
     };
     use crate::views::extensions::ExtensionsView;
     use crate::views::hosts::{HostsView, OpsStatusCardBody};
@@ -1096,6 +1104,7 @@ flowchart LR
         InteractionModals {}
         OpsStatusCardBody { status: ops, locale: Locale::EnUs }
         RightWorkbenchPanel { session_id: "sess-1".to_string(), workbench: wb, show_width_toggle: true }
+        ArchivedSessionBanner { session_id: "sess-1".to_string() }
         QueueDockPanel {
           session_id: "sess-1".to_string(),
           running: true,
@@ -1104,6 +1113,7 @@ flowchart LR
             text: "follow up".into(),
             attachments: vec!["notes.md".into()],
             editable: true,
+            user_visible: true,
           }],
           next_step: vec![],
         }

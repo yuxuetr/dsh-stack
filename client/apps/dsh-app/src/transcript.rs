@@ -220,13 +220,25 @@ pub struct QueuedMessageView {
   pub text: String,
   pub attachments: Vec<String>,
   pub editable: bool,
+  /// False for internal plugin-injected notices (e.g. `plan-mode`, `working-directory`),
+  /// which remain tracked in the wire queue for splice index alignment but are hidden from
+  /// the user's editable Queue Dock.
+  pub user_visible: bool,
 }
 
 impl QueuedMessageView {
   fn from_wire(msg: &InboxWireMessage) -> Self {
     let blocks = parse_content_blocks(Some(&Value::Array(msg.content.clone())));
     let (text, attachments) = extract_user_content(&blocks);
-    let editable = attachments.is_empty()
+    let user_visible = match msg.source.as_ref() {
+      None => true,
+      Some(src) => src
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_none_or(|kind| kind == "user"),
+    };
+    let editable = user_visible
+      && attachments.is_empty()
       && blocks
         .iter()
         .all(|b| matches!(b, ContentBlock::Known(KnownContentBlock::Text { .. })));
@@ -235,6 +247,7 @@ impl QueuedMessageView {
       text,
       attachments,
       editable,
+      user_visible,
     }
   }
 }
@@ -487,9 +500,13 @@ impl TranscriptState {
         if let Some(perm) = extract_permission_from_projections(&projections.values) {
           self.permission_preset = Some(perm.current_value);
         }
-        if let Some(plan) = extract_plan_from_projections(&projections.values) {
+        let plan_seeded_upto = if let Some(plan) = extract_plan_from_projections(&projections.values)
+        {
           self.plan_mode = plan;
-        }
+          Some(projections.as_of_seq)
+        } else {
+          None
+        };
         if let Some(goal) = extract_goal_from_projections(&projections.values) {
           self.goal = Some(goal);
         }
@@ -514,21 +531,25 @@ impl TranscriptState {
         if let Some(sides) = extract_side_conversations_from_projections(&projections.values) {
           self.side_conversations = sides;
         }
-        if let Some(inbox) = extract_inbox_from_projections(&projections.values) {
-          self.queued_next_turn = inbox
-            .next_turn
-            .iter()
-            .map(QueuedMessageView::from_wire)
-            .collect();
-          self.queued_next_step = inbox
-            .next_step
-            .iter()
-            .map(QueuedMessageView::from_wire)
-            .collect();
-        }
+        let inbox_seeded_upto =
+          if let Some(inbox) = extract_inbox_from_projections(&projections.values) {
+            self.queued_next_turn = inbox
+              .next_turn
+              .iter()
+              .map(QueuedMessageView::from_wire)
+              .collect();
+            self.queued_next_step = inbox
+              .next_step
+              .iter()
+              .map(QueuedMessageView::from_wire)
+              .collect();
+            Some(projections.as_of_seq)
+          } else {
+            None
+          };
 
         for record in records {
-          self.ingest_event(record.event, false);
+          self.ingest_event(record.event, false, inbox_seeded_upto, plan_seeded_upto);
         }
         self.entries.sort_by_key(TranscriptEntry::seq);
 
@@ -554,7 +575,7 @@ impl TranscriptState {
         if event.seq > self.cursor {
           self.cursor = event.seq;
         }
-        self.ingest_event(event, false);
+        self.ingest_event(event, false, None, None);
       }
       SessionFollowFrame::AssistantStream { frame } => {
         self.apply_stream_frame(frame);
@@ -623,11 +644,31 @@ impl TranscriptState {
     (input, output, cached)
   }
 
+  /// User-submitted `next-turn` queued messages (excluding internal plugin notices).
+  pub fn visible_queued_next_turn(&self) -> Vec<QueuedMessageView> {
+    self
+      .queued_next_turn
+      .iter()
+      .filter(|m| m.user_visible)
+      .cloned()
+      .collect()
+  }
+
+  /// User-submitted `next-step` steer messages (excluding internal plugin notices).
+  pub fn visible_queued_next_step(&self) -> Vec<QueuedMessageView> {
+    self
+      .queued_next_step
+      .iter()
+      .filter(|m| m.user_visible)
+      .cloned()
+      .collect()
+  }
+
   /// Prepend an older history page retrieved from `session/events`.
   pub fn prepend_page(&mut self, page: SessionEventsPage) {
     self.has_more = page.has_more;
     for record in page.records {
-      self.ingest_event(record.event, true);
+      self.ingest_event(record.event, true, None, None);
     }
     self.entries.sort_by_key(TranscriptEntry::seq);
   }
@@ -638,7 +679,13 @@ impl TranscriptState {
     }
   }
 
-  fn ingest_event(&mut self, event: SessionWireEvent, is_backfill: bool) {
+  fn ingest_event(
+    &mut self,
+    event: SessionWireEvent,
+    is_backfill: bool,
+    skip_inbox_upto: Option<u64>,
+    skip_plan_upto: Option<u64>,
+  ) {
     let seq = event.seq;
     self.oldest_seq = Some(match self.oldest_seq {
       Some(prev) => prev.min(seq),
@@ -670,17 +717,8 @@ impl TranscriptState {
           self.running = false;
           self.streaming = None;
         }
-        if let Some(reason) = event.data.get("reason").and_then(Value::as_str)
-          && reason != "completed"
-          && reason != "done"
-          && reason != "stop"
-          && reason != "end_turn"
-        {
-          self.push_unique(TranscriptEntry::SystemNote {
-            seq,
-            label: "轮次结束".to_string(),
-            detail: reason.to_string(),
-          });
+        if let Some((label, detail)) = parse_turn_end_reason(event.data.get("reason")) {
+          self.push_unique(TranscriptEntry::SystemNote { seq, label, detail });
         }
       }
       "session/title" | "title/set" => {
@@ -707,7 +745,8 @@ impl TranscriptState {
         }
       }
       "agent/inbox/spliced" => {
-        if !is_backfill {
+        let already_in_projection = skip_inbox_upto.is_some_and(|upto| seq <= upto);
+        if !is_backfill && !already_in_projection {
           self.apply_inbox_splice(&event.data);
         }
       }
@@ -972,7 +1011,10 @@ impl TranscriptState {
         }
       }
       "plan/mode" => {
-        if let Some(active) = event.data.get("active").and_then(Value::as_bool) {
+        let already_in_projection = skip_plan_upto.is_some_and(|upto| seq <= upto);
+        if !already_in_projection
+          && let Some(active) = event.data.get("active").and_then(Value::as_bool)
+        {
           self.plan_mode = PlanModeProjection {
             active,
             pending: false,
@@ -1333,6 +1375,155 @@ impl TranscriptState {
         self.raw_events.drain(0..overflow);
       }
     }
+  }
+}
+
+/// Parse structured `turn/end` `data.reason` payloads (`{ kind, ... }`) as well as legacy bare
+/// strings. Normal completion returns `None`; abnormal outcomes return a canonical `(tag, detail)`
+/// pair rendered cleanly in both locales by [`format_system_note`].
+pub fn parse_turn_end_reason(reason: Option<&Value>) -> Option<(String, String)> {
+  let reason = reason?;
+  if let Some(obj) = reason.as_object() {
+    let kind = obj.get("kind").and_then(Value::as_str)?;
+    return match kind {
+      "completed" | "done" | "stop" | "end_turn" => None,
+      "blocked" => Some(("turn/blocked".to_string(), String::new())),
+      "max-tokens" => Some(("turn/max-tokens".to_string(), String::new())),
+      "interrupted" => Some(("turn/interrupted".to_string(), String::new())),
+      "forked" => Some(("turn/forked".to_string(), String::new())),
+      "aborted" => {
+        let detail = obj
+          .get("reason")
+          .and_then(|r| {
+            r.get("reason")
+              .and_then(Value::as_str)
+              .or_else(|| r.get("kind").and_then(Value::as_str))
+              .or_else(|| r.as_str())
+          })
+          .unwrap_or("")
+          .to_string();
+        Some(("turn/aborted".to_string(), detail))
+      }
+      "error" => {
+        let err_val = obj.get("error");
+        let msg = err_val
+          .and_then(|e| {
+            e.get("message")
+              .and_then(Value::as_str)
+              .or_else(|| e.as_str())
+          })
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        let code = err_val
+          .and_then(|e| e.get("code").and_then(Value::as_str))
+          .map(str::trim)
+          .filter(|c| !c.is_empty());
+        let detail = match (msg.is_empty(), code) {
+          (false, Some(c)) if !msg.contains(c) => format!("{msg} ({c})"),
+          (false, _) => msg,
+          (true, Some(c)) => c.to_string(),
+          (true, None) => String::new(),
+        };
+        Some(("turn/error".to_string(), detail))
+      }
+      other => Some(("turn/end".to_string(), other.to_string())),
+    };
+  }
+  if let Some(s) = reason.as_str() {
+    return match s {
+      "completed" | "done" | "stop" | "end_turn" => None,
+      "blocked" => Some(("turn/blocked".to_string(), String::new())),
+      "max-tokens" => Some(("turn/max-tokens".to_string(), String::new())),
+      "interrupted" => Some(("turn/interrupted".to_string(), String::new())),
+      "forked" => Some(("turn/forked".to_string(), String::new())),
+      "aborted" => Some(("turn/aborted".to_string(), String::new())),
+      other => Some(("turn/end".to_string(), other.to_string())),
+    };
+  }
+  None
+}
+
+/// Format a `TranscriptEntry::SystemNote` `(label, detail)` pair into localized display copy.
+pub fn format_system_note(
+  label: &str,
+  detail: &str,
+  locale: crate::i18n::Locale,
+) -> (String, String) {
+  use crate::i18n::Locale;
+  match label {
+    "turn/blocked" => (
+      locale.pick("轮次已拦截", "Turn blocked").to_string(),
+      if detail.is_empty() {
+        locale
+          .pick(
+            "本轮未执行模型推理（常见原因：会话已归档或被安全钩子拦截）",
+            "Turn did not run inference (e.g. archived session or hook guard)",
+          )
+          .to_string()
+      } else {
+        detail.to_string()
+      },
+    ),
+    "turn/error" => (
+      locale.pick("轮次出错", "Turn failed").to_string(),
+      if detail.is_empty() {
+        locale
+          .pick("模型调用或工具执行失败", "Model request or tool execution failed")
+          .to_string()
+      } else {
+        detail.to_string()
+      },
+    ),
+    "turn/aborted" => {
+      let mapped = match detail {
+        "" => String::new(),
+        "user" => locale.pick("用户手动停止", "Stopped by user").to_string(),
+        "parent" => locale
+          .pick("由父会话中止", "Aborted by parent session")
+          .to_string(),
+        "disposed" => locale.pick("会话资源已释放", "Session disposed").to_string(),
+        "legacy" => locale.pick("已取消", "Cancelled").to_string(),
+        other => other.to_string(),
+      };
+      (
+        locale.pick("轮次已中止", "Turn aborted").to_string(),
+        mapped,
+      )
+    }
+    "turn/max-tokens" => (
+      locale.pick("达到输出上限", "Max tokens").to_string(),
+      locale
+        .pick(
+          "模型输出达到最大 Token 上限",
+          "Model output reached the token limit",
+        )
+        .to_string(),
+    ),
+    "turn/interrupted" => (
+      locale.pick("轮次已中断", "Turn interrupted").to_string(),
+      locale
+        .pick(
+          "服务端重启或异常导致轮次中断",
+          "Turn was interrupted before completion",
+        )
+        .to_string(),
+    ),
+    "turn/forked" => (
+      locale.pick("分叉边界", "Turn forked").to_string(),
+      locale
+        .pick("轮次在会话分叉边界关闭", "Closed at session fork boundary")
+        .to_string(),
+    ),
+    "turn/end" => (
+      if locale == Locale::EnUs {
+        "Turn ended".to_string()
+      } else {
+        "轮次结束".to_string()
+      },
+      detail.to_string(),
+    ),
+    _ => (label.to_string(), detail.to_string()),
   }
 }
 
@@ -2769,5 +2960,183 @@ mod tests {
       tr.raw_events.last().map(|r| r.summary.as_str()),
       Some("plugin:timeline/tree")
     );
+  }
+
+  #[test]
+  fn snapshot_does_not_double_apply_inbox_splices_and_hides_non_user_notices() {
+    let plan_notice = json!({
+      "id": "notice-1",
+      "role": "user",
+      "content": [{ "type": "text", "text": "The user switched this session to plan mode." }],
+      "source": { "kind": "plan-mode", "form": "notice", "summary": "The user switched this session to plan mode." }
+    });
+    let user_steer = json!({
+      "id": "steer-1",
+      "role": "user",
+      "content": [{ "type": "text", "text": "Focus on tests first" }],
+      "source": { "kind": "user", "rpcId": "req-1" }
+    });
+
+    let mut values = BTreeMap::new();
+    values.insert(
+      "inbox".to_string(),
+      json!({
+        "next-turn": [],
+        "next-step": [plan_notice, user_steer]
+      }),
+    );
+    values.insert(
+      "plan".to_string(),
+      json!({ "active": false, "pending": true }),
+    );
+
+    let mut state = TranscriptState::new("sess-c71a");
+    state.apply_follow_frame(SessionFollowFrame::Snapshot {
+      header: SessionWireHeader {
+        version: 4,
+        id: "sess-c71a".into(),
+        created_at: 100,
+        cwd: Some("/workspaces".into()),
+        parent_session: None,
+        is_seeded: false,
+        origin: None,
+        delegation_depth: None,
+        agent_preset: Some("standard".into()),
+      },
+      cursor: 7,
+      records: vec![
+        SessionEventEntry {
+          kind: "event".into(),
+          event: make_event("plan/mode", 5, json!({ "active": true })),
+        },
+        SessionEventEntry {
+          kind: "event".into(),
+          event: make_event(
+            "agent/inbox/spliced",
+            6,
+            json!({
+              "target": "next-step",
+              "start": 0,
+              "inserted": [plan_notice]
+            }),
+          ),
+        },
+        SessionEventEntry {
+          kind: "event".into(),
+          event: make_event(
+            "agent/inbox/spliced",
+            7,
+            json!({
+              "target": "next-step",
+              "start": 1,
+              "inserted": [user_steer]
+            }),
+          ),
+        },
+      ],
+      has_more: false,
+      projections: SessionProjectionBaseline {
+        as_of_seq: 7,
+        values,
+      },
+      assistant_stream: None,
+    });
+
+    // Historical splices <= as_of_seq must NOT duplicate items already in projections.values.inbox.
+    assert_eq!(state.queued_next_step.len(), 2);
+    // Plan projection's pending=true must not be overwritten by historical plan/mode <= as_of_seq.
+    assert!(!state.plan_mode.active);
+    assert!(state.plan_mode.pending);
+
+    // Only user-authored queued messages are surfaced to the Queue Dock.
+    let visible = state.visible_queued_next_step();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, "steer-1");
+    assert!(visible[0].editable);
+
+    // Removing index 0 (the hidden internal plan-mode notice) must preserve user_steer at index 1.
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event(
+        "agent/inbox/spliced",
+        10,
+        json!({
+          "target": "next-step",
+          "start": 0,
+          "removedCount": 1,
+          "inserted": []
+        }),
+      ),
+    });
+    assert_eq!(state.queued_next_step.len(), 1);
+    assert_eq!(state.visible_queued_next_step().len(), 1);
+    assert_eq!(state.visible_queued_next_step()[0].id, "steer-1");
+
+    // Removing the user steer empties both raw and visible queues cleanly.
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event(
+        "agent/inbox/spliced",
+        11,
+        json!({
+          "target": "next-step",
+          "start": 0,
+          "removedCount": 1,
+          "inserted": []
+        }),
+      ),
+    });
+    assert!(state.queued_next_step.is_empty());
+    assert!(state.visible_queued_next_step().is_empty());
+  }
+
+  #[test]
+  fn parses_structured_turn_end_reasons_and_localizes_notes() {
+    use crate::i18n::Locale;
+
+    assert_eq!(
+      parse_turn_end_reason(Some(&json!({ "kind": "completed" }))),
+      None
+    );
+    assert_eq!(
+      parse_turn_end_reason(Some(&json!({ "kind": "blocked" }))),
+      Some(("turn/blocked".to_string(), String::new()))
+    );
+    assert_eq!(
+      parse_turn_end_reason(Some(&json!({
+        "kind": "error",
+        "error": { "code": "RATE_LIMIT", "message": "Quota exceeded" }
+      }))),
+      Some((
+        "turn/error".to_string(),
+        "Quota exceeded (RATE_LIMIT)".to_string(),
+      ))
+    );
+    assert_eq!(
+      parse_turn_end_reason(Some(&json!({
+        "kind": "aborted",
+        "reason": { "kind": "user" }
+      }))),
+      Some(("turn/aborted".to_string(), "user".to_string()))
+    );
+
+    let mut state = TranscriptState::new("sess-blocked");
+    state.apply_follow_frame(SessionFollowFrame::Event {
+      event: make_event(
+        "turn/end",
+        12,
+        json!({ "turn": 1, "reason": { "kind": "blocked" } }),
+      ),
+    });
+    assert!(matches!(
+      state.entries.last(),
+      Some(TranscriptEntry::SystemNote { label, detail, .. })
+        if label == "turn/blocked" && detail.is_empty()
+    ));
+
+    let (en_label, en_detail) = format_system_note("turn/blocked", "", Locale::EnUs);
+    assert_eq!(en_label, "Turn blocked");
+    assert!(en_detail.contains("archived"));
+    let (zh_label, zh_detail) = format_system_note("turn/blocked", "", Locale::ZhCn);
+    assert_eq!(zh_label, "轮次已拦截");
+    assert!(zh_detail.contains("归档"));
   }
 }

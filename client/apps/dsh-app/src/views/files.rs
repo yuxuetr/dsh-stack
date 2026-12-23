@@ -199,7 +199,7 @@ pub fn FilesView() -> Element {
   let active_sid = snap
     .active_session_id
     .clone()
-    .or_else(|| snap.sessions.first().map(|s| s.session_id.clone()));
+    .or_else(|| snap.first_unarchived_session_id());
 
   let active_session_cwd = active_sid
     .as_deref()

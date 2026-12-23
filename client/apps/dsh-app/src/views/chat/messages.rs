@@ -354,16 +354,29 @@ pub(super) fn TranscriptEntryRow(
         }
       }
     }
-    TranscriptEntry::SystemNote { label, detail, .. } => rsx! {
-      div { class: "flex items-center justify-center gap-2 py-1 text-xs text-muted-foreground",
-        Badge { variant: BadgeVariant::Outline, style: BadgeStyle::Outline, size: BadgeSize::Xs,
-          "{label}"
-        }
-        if !detail.is_empty() {
-          span { class: "truncate max-w-md", "{detail}" }
+    TranscriptEntry::SystemNote { label, detail, .. } => {
+      let (display_label, display_detail) =
+        crate::transcript::format_system_note(&label, &detail, locale);
+      let badge_variant = match label.as_str() {
+        "turn/error" => BadgeVariant::Destructive,
+        "turn/blocked" | "turn/max-tokens" | "turn/interrupted" => BadgeVariant::Warning,
+        _ => BadgeVariant::Outline,
+      };
+      let badge_style = match label.as_str() {
+        "turn/error" | "turn/blocked" | "turn/max-tokens" | "turn/interrupted" => BadgeStyle::Soft,
+        _ => BadgeStyle::Outline,
+      };
+      rsx! {
+        div { class: "flex flex-wrap items-center justify-center gap-2 py-1 text-xs text-muted-foreground",
+          Badge { variant: badge_variant, style: badge_style, size: BadgeSize::Xs,
+            "{display_label}"
+          }
+          if !display_detail.is_empty() {
+            span { class: "max-w-lg text-center break-words", "{display_detail}" }
+          }
         }
       }
-    },
+    }
     TranscriptEntry::WorkspaceChanges { seq, turn } => rsx! {
       WorkspaceChangesCard {
         session_id,
@@ -949,6 +962,66 @@ pub fn DiffHunksView(diff: WorkspaceFileDiff) -> Element {
         }
       }
     },
+  }
+}
+
+#[component]
+pub fn ArchivedSessionBanner(session_id: String) -> Element {
+  let state = try_use_context::<AppState>();
+  let locale = state.map(|s| (s.locale)()).unwrap_or(Locale::ZhCn);
+  let mut busy = use_signal(|| false);
+
+  rsx! {
+    div { class: "flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs",
+      div { class: "flex items-center gap-2 min-w-0",
+        Badge {
+          variant: BadgeVariant::Warning,
+          style: BadgeStyle::Soft,
+          size: BadgeSize::Xs,
+          class: "whitespace-nowrap shrink-0",
+          if locale == Locale::EnUs { "Archived" } else { "已归档" }
+        }
+        span { class: "text-foreground",
+          if locale == Locale::EnUs {
+            "This session is archived; the server blocks model turns until it is restored."
+          } else {
+            "此会话已归档，服务端会拦截归档会话的推理；请先取消归档再发送消息。"
+          }
+        }
+      }
+      Button {
+        variant: ButtonVariant::Outline,
+        size: ButtonSize::Xs,
+        class: "whitespace-nowrap shrink-0",
+        loading: busy(),
+        onclick: move |_| {
+          let Some(state) = state else {
+            return;
+          };
+          let sid = session_id.clone();
+          busy.set(true);
+          spawn(async move {
+            if let Some(client) = state.client.peek().clone() {
+              match client.unarchive_session(sid).await {
+                Ok(_) => state.notify(
+                  BannerKind::Success,
+                  locale.pick("已取消归档，现在可以继续发送消息", "Session restored; you can send messages now"),
+                ),
+                Err(err) => state.notify(
+                  BannerKind::Error,
+                  format!(
+                    "{}{err}",
+                    locale.pick("取消归档失败：", "Failed to restore archived session: ")
+                  ),
+                ),
+              }
+            }
+            busy.set(false);
+          });
+        },
+        if locale == Locale::EnUs { "Unarchive & Restore" } else { "取消归档并恢复" }
+      }
+    }
   }
 }
 

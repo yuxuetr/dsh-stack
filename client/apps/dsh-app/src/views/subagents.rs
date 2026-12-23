@@ -987,16 +987,20 @@ pub fn SubagentViewerDialog(
                       }
                     }
                   }
-                  TranscriptEntry::SystemNote { seq, label, detail } => rsx! {
-                    div {
-                      key: "{seq}",
-                      class: "rounded border border-border/60 bg-muted/30 px-2.5 py-1 text-[11px] text-muted-foreground",
-                      span { class: "font-medium text-foreground", "{label}" }
-                      if !detail.is_empty() {
-                        span { " · {detail}" }
+                  TranscriptEntry::SystemNote { seq, label, detail } => {
+                    let (display_label, display_detail) =
+                      crate::transcript::format_system_note(label, detail, locale);
+                    rsx! {
+                      div {
+                        key: "{seq}",
+                        class: "rounded border border-border/60 bg-muted/30 px-2.5 py-1 text-[11px] text-muted-foreground",
+                        span { class: "font-medium text-foreground", "{display_label}" }
+                        if !display_detail.is_empty() {
+                          span { " · {display_detail}" }
+                        }
                       }
                     }
-                  },
+                  }
                   TranscriptEntry::WorkspaceChanges { seq, turn } => rsx! {
                     div {
                       key: "{seq}",
